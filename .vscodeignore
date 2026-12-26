@@ -1,0 +1,12 @@
+**
+!out/extension.js
+!package.json
+!README.md
+!CHANGELOG.md
+!LICENSE
+!images/i-debugger-logo.png
+!images/i-debugger-activitybar.svg
+!host/idbg.c
+!host/build.sh
+!docs/protocol.md
+!host/try.sh

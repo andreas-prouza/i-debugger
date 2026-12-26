@@ -1,0 +1,184 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import * as path from "node:path";
+import { HOST_VERSION, host_state, host_state_sql, install_commands } from "../shared/hostProgram";
+import { breakpoint_changes, merge_profiles, read_profiles, saved_configuration } from "../shared/profiles";
+import { compare, debugger_condition, is_text, literal_value, parse_condition } from "../shared/condition";
+import { debug_name, field_labels, parse_variable, quote, tree_level } from "../shared/variables";
+import { test } from "node:test";
+import { find_job_name, host_command, job_name, qualified_name } from "../shared/names";
+import { to_active_jobs } from "../shared/jobs";
+import { decode_field, encode_command, encode_field, parse_line } from "../shared/protocol";
+import { file_to_view, match_score, Segment, view_to_file, best_local_file, search_pattern } from "../shared/sourceMap";
+
+test("fields survive encoding", () => {
+  const text = "100% a\tb\nMüller €";
+  assert.equal(decode_field(encode_field(text)), text);
+  assert.equal(encode_command(3, "EVAL", ["A\tB"]), "3\tEVAL\tA%09B\n");
+});
+
+test("lines that are not part of the protocol are ignored", () => {
+  assert.equal(parse_line("CPC1221: Job submitted"), undefined);
+  assert.equal(parse_line("R\tx\tOK"), undefined);
+  assert.deepEqual(parse_line("R\t4\tERR\tCPF0001\ttext\r"), { kind: "answer", id: 4, ok: false, fields: ["CPF0001", "text"] });
+});
+
+test("names can't add CL or shell code", () => {
+  assert.equal(qualified_name("mylib/ord#1", "program"), "MYLIB/ORD#1");
+  for (const bad of ["MYLIB", "MYLIB/A B", "MYLIB/PGM) CMD(X", "MYLIB/TOOLONGNAME1", "A/B/C", "MYLIB/A'B", 5])
+    assert.throws(() => qualified_name(bad, "program"));
+  assert.equal(job_name(" 123456/me/qpadev0001 "), "123456/ME/QPADEV0001");
+  assert.throws(() => job_name("12345/ME/X"));
+  assert.throws(() => host_command("A'; rm -rf /"));
+  assert.equal(host_command("idebugger"), "/QOpenSys/usr/bin/system -bs 'CALL PGM(IDEBUGGER/IDBG) PARM('\\''IDEBUGGER'\\'')'");
+});
+
+test("the job name is found in every language", () => {
+  assert.equal(find_job_name("Job 123456/ANDREAS/ORDERS wurde an Jobwarteschlange QUSRNOMAX in Bibliothek QSYS übergeben."), "123456/ANDREAS/ORDERS");
+  assert.equal(find_job_name("nothing"), undefined);
+});
+
+const segments: Segment[] = [
+  { file: "A", first_line: 1, count: 3 },
+  { file: "B", first_line: 1, count: 2 },
+  { file: "A", first_line: 4, count: 7 },
+];
+
+test("lines are mapped through copybooks", () => {
+  assert.deepEqual(view_to_file(segments, 3), { file: "A", line: 3 });
+  assert.deepEqual(view_to_file(segments, 5), { file: "B", line: 2 });
+  assert.deepEqual(view_to_file(segments, 6), { file: "A", line: 4 });
+  for (let line = 1; line <= 10; line++)
+    assert.deepEqual(view_to_file(segments, file_to_view(segments, "A", line)!), { file: "A", line });
+  assert.equal(file_to_view(segments, "A", 11), undefined);
+  assert.equal(file_to_view([{ file: "A", first_line: 1, count: 2 }, { file: "A", first_line: 6, count: 2 }], "A", 4), 3);
+  assert.deepEqual(view_to_file([], 7), { file: "", line: 7 });
+});
+
+test("sources are matched by path", () => {
+  assert.equal(match_score("member:/TESTLIB/QRPGLESRC/ORDERS.RPGLE", "TESTLIB/QRPGLESRC/ORDERS"), 3);
+  assert.equal(match_score("member:/TESTLIB/QRPGLESRC/ORDERS.RPGLE?readonly=true", "TESTLIB/QRPGLESRC/ORDERS"), 3);
+  assert.equal(match_score("c:\\work\\src\\orders.sqlrpgle.pgm", "/home/me/build/src/orders.sqlrpgle.pgm"), 2);
+  assert.equal(match_score("/work/src/customer.rpgle", "TESTLIB/QRPGLESRC/ORDERS"), 0);
+});
+
+test("jobs are sorted for the list", () => {
+  const row = (JOB_NAME: unknown, JOB_TYPE: string, FUNCTION: unknown = null) =>
+    ({ JOB_NAME, JOB_TYPE, JOB_STATUS: "DSPW", SUBSYSTEM: "QINTER", FUNCTION_TYPE: FUNCTION === null ? null : "PGM", FUNCTION });
+  const jobs = to_active_jobs([
+    row("100001/ANNA/NIGHTRUN", "BCH"), row("100002/BEN/QPADEV0001", "INT", "ORDERS    "), row("100003/ANNA/QPADEV0002", "INT"), row(null, "INT"),
+  ]);
+  assert.deepEqual(jobs.map(entry => entry.job), ["100003/ANNA/QPADEV0002", "100002/BEN/QPADEV0001", "100001/ANNA/NIGHTRUN"]);
+  assert.deepEqual(jobs.map(entry => entry.function), ["", "PGM-ORDERS", ""]);
+  assert.deepEqual(jobs.map(entry => entry.interactive), [true, true, false]);
+});
+
+test("the local file of a source is found", () => {
+  const ifs = "/home/me/build/src/mylib/qrpglesrc/logger.sqlrpgle.srvpgm";
+  const local = "/work/shop/src/mylib/qrpglesrc/logger.sqlrpgle.srvpgm";
+  const other = "/work/shop/src/other/qrpglesrc/logger.sqlrpgle.srvpgm";
+  const copybook = "/work/shop/src/mylib/qcpysrc/logger.rpgle.cpy";
+  assert.deepEqual(best_local_file(ifs, [copybook, other, local]), { path: local });
+  assert.deepEqual(best_local_file(ifs, [copybook]), {});
+  assert.deepEqual(best_local_file(ifs, ["c:\\shop\\LOGGER.SQLRPGLE.SRVPGM"]), { path: "c:\\shop\\LOGGER.SQLRPGLE.SRVPGM" });
+  // Two files match equally well: no guess
+  assert.deepEqual(best_local_file(ifs, [local, "/work/copy/src/mylib/qrpglesrc/logger.sqlrpgle.srvpgm"]), { ambiguous: true });
+  // A member has no extension, so its source file must match as well
+  assert.deepEqual(best_local_file("MYLIB/QRPGLESRC/LOGGER", [copybook, local]), { path: local });
+  assert.deepEqual(best_local_file("MYLIB/QRPGLESRC/LOGGER", [copybook, "/work/logger.txt"]), {});
+  assert.deepEqual(best_local_file("", [local]), {});
+});
+
+test("the search pattern ignores upper and lower case", () => {
+  assert.equal(search_pattern("/src/log1.rpgle"), "**/[lL][oO][gG]1.[rR][pP][gG][lL][eE]");
+  assert.equal(search_pattern("MYLIB/QRPGLESRC/A#[1"), "**/{[aA]#?1,[aA]#?1.*}");
+});
+
+test("condition of a service entry point", () => {
+  assert.deepEqual(parse_condition(" ORDER.ID >= 10 "), { left: "ORDER.ID", operator: ">=", right: "10" });
+  assert.deepEqual(parse_condition("NAME <> 'a = ''b'''"), { left: "NAME", operator: "<>", right: "'a = ''b'''" });
+  for (const wrong of ["", "COUNT", "A = 1 AND B = 2", "= 5", "A = 'x", "A == 5", "A = B = C"])
+    assert.throws(() => parse_condition(wrong), /one comparison/, wrong);
+  assert.equal(literal_value("'it''s'"), "it's");
+  assert.equal(literal_value("-1.5"), "-1.5");
+  assert.equal(literal_value("*on"), "1");
+  assert.equal(literal_value("COUNT"), undefined);
+  assert.ok(compare("00005.", "=", "5"));
+  assert.ok(compare("9", "<", "10"));
+  assert.ok(compare("ABC", "=", "ABC  "));
+  assert.ok(!compare("", "=", "0"));
+  // Text in quotes is never a number
+  assert.ok(is_text("'01'") && !is_text("01"));
+  assert.ok(!compare("1", "=", "01", true));
+  assert.ok(!compare("9", "<", "10", true));
+  // C has other operators
+  assert.equal(debugger_condition("count = 5", "rpgle"), "count = 5");
+  assert.equal(debugger_condition("count = 5", "c"), "count == 5");
+  assert.equal(debugger_condition("a <> 5 && b=1", "cpp"), "a != 5 && b==1");
+  for (const same of ["a == 5", "a != 5", "a >= 5 || b <= 3", "c == '='", "s == \"a = \\\"b\""])
+    assert.equal(debugger_condition(same, "c"), same);
+});
+
+test("variables as a tree", () => {
+  const variables = [["LOCAL", "SCALAR", "11", "", "INFO.SUB.CODE"], ["LOCAL", "ARRAY", "6", "1:4,0:2", "INFO.LIST"], ["GLOBAL", "SCALAR", "7", "", "COUNT"]]
+    .map(parse_variable);
+  assert.deepEqual(variables[1].dimensions, [[1, 4], [0, 2]]);
+  assert.deepEqual(tree_level(variables, "").map(node => [node.label, node.variable?.type]), [["COUNT", 7], ["INFO", undefined]]);
+  assert.deepEqual(tree_level(variables, "INFO").map(node => node.path), ["INFO.LIST", "INFO.SUB"]);
+  assert.equal(debug_name("REC.CUSTOMER.NAME", "cblle"), "NAME OF CUSTOMER OF REC");
+  assert.equal(debug_name("REC.NAME", "rpgle"), "REC.NAME");
+  assert.deepEqual(field_labels(["LINES.ITEM(2)", "LINES.PART(2,3)", "LINES.PART(2,4)"], "LINES", true), ["ITEM", "PART(3)", "PART(4)"]);
+  assert.deepEqual(field_labels(["ITEM OF LINES(2)"], "LINES", true), ["ITEM"]);
+  // Not an element: without the index, all would look the same
+  assert.deepEqual(field_labels(["TAB(1)", "TAB(2)"], "tab", false), ["TAB(1)", "TAB(2)"]);
+  assert.deepEqual(field_labels(["ITEM OF LINES(1)", "ITEM OF LINES(2)"], "LINES", false), ["ITEM(1)", "ITEM(2)"]);
+  assert.deepEqual(field_labels(["ID OF A OF REC", "ID OF B OF REC"], "REC", false), ["ID OF A OF REC", "ID OF B OF REC"]);
+  assert.equal(quote("it's"), "'it''s'");
+  assert.equal(quote("'x'"), "'x'");
+});
+
+test("version of the host program", () => {
+  const source = readFileSync(path.join(__dirname, "../../host/idbg.c"), "utf8");
+  assert.equal(/#define HOST_VERSION\s+"(.*)"/.exec(source)?.[1], HOST_VERSION);
+  assert.equal(host_state([]), "missing");
+  assert.equal(host_state([{ OBJTEXT: `i-debugger host program ${HOST_VERSION}  ` }]), "current");
+  assert.equal(host_state([{ OBJTEXT: "i-debugger host program" }]), "outdated");
+  assert.equal(host_state([{ OBJTEXT: "i-debugger host program 0.1.10" }]), "outdated");
+  assert.equal(host_state([{ OBJTEXT: `i-debugger host program ${HOST_VERSION}.1` }]), "newer");
+  assert.equal(host_state([{ OBJTEXT: "i-debugger host program 10.0" }]), "newer");
+  assert.equal(host_state([{ OBJTEXT: null }]), "other program");
+  assert.match(host_state_sql("mylib"), /'MYLIB', '\*PGM', 'IDBG'/);
+  assert.throws(() => host_state_sql("A'B"));
+  assert.throws(() => install_commands("MY LIB", "00ff"));
+  assert.throws(() => install_commands("MYLIB", "../x"));
+  assert.throws(() => install_commands("MYLIB", "00ff").write("../x"));
+});
+
+test("debug profiles", () => {
+  const profiles = read_profiles({
+    a: { configuration: { program: "L/A" }, breakpoints: [{ source: "a.rpgle", line: 5 }, { source: "both.rpgle", line: 1 }, { line: 3 }, { source: "x", line: 0 }], watch: ["COUNT", 5] },
+    b: { configuration: {}, breakpoints: [{ source: "b.rpgle", line: 7 }, { source: "both.rpgle", line: 1, condition: "X = 1" }] },
+    wrong: { breakpoints: [] },
+    text: "x",
+  });
+  assert.deepEqual([...profiles.keys()], ["a", "b"]);
+  assert.deepEqual(profiles.get("a")?.watch, ["COUNT"]);
+  assert.equal(profiles.get("a")?.breakpoints.length, 2);
+  assert.equal(read_profiles(undefined).size, 0);
+
+  // From b to a: those of b go, also the one with another condition. The own one stays.
+  const current = [{ source: "b.rpgle", line: 7 }, { source: "both.rpgle", line: 1, condition: "X = 1" }, { source: "own.rpgle", line: 2 }, { source: "a.rpgle", line: 5 }];
+  assert.deepEqual(breakpoint_changes("a", profiles, current), {
+    add: [{ source: "both.rpgle", line: 1 }],
+    remove: [{ source: "b.rpgle", line: 7 }, { source: "both.rpgle", line: 1, condition: "X = 1" }],
+  });
+  // An unknown name must not remove the breakpoints of all profiles
+  assert.deepEqual(breakpoint_changes("nix", profiles, current), { add: [], remove: [] });
+  // The workspace has its own "a": nothing of the user's "a" is left in it
+  const merged = merge_profiles({ a: { configuration: { program: "L/A", job: "x" } }, b: { configuration: {} } }, { a: { configuration: { program: "W/A" } } });
+  assert.deepEqual([...merged.keys()], ["a", "b"]);
+  assert.deepEqual(merged.get("a")?.configuration, { program: "W/A" });
+  assert.equal(merge_profiles(undefined, undefined).size, 0);
+  assert.deepEqual(saved_configuration({ type: "i-debugger", name: "n", request: "attach", job: "123456/A/B", program: "L/P", __sessionId: "x", watch: [], profile: "p" }),
+    { request: "attach", job: "${command:pickJob}", program: "L/P" });
+});

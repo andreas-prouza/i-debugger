@@ -1,0 +1,39 @@
+# Changelog
+
+## [Unreleased]
+
+## [0.2.0] - 2026-12-25
+
+First version in the Marketplace. The host program on IBM i needs an update; the extension offers it.
+
+- The extension installs and updates its host program on IBM i by itself, after you agree. The command *Install Host Program on IBM i* does it at any time
+- Debug profiles save the start of a session, its breakpoints and the watched variables
+- An own view in the activity bar with the debug profiles and the commands to start a session
+- *Variables* view with local and global variables, data structures and arrays. Values can be changed there
+- Call stack, with the variables of every caller
+- Step out
+- Breakpoints with a condition. In C and C++ programs, `=` and `<>` compare like `==` and `!=`; `=` doesn't change the variable
+- Service entry points: debug the first job that calls a program, for a user profile and with a condition
+- CL, COBOL and C programs were tried on a real IBM i. The variables of C programs can't be listed, but *Watch* works
+- *Pause* shows the position and allows stepping
+- Stepping into an RPG program doesn't stop in its generated startup code any more
+- *Watch* no longer changes a variable if the expression contains `=`
+- Fixed: if the SSH connection was lost while a program was stopped, the job stayed stopped and the host program never ended
+- Stepping into a source opens the local file, also without a breakpoint in it
+- *Attach to Job* shows a list of the active jobs; in `launch.json`, use `"job": "${command:pickJob}"`
+- Fixed: attaching failed with CPF1992, because the host program ran in a job that allows threads
+- Fixed: variables could not be read or changed on a real IBM i
+- Sources that are shown from IBM i have syntax highlighting. This needs the new host program
+- Fixed: a source that was changed after the compilation could not be shown (CPF9597). It is shown now, with a warning in the *Debug Console*
+- Values are shown without trailing blanks
+- `try.sh` ends the submitted job if attaching fails
+- `build.sh` checks the needed headers first and shows the compiler messages if the build fails
+
+## [0.1.0]
+
+First prototype, tested against a simulated IBM i only.
+
+- Debug a program in a submitted batch job
+- Attach to an active job, for example a 5250 session
+- Breakpoints, continue, step over, step into, pause
+- Show and change variables with *Watch*, hover and the *Debug Console*

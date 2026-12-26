@@ -1,0 +1,446 @@
+{
+  "name": "i-debugger",
+  "displayName": "i-debugger: Debugger for IBM i",
+  "description": "Debug batch and interactive jobs on IBM i over your SSH connection, without the IBM i Debug Service",
+  "publisher": "andreas-prouza",
+  "version": "0.2.0",
+  "preview": true,
+  "icon": "images/i-debugger-logo.png",
+  "keywords": [
+    "ibm i",
+    "ibmi",
+    "as400",
+    "rpgle",
+    "debug",
+    "debugger"
+  ],
+  "author": {
+    "name": "Andreas Prouza",
+    "url": "https://www.prouza.at"
+  },
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/andreas-prouza/i-debugger"
+  },
+  "homepage": "https://github.com/andreas-prouza/i-debugger#readme",
+  "bugs": {
+    "url": "https://github.com/andreas-prouza/i-debugger/issues"
+  },
+  "engines": {
+    "vscode": "^1.90.0"
+  },
+  "categories": [
+    "Debuggers"
+  ],
+  "extensionDependencies": [
+    "halcyontechltd.code-for-ibmi"
+  ],
+  "activationEvents": [
+    "onDebugResolve:i-debugger",
+    "onDebugDynamicConfigurations:i-debugger"
+  ],
+  "main": "./out/extension.js",
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": false,
+      "description": "A debug configuration runs commands on IBM i."
+    },
+    "virtualWorkspaces": true
+  },
+  "contributes": {
+    "commands": [
+      {
+        "command": "i-debugger.debugBatch",
+        "title": "Debug Program in Batch",
+        "category": "i-debugger",
+        "icon": "$(debug-alt)"
+      },
+      {
+        "command": "i-debugger.attach",
+        "title": "Attach to Job",
+        "category": "i-debugger",
+        "icon": "$(debug-disconnect)"
+      },
+      {
+        "command": "i-debugger.waitForCall",
+        "title": "Wait for a Program Call (Service Entry Point)",
+        "category": "i-debugger",
+        "icon": "$(debug-breakpoint-function)"
+      },
+      {
+        "command": "i-debugger.startProfile",
+        "title": "Start Debug Profile",
+        "category": "i-debugger",
+        "icon": "$(debug-start)"
+      },
+      {
+        "command": "i-debugger.saveProfile",
+        "title": "Save Debug Profile",
+        "category": "i-debugger",
+        "icon": "$(save)"
+      },
+      {
+        "command": "i-debugger.deleteProfile",
+        "title": "Delete Debug Profile",
+        "category": "i-debugger",
+        "icon": "$(trash)"
+      },
+      {
+        "command": "i-debugger.installHost",
+        "title": "Install Host Program on IBM i",
+        "category": "i-debugger",
+        "icon": "$(cloud-upload)"
+      }
+    ],
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "i-debugger",
+          "title": "i-debugger",
+          "icon": "images/i-debugger-activitybar.svg"
+        }
+      ]
+    },
+    "views": {
+      "i-debugger": [
+        {
+          "id": "i-debugger.profiles",
+          "name": "Profiles",
+          "icon": "images/i-debugger-activitybar.svg"
+        }
+      ]
+    },
+    "viewsWelcome": [
+      {
+        "view": "i-debugger.profiles",
+        "contents": "Debug a program on IBM i:\n[Debug Program in Batch](command:i-debugger.debugBatch)\n[Attach to Job](command:i-debugger.attach)\n[Wait for a Program Call](command:i-debugger.waitForCall)\nA debug profile saves how a session is started, its breakpoints and the watched variables. There is none yet. Start a session, then save it:\n[Save Debug Profile](command:i-debugger.saveProfile)"
+      }
+    ],
+    "menus": {
+      "view/title": [
+        {
+          "command": "i-debugger.debugBatch",
+          "when": "view == i-debugger.profiles",
+          "group": "navigation@1"
+        },
+        {
+          "command": "i-debugger.attach",
+          "when": "view == i-debugger.profiles",
+          "group": "navigation@2"
+        },
+        {
+          "command": "i-debugger.waitForCall",
+          "when": "view == i-debugger.profiles",
+          "group": "navigation@3"
+        },
+        {
+          "command": "i-debugger.saveProfile",
+          "when": "view == i-debugger.profiles",
+          "group": "navigation@4"
+        },
+        {
+          "command": "i-debugger.installHost",
+          "when": "view == i-debugger.profiles",
+          "group": "host"
+        }
+      ],
+      "view/item/context": [
+        {
+          "command": "i-debugger.startProfile",
+          "when": "view == i-debugger.profiles && viewItem == profile",
+          "group": "inline@1"
+        },
+        {
+          "command": "i-debugger.deleteProfile",
+          "when": "view == i-debugger.profiles && viewItem == profile",
+          "group": "inline@2"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "i-debugger",
+      "properties": {
+        "i-debugger.hostLibrary": {
+          "type": "string",
+          "default": "IDEBUGGER",
+          "scope": "machine-overridable",
+          "description": "Library with the host program IDBG."
+        },
+        "i-debugger.jobQueue": {
+          "type": "string",
+          "default": "QSYS/QUSRNOMAX",
+          "scope": "machine-overridable",
+          "description": "Job queue for programs debugged in batch. The job must start right after it is released."
+        },
+        "i-debugger.profiles": {
+          "type": "object",
+          "default": {},
+          "scope": "resource",
+          "markdownDescription": "Debug profiles: how a session is started, with its breakpoints and watched variables. The command *i-debugger: Save Debug Profile* writes them.",
+          "additionalProperties": {
+            "type": "object",
+            "required": [
+              "configuration"
+            ],
+            "properties": {
+              "configuration": {
+                "type": "object",
+                "description": "Like an entry of launch.json, without type and name."
+              },
+              "breakpoints": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "required": [
+                    "source",
+                    "line"
+                  ],
+                  "properties": {
+                    "source": {
+                      "type": "string",
+                      "description": "Path in the workspace, or a complete URI."
+                    },
+                    "line": {
+                      "type": "integer",
+                      "minimum": 1
+                    },
+                    "condition": {
+                      "type": "string"
+                    },
+                    "enabled": {
+                      "type": "boolean"
+                    }
+                  }
+                }
+              },
+              "watch": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "Variables that are shown under Watched in the Variables view."
+              }
+            }
+          }
+        }
+      }
+    },
+    "breakpoints": [
+      {
+        "language": "rpgle"
+      },
+      {
+        "language": "rpg"
+      },
+      {
+        "language": "sqlrpgle"
+      },
+      {
+        "language": "cl"
+      },
+      {
+        "language": "clle"
+      },
+      {
+        "language": "cobol"
+      },
+      {
+        "language": "c"
+      },
+      {
+        "language": "cpp"
+      }
+    ],
+    "debuggers": [
+      {
+        "type": "i-debugger",
+        "label": "IBM i (i-debugger)",
+        "variables": {
+          "pickJob": "i-debugger.pickJob"
+        },
+        "configurationAttributes": {
+          "launch": {
+            "required": [
+              "program"
+            ],
+            "properties": {
+              "program": {
+                "type": "string",
+                "description": "Program to debug, for example MYLIB/MYPGM."
+              },
+              "command": {
+                "type": "string",
+                "description": "CL command that starts the program in the batch job. Default: CALL PGM(program)."
+              },
+              "additionalPrograms": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "More programs to debug in the same job, for example [\"MYLIB/OTHERPGM\"]."
+              },
+              "servicePrograms": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "Service programs to debug, for example [\"MYLIB/MYSRVPGM\"]."
+              },
+              "jobQueue": {
+                "type": "string",
+                "description": "Job queue, for example QSYS/QUSRNOMAX. Default: the setting i-debugger.jobQueue."
+              },
+              "updateProductionFiles": {
+                "type": "boolean",
+                "default": false,
+                "description": "Allow the program to change files in production libraries (UPDPROD)."
+              },
+              "watch": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "Variables that are shown under Watched in the Variables view, for example [\"COUNT\", \"ORDER.ID\"]."
+              },
+              "profile": {
+                "type": "string",
+                "description": "Name of a debug profile. Its breakpoints are set before the session starts."
+              }
+            }
+          },
+          "attach": {
+            "properties": {
+              "job": {
+                "type": "string",
+                "description": "Qualified name of an active job, for example 123456/MYUSER/QPADEV0001. ${command:pickJob} shows a list of the active jobs."
+              },
+              "program": {
+                "type": "string",
+                "description": "Program to debug, for example MYLIB/MYPGM."
+              },
+              "additionalPrograms": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "More programs to debug in the same job."
+              },
+              "servicePrograms": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "Service programs to debug."
+              },
+              "updateProductionFiles": {
+                "type": "boolean",
+                "default": false,
+                "description": "Allow the program to change files in production libraries (UPDPROD)."
+              },
+              "watch": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "Variables that are shown under Watched in the Variables view, for example [\"COUNT\", \"ORDER.ID\"]."
+              },
+              "profile": {
+                "type": "string",
+                "description": "Name of a debug profile. Its breakpoints are set before the session starts."
+              },
+              "serviceEntryPoint": {
+                "description": "Wait until a job calls the program and debug that job, instead of attaching to a job. true, or the details.",
+                "oneOf": [
+                  {
+                    "type": "boolean"
+                  },
+                  {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                      "user": {
+                        "type": "string",
+                        "description": "Only jobs of this user profile. Default: the user of the connection."
+                      },
+                      "serviceProgram": {
+                        "type": "string",
+                        "description": "Wait for a procedure of this service program, for example MYLIB/MYSRVPGM. Default: the program."
+                      },
+                      "procedure": {
+                        "type": "string",
+                        "description": "Name of the procedure. Default: the main procedure of the program. If it can't be found out, the error lists the names."
+                      },
+                      "condition": {
+                        "type": "string",
+                        "description": "One comparison, for example COUNT = 5 or NAME <> 'ABC'. Jobs that don't meet it run on."
+                      }
+                    }
+                  }
+                ]
+              }
+            }
+          }
+        },
+        "configurationSnippets": [
+          {
+            "label": "IBM i: Debug program in batch",
+            "description": "Submits a job and debugs it",
+            "body": {
+              "type": "i-debugger",
+              "request": "launch",
+              "name": "Debug ${2:MYPGM} in batch",
+              "program": "${1:MYLIB}/${2:MYPGM}",
+              "command": "CALL PGM(${1:MYLIB}/${2:MYPGM})"
+            }
+          },
+          {
+            "label": "IBM i: Attach to job",
+            "description": "Debugs a program in a job that is already active, for example a 5250 session",
+            "body": {
+              "type": "i-debugger",
+              "request": "attach",
+              "name": "Attach to ${2:MYPGM}",
+              "job": "^\"\\${command:pickJob}\"",
+              "program": "${1:MYLIB}/${2:MYPGM}"
+            }
+          },
+          {
+            "label": "IBM i: Wait for a program call",
+            "description": "Service entry point: debugs the first job that calls the program, for example a web service",
+            "body": {
+              "type": "i-debugger",
+              "request": "attach",
+              "name": "Wait for ${2:MYPGM}",
+              "program": "${1:MYLIB}/${2:MYPGM}",
+              "serviceEntryPoint": {
+                "user": "${3:MYUSER}"
+              }
+            }
+          }
+        ]
+      }
+    ]
+  },
+  "scripts": {
+    "clean": "node -e \"for (const d of ['out','out-test']) require('fs').rmSync(d,{recursive:true,force:true})\"",
+    "vscode:prepublish": "npm run clean && node ./esbuild.js --production",
+    "compile": "node ./esbuild.js",
+    "watch": "node ./esbuild.js --watch",
+    "typecheck": "tsc -p ./ --noEmit",
+    "test:host": "sh host/test/build.sh",
+    "test": "npm run typecheck && npm run compile && npm run test:host && tsc -p ./tsconfig.test.json && node --test \"out-test/test/*.test.js\"",
+    "package:vsix": "vsce package --no-dependencies"
+  },
+  "devDependencies": {
+    "@types/node": "^20.0.0",
+    "@types/vscode": "1.90.0",
+    "@vscode/vsce": "^4.0.0",
+    "esbuild": "^0.28.0",
+    "typescript": "^5.9.0"
+  },
+  "overrides": {
+    "glob": "^15.0.9",
+    "minimatch": "^11.0.20"
+  }
+}
