@@ -36,7 +36,9 @@ system -q "CHKOBJ OBJ(QSYS/$LIB) OBJTYPE(*LIB)" 2>/dev/null || cl "CRTLIB LIB($L
 
 # The source is plain ASCII. Its string literals only use characters that are the same in every
 # EBCDIC code page, so the target CCSID 37 works on every system.
-setccsid 819 "$DIR/idbg.c" || echo "Warning: the CCSID of idbg.c could not be set"
+for FILE in "$DIR"/*.c "$DIR"/*.h; do
+  setccsid 819 "$FILE" || echo "Warning: the CCSID of $FILE could not be set"
+done
 
 # OUTPUT(*PRINT): the system command writes the spooled listing to its output
 CRTCMOD="CRTCMOD MODULE($LIB/IDBG) SRCSTMF('$DIR/idbg.c') SYSIFCOPT(*IFSIO) DBGVIEW(*SOURCE) TGTCCSID(37) OUTPUT(*PRINT) TEXT('$TEXT')"

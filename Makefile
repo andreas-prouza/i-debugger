@@ -63,7 +63,7 @@ need-host:
 
 deploy: need-host ## Copy the host program to IBM i and build it (HOST, LIB, DIR). End debug sessions first
 	ssh $(HOST) 'mkdir -p "$(DIR)"'
-	scp -q host/build.sh host/idbg.c host/try.sh "$(HOST):$(DIR)/"
+	scp -q host/*.sh host/*.c host/*.h "$(HOST):$(DIR)/"
 	ssh $(HOST) 'cd "$(DIR)" && sh build.sh $(LIB)'
 
 try: need-host ## Try the host program without VS Code: make try PGM=MYLIB/MYPGM LINE=25

@@ -6,7 +6,8 @@
 !LICENSE
 !images/i-debugger-logo.png
 !images/i-debugger-activitybar.svg
-!host/idbg.c
+!host/*.c
+!host/*.h
 !host/build.sh
 !docs/protocol.md
 !host/try.sh

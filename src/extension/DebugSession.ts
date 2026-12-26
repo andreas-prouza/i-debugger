@@ -1,11 +1,12 @@
 import { HostChannel, HostClient, HostError } from "./HostClient";
-import { check_condition, Condition, debugger_condition, is_c, parse_condition } from "../shared/condition";
-import { global_names } from "../shared/cSource";
+import { check_condition, Condition, debugger_condition, parse_condition } from "../shared/condition";
 import { job_name, object_name, qualified_name, qualified_names } from "../shared/names";
 import { parse_stop, StopInfo, StopReason } from "../shared/protocol";
 import { best_local_file, file_to_view, match_score, Segment, source_name, view_to_file } from "../shared/sourceMap";
 import { string_list } from "../shared/profiles";
-import { base_name, C_CHARACTER, debug_name, element_name, field_labels, is_character, parse_variable, POINTER_TYPE, quote, structure_path, tree_level, Variable } from "../shared/variables";
+import { Frame, SessionContext } from "./sessionTypes";
+import { Variables } from "./Variables";
+import { Watches } from "./Watches";
 
 /**
  * Debug adapter: translates the Debug Adapter Protocol of VS Code into commands for the host program.
@@ -67,50 +68,6 @@ interface Breakpoint {
   line: number;
 }
 
-/** An entry of the call stack. View -1: no debug data */
-interface Frame {
-  thread: string;
-  program: string;
-  library: string;
-  module: string;
-  procedure: string;
-  statement: number;
-  view: number;
-  line: number;
-}
-
-/** What VS Code can expand in the Variables view. Only valid until the program continues. */
-type Container = { frame: Frame } & (
-  /** Hidden: global variables that have the name of a local one. The debugger only finds the local one. */
-  | { kind: "structure", variables: Variable[], path: string, hidden?: Set<string> }
-  | { kind: "array", variable: Variable, indexes: number[] }
-  /** Whatever EVAL returns: an element of an array of data structures, or a watched expression */
-  | { kind: "element", expression: string, array: string, is_watched?: boolean }
-  | { kind: "message", text: string }
-  /** C: the global variables of a source, or what a pointer points to. Only read when it is expanded. */
-  | { kind: "globals", locals: Variable[] }
-  | { kind: "target", expression: string }
-  | { kind: "watch" }
-);
-
-interface Child {
-  name: string;
-  value: string;
-  variablesReference: number;
-  evaluateName?: string;
-  indexedVariables?: number;
-}
-
-/** A variable that stops the program when it changes */
-interface Watch {
-  id: number;
-  expression: string;
-  frame: Frame;
-  is_local: boolean;
-  /** Number of the host program, 0 = not active */
-  number: number;
-}
-
 /** Wait for a call: the first job that comes to this procedure is debugged */
 interface ServiceEntry {
   type: "*PGM" | "*SRVPGM";
@@ -121,10 +78,6 @@ interface ServiceEntry {
   condition_text: string;
 }
 
-/** Bytes of a text in C that are shown */
-const TEXT_LENGTH = 256;
-/** Length of the expressions in one request. The host program reads up to 2047 bytes per field. */
-const EXPRESSIONS_LENGTH = 1500;
 const START_TIMEOUT = 20_000;
 const WAIT_NOTICE = 10_000;
 
@@ -155,16 +108,11 @@ export class DebugSession {
   /** IDs of the threads. The number for VS Code is the index + 1. */
   private readonly thread_ids: string[] = [];
   private threads: { id: number, name: string }[] = [];
-  /** Settable: what can be changed. Names: expressions of all entries, for a watch */
-  private readonly containers = new Map<number, Container & { settable: Map<string, { expression: string, type: number }>, names: Map<string, string> }>();
-  private next_container = 1;
-  private readonly variable_names = new Map<string, Promise<Variable[]>>();
-  private readonly global_names = new Map<number, Promise<string[]>>();
+  private readonly variables: Variables;
+  private readonly watches: Watches;
   private can_invalidate = false;
-  /** Everything VS Code has asked for, by the ID it uses for a data breakpoint */
-  private readonly watches = new Map<string, Watch>();
-  /** Watched variables of the debug configuration, shown in the Variables view */
-  private watch: string[] = [];
+  /** The user has chosen Pause, and the program has not stopped since then */
+  private is_pause_wanted = false;
   /** What VS Code has in its Watch view: it evaluates these expressions at every stop */
   private vscode_watch = new Set<string>();
   private is_new_stop = true;
@@ -184,6 +132,16 @@ export class DebugSession {
   private set_failed!: (error: Error) => void;
 
   constructor(private readonly env: SessionEnvironment, private readonly send: (message: DapMessage) => void) {
+    const context: SessionContext = {
+      request: (command, args) => this.request(command, args),
+      event: (event, body) => this.event(event, body),
+      output: text => this.output(text),
+      log: text => this.env.log(text),
+      language: view => this.language(view),
+      is_source: view => this.views.some(({ index, type }) => index === view && type === "*TEXT"),
+    };
+    this.variables = new Variables(context);
+    this.watches = new Watches(context, this.variables);
     this.expect_ready();
   }
 
@@ -227,7 +185,7 @@ export class DebugSession {
 
   private async run(command: string, args: Record<string, unknown>): Promise<unknown> {
     if (command === "launch" || command === "attach")
-      this.watch = string_list(args.watch);
+      this.variables.watched = string_list(args.watch);
     switch (command) {
       case "initialize":
         this.can_invalidate = args.supportsInvalidatedEvent === true;
@@ -248,7 +206,7 @@ export class DebugSession {
       case "dataBreakpointInfo":
         return this.watch_info(args);
       case "setDataBreakpoints":
-        return this.in_queue(() => this.replace_watches(args));
+        return this.in_queue(() => this.watches.replace(args));
       case "setExceptionBreakpoints":
         return {};
       case "configurationDone":
@@ -262,11 +220,11 @@ export class DebugSession {
       case "stackTrace":
         return this.stack_trace(args);
       case "scopes":
-        return this.scopes(args);
+        return this.variables.scopes(await this.frame(args.frameId));
       case "variables":
-        return { variables: await this.variables(args) };
+        return { variables: await this.variables.variables(args) };
       case "setVariable":
-        return this.set_variable(args);
+        return this.variables.set_variable(args);
       case "source":
         return this.source(args);
       case "evaluate":
@@ -281,6 +239,7 @@ export class DebugSession {
         await this.request("STEP", [command === "next" ? "OVER" : command === "stepIn" ? "INTO" : "OUT", this.thread(args)]);
         return undefined;
       case "pause":
+        this.is_pause_wanted = true;
         await this.request("PAUSE");
         return undefined;
       case "disconnect":
@@ -492,7 +451,7 @@ export class DebugSession {
 
   private is_met(condition: Condition): Promise<boolean> {
     return check_condition(condition, async operand => {
-      const { data } = await this.eval(operand);
+      const { data } = await this.variables.eval(operand);
       if (data.length !== 1)
         throw new Error(`${operand} has more than one value and can't be used in the condition`);
       return data[0][1] ?? "";
@@ -508,8 +467,7 @@ export class DebugSession {
     this.ended = this.attached = false;
     this.views = [];
     this.segments.clear();
-    this.variable_names.clear();
-    this.global_names.clear();
+    this.variables.reset();
     this.thread_ids.length = 0;
     this.expect_ready();
   }
@@ -587,10 +545,10 @@ export class DebugSession {
         if (this.entry_stopped)
           this.entry_stopped(parse_stop(fields));
         else
-          this.stopped(parse_stop(fields));
+          void this.check_stop(parse_stop(fields));
         break;
       case "UNWATCH":
-        this.watch_ended(Number(fields[0]));
+        this.watches.ended(Number(fields[0]));
         break;
       case "ENDED":
         this.ended = true;
@@ -603,14 +561,33 @@ export class DebugSession {
     }
   }
 
+  /** A stop because of a watch only counts if its condition is met */
+  private async check_stop(stop: StopInfo): Promise<void> {
+    const watch = this.watches.find(stop.watch);
+    if (!watch?.condition)
+      return this.stopped(stop);
+    const is_met = await this.watches.is_met(watch, stop.thread);
+    if (!this.host || this.closing)
+      return;
+    if (is_met)
+      return this.stopped(stop);
+    // Something else can be the reason, too. And the host program ignores a pause while the job is stopped.
+    if (stop.flags.slice(0, StopReason.watch).includes("1"))
+      return this.stopped({ ...stop, watch: 0 });
+    if (this.is_pause_wanted)
+      return this.stopped({ ...stop, watch: 0, flags: "0000001000" });
+    await this.request("SKIP").catch(error => this.env.log(`${watch.expression}: ${error}`));
+  }
+
   private stopped(stop: StopInfo): void {
     const is = (reason: number) => stop.flags[reason] === "1";
     this.forget_stop();
     this.stop = stop;
+    this.is_pause_wanted = false;
     const message = [stop.message_id, stop.message].filter(text => text).join(": ");
     if (is(StopReason.condition_failed))
       this.output("The condition of a breakpoint could not be checked.\n");
-    const watch = stop.watch > 0 ? [...this.watches.values()].find(entry => entry.number === stop.watch) : undefined;
+    const watch = this.watches.find(stop.watch);
     if (watch)
       this.output(`${watch.expression} has changed\n`);
     this.event("stopped", {
@@ -745,79 +722,12 @@ export class DebugSession {
     return { breakpoints };
   }
 
-  // ---- Watches: VS Code calls them data breakpoints ----
-
-  /** Can this entry of the Variables view, or this expression, be watched? */
+  /** Watches are data breakpoints in VS Code */
   private async watch_info(args: Record<string, unknown>): Promise<unknown> {
     const name = String(args.name ?? "").trim();
-    const container = this.containers.get(Number(args.variablesReference));
-    const expression = container ? container.names.get(name) : name;
-    const frame = container?.frame ?? (args.frameId ? await this.scope_frame(args.frameId) : undefined);
-    if (!expression || !frame || expression.includes("="))
-      return { dataId: null, description: "This entry can't be watched" };
-
-    const is_local = await this.is_local(expression, frame);
-    const id = [expression, frame.view, ...is_local ? [frame.procedure, frame.thread] : []].join("|");
-    const old = this.watches.get(id);
-    if (!old?.number)
-      this.watches.set(id, { id: old?.id ?? this.watches.size + 1, expression, frame, is_local, number: 0 });
-    return { dataId: id, description: expression, accessTypes: ["write"], canPersist: false };
-  }
-
-  /** IBM i uses the storage of a local variable for something else when its procedure has ended */
-  private async is_local(expression: string, frame: Frame): Promise<boolean> {
-    const language = this.language(frame.view);
-    const name = base_name(expression, language);
-    if (!name)
-      return false;
-    const variables = await this.load_variables(frame).catch(() => []);
-    return variables.some(variable => variable.scope === "LOCAL" && base_name(variable.name, language) === name);
-  }
-
-  private async replace_watches(args: Record<string, unknown>): Promise<unknown> {
-    const wanted = (args.breakpoints ?? []) as { dataId: string, condition?: string, hitCondition?: string }[];
-    for (const [id, watch] of this.watches) {
-      if (watch.number && !wanted.some(entry => entry.dataId === id)) {
-        await this.request("UNWATCH", [watch.number]);
-        watch.number = 0;
-      }
-    }
-    const breakpoints: unknown[] = [];
-    for (const { dataId, condition, hitCondition } of wanted) {
-      const watch = this.watches.get(dataId);
-      if (!watch) {
-        breakpoints.push({ verified: false, message: "Set it again in the Variables view, while the program is stopped" });
-        continue;
-      }
-      if (watch.number) {
-        breakpoints.push({ id: watch.id, verified: true });
-        continue;
-      }
-      try {
-        if (condition || hitCondition)
-          throw new Error("A condition is not possible here");
-        const { expression, frame, is_local } = watch;
-        const { fields: [number, watched, size] } = await this.request("WATCH", [expression, frame.view, frame.line, frame.thread, is_local ? "1" : "0"]);
-        watch.number = Number(number);
-        const message = Number(watched) < Number(size) ? `Only the first ${watched} of ${size} bytes are watched` : undefined;
-        if (message)
-          this.output(`${expression}: ${message}\n`);
-        breakpoints.push({ id: watch.id, verified: true, message });
-      } catch (error) {
-        breakpoints.push({ id: watch.id, verified: false, message: error instanceof Error ? error.message : String(error) });
-      }
-    }
-    return { breakpoints };
-  }
-
-  private watch_ended(number: number): void {
-    const watch = [...this.watches.values()].find(entry => entry.number === number);
-    if (!watch)
-      return;
-    watch.number = 0;
-    const message = `${watch.expression} is not watched any more, because its procedure has ended`;
-    this.output(`${message}\n`);
-    this.event("breakpoint", { reason: "changed", breakpoint: { id: watch.id, verified: false, message } });
+    const entry = this.variables.entry(Number(args.variablesReference), name)
+      ?? { expression: name, frame: args.frameId ? await this.scope_frame(args.frameId) : undefined };
+    return this.watches.info(entry.expression, entry.frame);
   }
 
   // ---- Threads ----
@@ -854,7 +764,7 @@ export class DebugSession {
     this.stacks.clear();
     this.frames = [];
     this.is_new_stop = true;
-    this.containers.clear();
+    this.variables.forget_stop();
   }
 
   private load_frames(stop: StopInfo, thread: string): Promise<Frame[]> {
@@ -868,7 +778,8 @@ export class DebugSession {
         this.env.log(`Call stack: ${error}`);
         return [];
       }).then(frames => {
-        const known = frames.length > 0 || !stop.program || thread !== stop.thread ? frames : [{ ...stop, procedure: "" }];
+        // Without a program it is a placeholder, so that VS Code shows the program as stopped
+        const known = frames.length > 0 || thread !== stop.thread ? frames : [{ ...stop, procedure: "" }];
         if (this.stop === stop)
           this.frames.push(...known);
         return known;
@@ -902,8 +813,6 @@ export class DebugSession {
     const stop = this.stop;
     const thread = this.thread(args) || (stop?.thread ?? "");
     const frames = stop ? await this.load_frames(stop, thread) : [];
-    if (stop && frames.length === 0 && thread === stop.thread)
-      return { stackFrames: [{ id: 1, name: "Stopped (position unknown)", line: 0, column: 0 }], totalFrames: 1 };
     const first = Number(args.startFrame ?? 0);
     const selected = frames.slice(first, args.levels ? first + Number(args.levels) : undefined);
     const result: unknown[] = [];
@@ -913,6 +822,8 @@ export class DebugSession {
   }
 
   private async describe_frame(frame: Frame): Promise<{ name: string, line: number, source?: DapSource, presentationHint?: string }> {
+    if (!frame.program)
+      return { name: "Stopped (position unknown)", line: 0 };
     const program = `${frame.library}/${frame.program}`;
     const inside = [frame.module, frame.procedure].filter(name => name && name !== frame.program);
     const name = inside.length > 0 ? `${inside.pop()} (${[program, ...inside].join(", ")})` : program;
@@ -936,258 +847,6 @@ export class DebugSession {
           sourceReference: frame.view + 1,
         };
     return { name, source, line: path ? position.line : frame.line };
-  }
-
-  // ---- Variables ----
-
-  private add_container(container: Container): number {
-    const reference = this.next_container++;
-    this.containers.set(reference, { ...container, settable: new Map(), names: new Map() });
-    return reference;
-  }
-
-  private async scopes(args: Record<string, unknown>): Promise<unknown> {
-    const frame = await this.frame(args.frameId);
-    if (!frame || frame.view < 0)
-      return { scopes: [] };
-
-    const scopes: unknown[] = [];
-    if (this.watch.length > 0)
-      scopes.push({ name: "Watched", expensive: false, variablesReference: this.add_container({ kind: "watch", frame }) });
-
-    let variables: Variable[];
-    try {
-      variables = await this.load_variables(frame);
-    } catch (error) {
-      const text = error instanceof HostError && error.message_id === "CPF956E"
-        ? "IBM i can't list the variables of this language. Use Watch or the Debug Console."
-        : error instanceof Error ? error.message : String(error);
-      scopes.push({ name: "Locals", expensive: false, variablesReference: this.add_container({ kind: "message", text, frame }) });
-      return { scopes };
-    }
-    const locals = variables.filter(variable => variable.scope === "LOCAL");
-    const globals = variables.filter(variable => variable.scope === "GLOBAL");
-    if (locals.length > 0)
-      scopes.push({ name: "Locals", presentationHint: "locals", expensive: false,
-        variablesReference: this.add_container({ kind: "structure", variables: locals, path: "", frame }) });
-    const is_c_source = is_c(this.language(frame.view)) && this.views.some(view => view.index === frame.view && view.type === "*TEXT");
-    if (is_c_source)
-      scopes.push({ name: "Globals", expensive: true, variablesReference: this.add_container({ kind: "globals", locals, frame }) });
-    else if (globals.length > 0)
-      scopes.push({ name: "Globals", expensive: locals.length > 0,
-        variablesReference: this.add_container({ kind: "structure", variables: globals, path: "", frame,
-          hidden: new Set(tree_level(locals, "").map(({ label }) => label)) }) });
-    return { scopes };
-  }
-
-  /** Names of the variables that can be used in the procedure of a call stack entry */
-  private load_variables(frame: Frame): Promise<Variable[]> {
-    // A block inside of a procedure in C has its own variables
-    const key = [frame.view, frame.procedure, is_c(this.language(frame.view)) ? frame.line : ""].join("|");
-    let names = this.variable_names.get(key);
-    if (!names) {
-      names = this.request("VARS", [frame.view, frame.procedure, frame.line, frame.thread]).then(answer => answer.data.map(parse_variable));
-      this.variable_names.set(key, names);
-    }
-    return names;
-  }
-
-  /** What C expressions are. Those that the debugger doesn't know are left out. */
-  private async describe(expressions: string[], frame: Frame): Promise<Variable[]> {
-    const requests: string[] = [];
-    for (const expression of expressions) {
-      const last = requests.length - 1;
-      if (last >= 0 && requests[last].length + expression.length < EXPRESSIONS_LENGTH)
-        requests[last] += `,${expression}`;
-      else
-        requests.push(expression);
-    }
-    const answers = await Promise.all(requests.map(list => this.request("DESCRIBE", [frame.view, frame.line, frame.thread, list])));
-    return answers.flatMap(answer => answer.data.map(parse_variable));
-  }
-
-  /** Global variables of C: names in the source that the debugger knows, too */
-  private async global_variables(frame: Frame, locals: Variable[]): Promise<Variable[]> {
-    let names = this.global_names.get(frame.view);
-    if (!names) {
-      names = this.request("SOURCE", [frame.view]).then(answer => global_names(answer.data.map(([text = ""]) => text).join("\n")));
-      this.global_names.set(frame.view, names);
-    }
-    const hidden = new Set(tree_level(locals, "").map(({ label }) => label));
-    return this.describe((await names).filter(name => !hidden.has(name)), frame);
-  }
-
-  private async variables(args: Record<string, unknown>): Promise<Child[]> {
-    const container = this.containers.get(Number(args.variablesReference));
-    if (!container)
-      return [];
-    const children = await this.children(container, args);
-    for (const { name, evaluateName } of children)
-      if (evaluateName)
-        container.names.set(name, evaluateName);
-    return children;
-  }
-
-  private async children(container: Container & { settable: Map<string, { expression: string, type: number }> }, args: Record<string, unknown>): Promise<Child[]> {
-    const { frame, settable } = container;
-    const language = this.language(frame.view);
-
-    if (container.kind === "message")
-      return [{ name: "(not available)", value: container.text, variablesReference: 0 }];
-
-    if (container.kind === "watch")
-      return Promise.all(this.watch.map(async expression => {
-        if (expression.includes("="))
-          return { name: expression, value: "(Not a variable)", variablesReference: 0 };
-        const data = await this.eval(expression, frame).then(answer => answer.data,
-          error => [[expression, `(${error instanceof Error ? error.message : String(error)})`]]);
-        if (data.length !== 1)
-          return { name: expression, value: "", evaluateName: expression,
-            variablesReference: this.add_container({ kind: "element", expression, array: expression, is_watched: true, frame }) };
-        settable.set(expression, { expression, type: 0 });
-        return { name: expression, value: data[0][1] ?? "", evaluateName: expression, variablesReference: 0 };
-      }));
-
-    if (container.kind === "globals")
-      return this.children({ ...container, kind: "structure", path: "", variables: await this.global_variables(frame, container.locals) }, args);
-
-    if (container.kind === "target") {
-      const { expression } = container;
-      const variables = await this.describe([expression], frame);
-      if (variables.length === 0)
-        return [{ name: "(not available)", value: await this.value_of(expression, frame), variablesReference: 0 }];
-      if (variables.length === 1 && variables[0].name === expression)
-        return [await this.variable_child(expression, variables[0], frame, settable)];
-      const path = structure_path(expression, variables.map(({ name }) => name));
-      return this.children({ ...container, kind: "structure", path, variables }, args);
-    }
-
-    if (container.kind === "structure")
-      return Promise.all(tree_level(container.variables, container.path).map(async ({ label, path, variable }) => {
-        const evaluateName = debug_name(path, language);
-        if (container.hidden?.has(label))
-          return { name: label, value: "(hidden by the local variable)", variablesReference: 0 };
-        if (!variable)
-          return { name: label, value: "", evaluateName,
-            variablesReference: this.add_container({ kind: "structure", variables: container.variables, path, frame }) };
-        return this.variable_child(label, variable, frame, settable);
-      }));
-
-    if (container.kind === "element") {
-      const { data } = await this.eval(container.expression, frame);
-      const labels = field_labels(data.map(([name]) => name), container.array, !container.is_watched);
-      return data.map(([name, value = ""], index) => {
-        const label = labels[index];
-        settable.set(label, { expression: name, type: 0 });
-        return { name: label, value, evaluateName: name, variablesReference: 0 };
-      });
-    }
-
-    const { variable, indexes } = container;
-    const [low, high] = variable.dimensions[indexes.length] ?? [1, 0];
-    const first = low + (Number(args.start) || 0);
-    const last = Math.min(high, args.count ? first + Number(args.count) - 1 : high);
-    const numbers = Array.from({ length: Math.max(0, last - first + 1) }, (_none, index) => first + index);
-    const name = debug_name(variable.name, language);
-    const in_c = is_c(language);
-    const element = (index: number) => element_name(name, [...indexes, index], in_c);
-    const label = (index: number) => element_name("", [index], in_c);
-
-    if (indexes.length + 1 < variable.dimensions.length)
-      return numbers.map(index =>
-        this.array_child(label(index), { kind: "array", variable, indexes: [...indexes, index], frame }));
-    if (variable.kind === "STRUCTS")
-      return numbers.map(index => ({ name: label(index), value: "", evaluateName: element(index),
-        variablesReference: this.add_container(in_c ? { kind: "target", expression: element(index), frame }
-          : { kind: "element", expression: element(index), array: variable.name, frame }) }));
-    if (in_c && variable.type === POINTER_TYPE) {
-      const pointers = await this.describe(numbers.map(element), frame);
-      return Promise.all(numbers.map(index => this.variable_child(label(index),
-        pointers.find(pointer => pointer.name === element(index)) ?? { ...variable, kind: "SCALAR", name: element(index) }, frame, settable)));
-    }
-
-    numbers.forEach(index => settable.set(label(index), { expression: element(index), type: variable.type }));
-    const range = !in_c && indexes.length === 0 && numbers.length > 1
-      ? await this.eval(`${name}(${first}..${last})`, frame).then(answer => answer.data, () => []) : [];
-    return Promise.all(numbers.map(async (index, position) => ({
-      name: label(index),
-      value: range.length === numbers.length ? range[position][1] ?? "" : await this.value_of(element(index), frame),
-      evaluateName: element(index),
-      variablesReference: 0,
-    })));
-  }
-
-  /** Entry for a variable. Its label doesn't have the names of the data structures around it. */
-  private async variable_child(label: string, variable: Variable, frame: Frame,
-      settable: Map<string, { expression: string, type: number }>): Promise<Child> {
-    const language = this.language(frame.view);
-    const evaluateName = debug_name(variable.name, language);
-    /** The text that starts at an address. A pointer can point to anything, so an error is no surprise. */
-    const c_text = async (length: number) => {
-      const { data } = await this.eval(`*${variable.name} :s ${length}`, frame).catch(() => ({ data: [] as string[][] }));
-      return data.length === 1 ? `"${data[0][1] ?? ""}"` : undefined;
-    };
-    if (variable.kind === "ARRAY" || variable.kind === "STRUCTS") {
-      const child = this.array_child(label, { kind: "array", variable, indexes: [], frame }, evaluateName);
-      if (is_c(language) && variable.type === C_CHARACTER && variable.dimensions.length === 1)
-        child.value = await c_text(Math.min(TEXT_LENGTH, variable.dimensions[0][1] + 1)) ?? child.value;
-      return child;
-    }
-    if (variable.kind === "POINTER") {
-      const text = variable.type === C_CHARACTER ? await c_text(TEXT_LENGTH) : undefined;
-      return { name: label, value: text ?? await this.value_of(evaluateName, frame), evaluateName,
-        variablesReference: this.add_container({ kind: "target", expression: `*${variable.name}`, frame }) };
-    }
-    settable.set(label, { expression: evaluateName, type: variable.type });
-    return { name: label, value: await this.value_of(evaluateName, frame), evaluateName, variablesReference: 0 };
-  }
-
-  private array_child(name: string, container: Container & { kind: "array" }, evaluateName?: string): Child {
-    const { variable, indexes } = container;
-    const [low, high] = variable.dimensions[indexes.length] ?? [1, 0];
-    const in_c = is_c(this.language(container.frame.view));
-    const size = ([from, to]: [number, number]) => in_c ? to + 1 : from === 1 ? to : `${from}..${to}`;
-    return {
-      name, evaluateName,
-      value: `Array(${variable.dimensions.slice(indexes.length).map(size).join(", ")})`,
-      indexedVariables: Math.max(0, high - low + 1),
-      variablesReference: this.add_container(container),
-    };
-  }
-
-  private eval(expression: string, frame?: Frame) {
-    return this.request("EVAL", frame ? [expression, frame.view, frame.line, frame.thread] : [expression]);
-  }
-
-  /** A variable that can't be read must not hide the others */
-  private async value_of(expression: string, frame: Frame): Promise<string> {
-    try {
-      return (await this.eval(expression, frame)).data[0]?.[1] ?? "";
-    } catch (error) {
-      return `(${error instanceof Error ? error.message : String(error)})`;
-    }
-  }
-
-  private async set_variable(args: Record<string, unknown>): Promise<unknown> {
-    const container = this.containers.get(Number(args.variablesReference));
-    const target = container?.settable.get(String(args.name));
-    if (!container || !target)
-      throw new Error("This entry can't be changed");
-    const value = String(args.value ?? "");
-    const assign = async (text: string) => {
-      const { data } = await this.eval(`${target.expression} = ${text}`, container.frame);
-      return { value: data[0]?.[1] ?? "" };
-    };
-    if (is_character(target.type))
-      return assign(quote(value));
-    try {
-      return await assign(value);
-    } catch (error) {
-      // The type of a field in an array is not known: maybe it is text
-      if (target.type !== 0 || !(error instanceof HostError))
-        throw error;
-      return assign(quote(value));
-    }
   }
 
   private async source(args: Record<string, unknown>): Promise<unknown> {
@@ -1214,7 +873,7 @@ export class DebugSession {
       this.vscode_watch.add(expression);
     }
     const frame = args.frameId ? await this.scope_frame(args.frameId) : undefined;
-    const { data } = await this.eval(expression, frame);
+    const { data } = await this.variables.eval(expression, frame);
     if (args.context === "repl" && expression.includes("=") && this.can_invalidate)
       this.event("invalidated", { areas: ["variables"] });
     const result = data.length === 1 ? data[0][1] ?? "" : data.map(([name, value]) => `${name} = ${value ?? ""}`).join("\n");

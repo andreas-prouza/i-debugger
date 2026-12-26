@@ -1,14 +1,17 @@
 # Changelog
 
-## [Unreleased]
+## [0.3.0]
 
 The host program on IBM i needs an update; the extension offers it.
 
-- Watches: right-click a variable and choose *Break on Value Change* to stop the program when it changes
+- Watches: right-click a variable and choose *Break on Value Change* to stop the program when it changes. A watch can have a condition, for example `TOTAL > 500`
 - C and C++: the *Variables* view shows local and global variables, arrays, structures, texts and what pointers point to
 - Conditions of service entry points can have `AND`, `OR` and parentheses. In C and C++, `AND` and `OR` also work in the conditions of breakpoints
 - Jobs with several threads: each thread has its own call stack, variables and steps. `"multiThreaded": true` submits a batch job that may start threads
-- Fixed: member functions and overloaded functions of C++ had no source line in the call stack
+- Fixed: member functions of C++ had no source line in the call stack
+- Fixed: *Continue* after a breakpoint inside of a called procedure stopped again at the end of the last *Step Over*
+- Fixed: after an error while the variables were read, they were missing until the end of the session
+- Fixed: `NOT` in the condition of a service entry point was accepted, but never worked. Now there is a message
 
 ## [0.2.0] - 2026-12-25
 

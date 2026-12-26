@@ -5,6 +5,9 @@ import { object_name, sh_quote } from "./names";
 /** Must be the HOST_VERSION of host/idbg.c */
 export const HOST_VERSION = "0.3.0";
 
+/** What is needed to build it. idbg.c includes the other sources. */
+export const HOST_FILES = ["idbg.c", "state.h", "text.c", "views.c", "breaks.c", "session.c", "commands.c", "variables.c", "run.c", "entries.c", "build.sh"];
+
 /** build.sh writes this text and the version into the text of the program */
 const HOST_TEXT = "i-debugger host program";
 
@@ -50,6 +53,6 @@ export function install_commands(library: string, id: string): { create: string,
       return shell(`umask 077; cat > "$F/${file}"`);
     },
     build: shell(`/QOpenSys/usr/bin/sh "$F/build.sh" ${sh_quote(lib)} </dev/null 2>&1`),
-    remove: shell("rm -f \"$F\"/build.sh \"$F\"/idbg.c \"$F\"/idbg.lst; rmdir \"$F\""),
+    remove: shell(`rm -f ${[...HOST_FILES, "idbg.lst"].map(file => `"$F"/${file}`).join(" ")}; rmdir "$F"`),
   };
 }

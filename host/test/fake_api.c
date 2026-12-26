@@ -50,7 +50,8 @@ static const char *C_SOURCE[] = {
 static const int LINE_OF[STATEMENTS + 1] = { 0, 6, 7, 9, 10, 11, 12, 15, 16 };
 /* Statement 3 calls the procedure ADD. With FAKE_RECURSION, ADD calls itself up to this depth. */
 #define RECURSION 4
-#define NUMBER_OF(s) ((s) * 100)
+/* FAKE_SAME_NUMBER: the statements 2 and 3 have the same number */
+#define NUMBER_OF(s) ((getenv("FAKE_SAME_NUMBER") && (s) == 2 ? 3 : (s)) * 100)
 
 static char handler[21], session_program[64];
 static int  serviced, held, debug_mode, source_debug, active, ended, released, loops;
@@ -67,7 +68,14 @@ static int  watched[4], watch_hit;
 static int  stopped_thread = 1, current_thread = 1, thread2_pc = 7, thread2_runs, thread2_steps, qual_line;
 static int  is_paused;                     /* the last stop was a pause */
 /* FAKE_MAIN: another name for the main procedure */
-static const char *main_name(void) { return getenv("FAKE_MAIN") ? getenv("FAKE_MAIN") : "ORDERS"; }
+static const char *main_name(void) { return getenv("FAKE_OVERLOAD") ? "Order::add(char)" : getenv("FAKE_MAIN") ? getenv("FAKE_MAIN") : "ORDERS"; }
+/* FAKE_OVERLOAD, with FAKE_CPP: the main procedure and ADD have the same name, but other parameters */
+static const char *main_stack_name(void) { return getenv("FAKE_OVERLOAD") ? "add__5OrderFc" : main_name(); }
+/* FAKE_THREAD_ENDS, with FAKE_THREADS: the second thread has ended at the third stop */
+static int stops;
+static int thread_count(void) { return getenv("FAKE_THREADS") && !(getenv("FAKE_THREAD_ENDS") && stops > 2) ? 2 : 1; }
+/* FAKE_ENTRY: this statement is the start of a procedure. Default: the last one */
+static int entry_statement(void) { return !getenv("FAKE_ENTRY") ? 0 : atoi(getenv("FAKE_ENTRY")) > 1 ? atoi(getenv("FAKE_ENTRY")) : STATEMENTS; }
 
 /* FAKE_CPP: the procedure ADD is a function of a class in C++. The call stack has another name for it. */
 static const char *add_name(void) { return getenv("FAKE_CPP") ? "Order::add(int)" : "ADD"; }
@@ -87,7 +95,6 @@ static void call_session(const char *why) {
   idbg_main(4, argv);
 }
 static void put_thread_at(char *b, int off, int thread) { put_int_at(b, off, 0); put_int_at(b, off + 4, thread); }
-static int stops;
 /* Watches have another format than the other stops, and no number of lines */
 static void call_stop(int flag) {
   char pgm[20], type[10], module[10], reason[10], recv[200], msg[544]; int n = 1; char *argv[8];
@@ -95,6 +102,8 @@ static void call_stop(int flag) {
   memset(reason, '0', 10); if (flag < 0) reason[1] = reason[2] = '1'; else reason[flag] = '1';
   memset(recv, 0, sizeof(recv)); put_int_at(recv, 0, stopped_thread == 1 ? statement : thread2_runs ? 4 : thread2_pc); put_thread_at(recv, 4, stopped_thread);
   current_thread = stopped_thread; qual_line = 0;
+  /* FAKE_MANY_LINES: a stop with five lines of the statement view. The thread is not where it is otherwise. */
+  if (getenv("FAKE_MANY_LINES")) { for (n = 1; n < 25; n++) put_int_at(recv, n * 4, 7777); n = 5; }
   if (watch_hit) {
     if (flag >= 0 && flag != 4) reason[4] = '1';
     memset(recv, 0, sizeof(recv)); n = 0x40404040;
@@ -316,7 +325,7 @@ void QteRetrieveStatementView(char *b, int *size, int *id, int *start, int *coun
   put_int_at(b, 0, need); put_int_at(b, 8, 32); put_int_at(b, 12, STATEMENTS); put_int_at(b, 16, 12);
   for (s = 1; s <= STATEMENTS; s++) {
     char *p = b + 32 + (s - 1) * 12;
-    put_int_at(p, 0, NUMBER_OF(s)); put_int_at(p, 4, s == STATEMENTS && getenv("FAKE_ENTRY") ? 2 : s == MAIN_STATEMENTS || s == STATEMENTS ? 3 : 5);   /* FAKE_ENTRY: start of a procedure */
+    put_int_at(p, 0, NUMBER_OF(s)); put_int_at(p, 4, s == entry_statement() ? 2 : s == MAIN_STATEMENTS || s == STATEMENTS ? 3 : 5);
     put_int_at(p, 8, 32 + STATEMENTS * 12 + (s > MAIN_STATEMENTS ? 48 : 0));
   }
   for (s = 0; s < 2; s++) {
@@ -337,7 +346,8 @@ void QWVRCSTK(char *b, int *size, char *fmt, char *job, char *jobfmt, void *e) {
   int indicator, thread;
   memcpy(&indicator, job + 44, 4); memcpy(&thread, job + 52, 4);
   if (memcmp(fmt, "CSTK0100", 8) || memcmp(jobfmt, "JIDF0100", 8) || memcmp(job + 20, "123456                ", 22)
-      || !(indicator == 0 && (thread == 1 || (thread == 2 && getenv("FAKE_THREADS")))) || *size < 2000) { fail(e, "CPF3C53"); return; }
+      || !(indicator == 0 && (thread == 1 || (thread == 2 && getenv("FAKE_THREADS")))) || *size < 2000
+      || (thread == 1 && getenv("FAKE_NO_STACK"))) { fail(e, "CPF3C53"); return; }
   put_int_at(b, 4, 2000); put_int_at(b, 12, 32); put_int_at(b, 16, 0); b[28] = ' ';
   if (thread == 2) {
     if (stopped_thread == 2) p = stack_entry(b, p, "QTEVSIRF", "QSYS", "", "", 0);
@@ -347,7 +357,7 @@ void QWVRCSTK(char *b, int *size, char *fmt, char *job, char *jobfmt, void *e) {
   }
   p = stack_entry(b, p, "QTEVSIRF", "QSYS", "", "", 0);
   if (is_paused && getenv("FAKE_SYSTEM_CALL")) p = stack_entry(b, p, "QRNXIO", "QSYS", "", "", 0);
-  for (d = depth; d > 0; d--) p = stack_entry(b, p, "ORDERS", "TESTLIB", "ORDERS", d > 1 ? add_stack_name() : main_name(), NUMBER_OF(pc[d]));
+  for (d = depth; d > 0; d--) p = stack_entry(b, p, "ORDERS", "TESTLIB", "ORDERS", d > 1 ? add_stack_name() : main_stack_name(), NUMBER_OF(pc[d]));
   p = stack_entry(b, p, "ORDERS", "TESTLIB", "ORDERS", "_QRNP_PEP_ORDERS", 0);
   p = stack_entry(b, p, "CALLER", "TESTLIB", "CALLER", "CALLER", 500);          /* has no debug data */
   stack_entry(b, p, "QCMD", "QSYS", "", "", 0);
@@ -403,7 +413,7 @@ void QteRegSrvEntPntStpHdlr(char *pgm, void *e) {
 }
 
 void QteRetrieveDebuggedThreads(char *b, int *size, char *fmt, char *list, int *n, void *e) {
-  int i, count = getenv("FAKE_THREADS") ? 2 : 1; NEED_DEBUG(e)
+  int i, count = thread_count(); NEED_DEBUG(e)
   if (memcmp(fmt, "THDL0100", 8) || memcmp(list, "*ALL    ", 8) || *n != -1 || *size < 200) { fail(e, "CPF9549"); return; }
   put_int_at(b, 4, 24 + count * 16); put_int_at(b, 12, 24); put_int_at(b, 16, count); put_int_at(b, 20, 16);
   for (i = 1; i <= count; i++) {
@@ -413,7 +423,7 @@ void QteRetrieveDebuggedThreads(char *b, int *size, char *fmt, char *list, int *
 }
 void QteChangeCurrentThread(char *id, void *e) {
   int thread; memcpy(&thread, id + 4, 4); NEED_DEBUG(e)
-  if (thread < 1 || thread > (getenv("FAKE_THREADS") ? 2 : 1)) { fail(e, "CPF9589"); return; }
+  if (thread < 1 || thread > thread_count()) { fail(e, "CPF9589"); return; }
   current_thread = thread;
 }
 
@@ -460,6 +470,10 @@ static int evaluate_c(char *b, int n, int *str, const char *c, int line, void *e
   char v[64]; int i, k;
 #define ADDRESS "SPP:C01253FC3C001110"
   if (!strcmp(c, "%LOCALVARS")) {
+    /* FAKE_NO_LOCALS: they can't be read. If it is a number, only so many times. */
+    static int failed; const char *limit = getenv("FAKE_NO_LOCALS");
+    if (limit && (!atoi(limit) || failed < atoi(limit))) { failed++; fail(e, "CPF7E15"); return 0; }
+    if (getenv("FAKE_UNDERSCORE")) { n = add_class(b, n, str, "__func__", ADDRESS, 10); return add_value(b, n, str, "_extra", "1"); }
     /* A name like "null" in the block can't be read */
     if (line < 13) return add_class(b, n, str, "__func__", ADDRESS, 10);
     if (getenv("FAKE_NULL") && line == 16) { fail(e, "CPF7E15"); return 0; }
@@ -525,6 +539,9 @@ void QteSubmitDebugCommand(void *rb, int *size, int *id, char *cmd, int *len, ch
   }
   if (sscanf(c, "CLEAR WATCH %d", &i) == 1) {
     if (i < 1 || i > 3 || !watched[i]) { fail(e, "CPF7E64"); return; }
+    if (getenv("FAKE_CLEAR_ERROR")) { fail(e, "CPF7E64"); return; }
+    /* FAKE_LATE_WATCH: the variable changes right before its watch is removed */
+    if (getenv("FAKE_LATE_WATCH") && !in_handler) { watch_hit = i; call_stop(4); }
     watched[i] = 0; put_type(b, 12, 18); put_int_at(b, 16, i); put_int_at(b, 8, 1); return;
   }
   /* QUAL alone is remembered. Only the procedure ADD runs in the second thread */

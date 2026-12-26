@@ -1,0 +1,204 @@
+/* Part of idbg.c: constants, types and the variables that all entry points share */
+
+/* Bytes of the protocol, always UTF-8. Never compare them with character literals: those are EBCDIC. */
+#define U_TAB      0x09
+#define U_LF       0x0A
+#define U_CR       0x0D
+#define U_PERCENT  0x25
+
+#define MAX_FIELDS     8
+#define MAX_FIELD      2048
+#define MAX_LINE       4096
+#define MAX_OUT        8192
+#define RING_SIZE      16384
+#define TEXT_WIDTH     255
+#define TEXT_CHUNK     200
+#define MAX_FRAMES     200
+#define MAX_NAME       256
+#define MAX_PROCEDURES 500
+#define MAX_DIMENSIONS 8
+#define MAX_WATCHES    256
+#define MAX_STOP_LINES 3
+#define WATCH_LENGTH   128      /* IBM i can't watch more bytes */
+#define MAX_EXPRESSION 512
+
+/* Classes of variables, as returned by ATTR and EVAL */
+#define CLASS_POINTER  10
+#define CLASS_STRUCT   13
+#define CLASS_ARRAY    14
+
+/* Statement types of a statement view */
+#define STMT_PROC_ENTRY 2
+#define STMT_PROC_EXIT  3
+#define STMT_NORMAL     5
+
+/* ------------------------------------------------------------------ */
+/* Program APIs                                                        */
+/* ------------------------------------------------------------------ */
+
+#pragma linkage(QCAPCMD, OS)
+#pragma linkage(QMHRTVM, OS)
+#pragma linkage(QUSRJOBI, OS)
+#pragma linkage(QWVRCSTK, OS)
+
+void QCAPCMD(char *, int *, void *, int *, char *, char *, int *, int *, void *);
+void QMHRTVM(void *, int *, char *, char *, char *, char *, int *, char *, char *, void *);
+void QUSRJOBI(void *, int *, char *, char *, char *, void *);
+void QWVRCSTK(void *, int *, char *, void *, char *, void *);
+
+typedef struct {
+  int  provided;
+  int  available;
+  char msgid[7];
+  char reserved;
+  char data[512];
+} error_code_t;
+
+/* ------------------------------------------------------------------ */
+/* State, shared by the three entry points                             */
+/* ------------------------------------------------------------------ */
+
+typedef enum { ST_RUNNING, ST_READY, ST_STOPPED } state_t;
+
+typedef struct {
+  char pgm[11];
+  char lib[11];
+  char type[11];
+  char module[11];
+  char view_type[11];
+  char compiler[20];  /* compiler ID: binary, starts with a zero byte, so never handle it as a string */
+  char desc[51];
+  int  number;
+  int  id;            /* view ID, 0 = not registered yet */
+  int  lines;
+  char *statements;   /* only for a statement view: result of QteRetrieveStatementView */
+} view_t;
+
+typedef struct {
+  char pgm[11];
+  char lib[11];
+  char type[11];
+  int  loaded;
+  int  optional;      /* found in the call stack: no messages if it has no debug data */
+} program_t;
+
+/* A line of a view, given by the index of the view */
+typedef struct {
+  int view;
+  int line;
+} position_t;
+
+typedef struct {
+  position_t *items;
+  int         count;
+} positions_t;
+
+/* ID of a thread as the APIs use it. All zero = not known */
+typedef struct {
+  char id[8];
+} thread_t;
+
+/* A variable that stops the program when it changes */
+typedef struct {
+  int      number;        /* number of IBM i, 0 = this entry is free */
+  int      view;
+  int      is_local;      /* its storage is used for something else when the procedure has ended */
+  thread_t thread;        /* the procedure it belongs to */
+  int      depth;
+  char     module[11];
+  char     proc[MAX_NAME];
+} watch_t;
+
+/* What ATTR returns */
+typedef struct {
+  int class;              /* class of the elements if it is an array */
+  int bits;
+  int dimensions;         /* 0 = not an array */
+  int bounds[MAX_DIMENSIONS][2];
+} attributes_t;
+
+/* A breakpoint with a condition */
+typedef struct {
+  position_t  statement;  /* line of the statement view, as in the list of all breakpoints */
+  int         view;
+  char       *command;    /* debug command that sets it */
+} condition_t;
+
+typedef struct {
+  char pgm[11];
+  char lib[11];
+  char module[11];
+  char proc[MAX_NAME];
+  int  statement;     /* statement number */
+  int  depth;         /* number of call stack entries up to this one */
+  int  view;          /* view and line of the position, view -1 = no debug data */
+  int  line;
+  int  statement_view;
+  int  is_position;   /* the entry where the program has stopped */
+} frame_t;
+
+static char      g_own_lib[11] = "*LIBL";
+static char      g_job[29] = "";          /* number/user/name of the debugged job */
+static state_t   g_state = ST_RUNNING;
+static int       g_attached = 0;
+static int       g_started = 0;           /* QteStartSourceDebug was successful */
+static int       g_held = 0;              /* the job was attached while it was held */
+static int       g_ready = 0;             /* READY was sent */
+static int       g_ended = 0;             /* ENDED was sent */
+static int       g_resume = 0;            /* leave the command loop of the handler */
+static int       g_quit = 0;
+static time_t    g_active_since = 0;
+
+static view_t   *g_views = NULL;
+static int       g_view_count = 0;
+static program_t *g_programs = NULL;
+static int       g_program_count = 0;
+
+static int       g_stop_view = -1;        /* view that shows the current stop position */
+static int       g_stop_line = 0;         /* line of this view */
+static int       g_stop_statement = 0;    /* line of its statement view, 0 = not known */
+
+static char      g_stop_pgm[11] = "";     /* program and module of the stop position */
+static char      g_stop_module[11] = "";
+
+static frame_t   g_frames[MAX_FRAMES];
+static int       g_frame_count = 0;
+
+static positions_t g_user = { NULL, 0 };  /* breakpoints of the client, as lines of statement views */
+static positions_t g_temporary = { NULL, 0 };  /* breakpoints of a step out */
+static condition_t *g_conditions = NULL;  /* breakpoints of the client that have a condition */
+static int       g_condition_count = 0;
+static int       g_stop_frame = 0;        /* call stack entry of the stop position */
+static int       g_out_depth = 0;         /* a step out ends at this depth of the call stack, 0 = none */
+
+static thread_t  g_out_thread;            /* thread of the step out */
+
+static thread_t  g_stop_thread;           /* thread that has stopped */
+static thread_t  g_thread;                /* thread that EVAL, STEP and WATCH use at the moment */
+
+static watch_t   g_watches[MAX_WATCHES];
+
+static int       g_step_active = 0;       /* a step has not ended yet, maybe because of another stop */
+static int       g_step_dropped = 0;      /* the client has chosen GO since then: it is no stop when it ends */
+static int       g_skipped = 0;           /* steps through generated code */
+
+static int       g_service_entry = 0;     /* this program waits for a service entry point */
+static int       g_caught = 0;            /* a job was caught, let all others run */
+
+static iconv_t   g_to_utf8;
+static iconv_t   g_from_utf8;
+
+/* Input that was read but not processed yet */
+static char      g_ring[RING_SIZE];
+static int       g_ring_len = 0;
+static int       g_eof = 0;
+static int       g_input_flags = -1;
+
+/* A line on its way to the client, with the number of bytes that are written */
+typedef struct {
+  const char  *b;
+  int          n;
+  volatile int sent;
+} output_t;
+
+static output_t *volatile g_output = NULL;

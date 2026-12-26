@@ -14,15 +14,15 @@ npm run package:vsix
 ## Architecture
 
 - `src/shared/`: pure code, no `vscode`, no I/O.
-- `src/extension/DebugSession.ts`: debug adapter (DAP). Must not import `vscode`; everything outside comes through `SessionEnvironment`.
+- `src/extension/DebugSession.ts`: debug adapter (DAP). `Variables.ts` has the *Variables* view, `Watches.ts` the watches; both use the session through `SessionContext`. None of them may import `vscode`; everything outside comes through `SessionEnvironment`.
 - `src/extension/HostClient.ts`: requests, answers and events of the host program.
 - `src/extension/IBMi.ts`: the only file that uses the Code for IBM i API.
-- `host/idbg.c`: one program, four entry points (main, debug session handler, program-stop handler, service entry point handler), told apart by `argc`. They share static variables, so the program needs its named activation group.
+- `host/idbg.c`: one program, four entry points (main, debug session handler, program-stop handler, service entry point handler), told apart by `argc`. It includes the other files of `host/` (`HOST_FILES` in `src/shared/hostProgram.ts`), so they stay one module. The entry points share static variables, so the program needs its named activation group.
 - `host/test/fake_api.c`: simulated APIs. It follows the IBM documentation; it proves nothing where the documentation is silent.
 
 ## Rules
 
-- `host/idbg.c`: C89 style (declarations first, `/* */` comments), as ILE C compiles it.
+- `host/*.c`, `host/*.h`: C89 style (declarations first, `/* */` comments), as ILE C compiles it.
 - Never use characters that depend on the EBCDIC code page in C string literals: `[ ] { } \ ^ ~ | # @ $ !`. This also excludes scan sets like `%[^/]`.
 - Input is read without waiting (`O_NONBLOCK`): a handler can take the data between `select()` and `read()`.
 - `HOST_VERSION` in `host/idbg.c` and `src/shared/hostProgram.ts` must be equal. Raise it with every change of the host program that is released; the extension then offers the update.

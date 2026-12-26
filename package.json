@@ -3,7 +3,7 @@
   "displayName": "i-debugger: Debugger for IBM i",
   "description": "Debug batch and interactive jobs on IBM i over your SSH connection, without the IBM i Debug Service",
   "publisher": "andreas-prouza",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "preview": true,
   "icon": "images/i-debugger-logo.png",
   "keywords": [

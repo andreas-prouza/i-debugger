@@ -715,8 +715,8 @@ test("watch: the program stops when a variable changes", async () => {
   await client.set_breakpoints(MEMBER, 4);
   await client.until_stopped("configurationDone");
   const dataId = await watch("Globals", "COUNT");
-  // IBM i has no condition for a watch
-  assert.equal((await client.request("setDataBreakpoints", { breakpoints: [{ dataId, condition: "x" }] })).breakpoints[0].verified, false);
+  for (const wrong of [{ condition: "x" }, { hitCondition: "3" }])
+    assert.equal((await client.request("setDataBreakpoints", { breakpoints: [{ dataId, ...wrong }] })).breakpoints[0].verified, false);
   const { breakpoints } = await client.request("setDataBreakpoints", { breakpoints: [{ dataId }, { dataId: "from another session" }] });
   assert.deepEqual(breakpoints.map((entry: any) => entry.verified), [true, false]);
 
@@ -921,4 +921,282 @@ test("service entry point with AND and OR in the condition", async () => {
   assert.equal((await client.request("threads")).threads[0].name, "123456/ME/CALL1");
   assert.ok(!client.messages.some(message => /Only the first call/.test(message.body?.output)));
   await client.request("disconnect");
+});
+
+/** Attach to a job that runs in a loop, without VS Code: for what only the host program knows */
+async function loop(env: NodeJS.ProcessEnv): Promise<{ host: HostClient, view: string, events: [string, ...string[]][], next: (name: string) => Promise<string[]> }> {
+  client = new Client({ env });
+  const events: [string, ...string[]][] = [];
+  const host = new HostClient(client.open(), (name, fields) => { events.push([name, ...fields]); }, () => undefined);
+  let position = 0;
+  const next = async (name: string) => {
+    for (const limit = Date.now() + 9_000; Date.now() < limit; await new Promise(resolve => setTimeout(resolve, 10)))
+      while (position < events.length) {
+        const event = events[position++];
+        if (event[0] === name)
+          return event.slice(1);
+      }
+    throw new Error(`No ${name}: ${JSON.stringify(events)}`);
+  };
+  await host.request("ATTACH", ["123456/ME/LOOP", "0", "0", "TESTLIB/ORDERS"]);
+  const view = (await host.request("VIEWS")).data.find(fields => fields.includes("*TEXT"))![0];
+  return { host, view, events, next };
+}
+
+test("call stack: two statements of a procedure with the same number", async () => {
+  await launch({ env: { FAKE_SAME_NUMBER: "1" } });
+  await client.set_breakpoints(MEMBER, 13);
+  await client.until_stopped("configurationDone");
+  // Statement 300 is at line 5 and at line 7. The first one is shown, as there is no way to know it.
+  assert.deepEqual((await stack()).slice(0, 2), ["ADD (TESTLIB/ORDERS):13", "TESTLIB/ORDERS:5"]);
+  await client.request("disconnect");
+});
+
+test("a stop with many lines of the statement view", async () => {
+  await launch({ env: { FAKE_MANY_LINES: "1", FAKE_THREADS: "1" } });
+  await client.set_breakpoints(MEMBER, 13);
+  const stopped = await client.until_stopped("configurationDone");
+  assert.deepEqual([stopped.body.reason, stopped.body.threadId], ["breakpoint", 1]);
+  assert.equal((await stack())[0], "ADD (TESTLIB/ORDERS):13");
+  assert.deepEqual((await client.request("threads")).threads.map((thread: any) => thread.name), ["Initial thread 1", "Thread 2"]);
+  await client.request("disconnect");
+});
+
+test("watch: a change right before another procedure starts is a stop", async () => {
+  // The last line of ADD looks like the start of a procedure. The watch belongs to its caller.
+  const { host, view, next } = await loop({ FAKE_ENTRY: "1" });
+  await host.request("BREAK", [view, 9]);
+  await next("STOP");
+  await host.request("CLEAR", [view, 9]);
+  await host.request("WATCH", ["count", view, 9, "", "1"]);
+  await host.request("GO");
+  const stop = await next("STOP");
+  assert.deepEqual([stop[0], stop[5]], ["0000100000", "8"]);
+  await host.request("QUIT");
+});
+
+test("watch: a procedure that calls itself doesn't hide a change", async () => {
+  await launch({ env: { FAKE_ENTRY: "7", FAKE_RECURSION: "1" } });
+  await client.set_breakpoints(MEMBER, 13);
+  await client.until_stopped("configurationDone");
+  const dataId = await watch("Locals", "EXTRA");
+  await client.request("setDataBreakpoints", { breakpoints: [{ dataId }] });
+  await client.set_breakpoints(MEMBER);
+  assert.equal((await client.until_stopped("continue")).body.reason, "data breakpoint");
+  // In the first call after the change, not after all of them
+  assert.equal((await stack()).filter(entry => entry.startsWith("ADD")).length, 2);
+  await client.request("disconnect");
+});
+
+test("watch: C++ functions with the same name", async () => {
+  // Stopped in Order::add(int), the watch is for its caller Order::add(char)
+  const { host, view, events, next } = await loop({ FAKE_C: "1", FAKE_CPP: "1", FAKE_OVERLOAD: "1" });
+  await host.request("BREAK", [view, 15]);
+  await next("STOP");
+  await host.request("CLEAR", [view, 15]);
+  await host.request("WATCH", ["count", view, 9, "", "1"]);
+  // The next changes are in Order::add(int), then at statement 1 of the next round
+  for (const statement of ["8", "2"]) {
+    await host.request("GO");
+    assert.equal((await next("STOP"))[5], statement);
+  }
+  assert.ok(!events.some(([name]) => name === "UNWATCH"));
+  await host.request("QUIT");
+});
+
+test("watch: no stop for a watch that is being removed", async () => {
+  for (const env of [{ FAKE_LATE_WATCH: "1" }, { FAKE_CLEAR_ERROR: "1" }] as NodeJS.ProcessEnv[]) {
+    const { host, view, events, next } = await loop(env);
+    await host.request("BREAK", [view, 9]);
+    await next("STOP");
+    const { fields: [number] } = await host.request("WATCH", ["count", view, 9, "", "0"]);
+    await host.request("CLEAR", [view, 9]);
+    await host.request("GO");
+    await next("STOP");
+    await host.request("GO");
+    const before = events.length;
+    await host.request("UNWATCH", [number]).catch(error => assert.match(String(error), /CPF7E64/));
+    await new Promise(resolve => setTimeout(resolve, 300));
+    // A stop that came before UNWATCH is right
+    assert.ok(events.slice(before).length === 0, JSON.stringify(events));
+    await host.request("QUIT");
+  }
+});
+
+test("watch: an error while one is removed doesn't stop the others", async () => {
+  await launch({ env: { FAKE_CLEAR_ERROR: "1" } });
+  await client.set_breakpoints(MEMBER, 4);
+  await client.until_stopped("configurationDone");
+  const count = await watch("Globals", "COUNT");
+  const name = await watch("Globals", "NAME");
+  await client.request("setDataBreakpoints", { breakpoints: [{ dataId: count }] });
+  const { breakpoints } = await client.request("setDataBreakpoints", { breakpoints: [{ dataId: name }] });
+  assert.equal(breakpoints[0].verified, true, breakpoints[0].message);
+  // COUNT changes first, but it isn't watched any more
+  assert.equal((await client.until_stopped("continue")).body.description, "NAME has changed");
+  await client.request("disconnect");
+});
+
+test("watch: a global variable after the end of the thread it was set in", async () => {
+  await launch({ env: { FAKE_THREADS: "1", FAKE_THREAD_ENDS: "1" } });
+  await client.set_breakpoints(MEMBER, 7);
+  await client.until_stopped("configurationDone");
+  assert.equal((await client.request("threads")).threads.length, 2);
+  const { stackFrames: [second] } = await client.request("stackTrace", { threadId: 2 });
+  const { dataId } = await client.request("dataBreakpointInfo", { name: "count", frameId: second.id });
+  const set = async (...breakpoints: object[]) => (await client.request("setDataBreakpoints", { breakpoints })).breakpoints;
+  assert.equal((await set({ dataId }))[0].verified, true);
+  await set();
+  await client.until_stopped("next");
+  await client.until_stopped("next");
+  assert.equal((await client.request("threads")).threads.length, 1);
+  const [again] = await set({ dataId });
+  assert.equal(again.verified, true, again.message);
+  await client.request("disconnect");
+});
+
+test("a stop at an unknown position doesn't show another thread", async () => {
+  await launch({ env: { FAKE_THREADS: "1", FAKE_NO_STACK: "1" } });
+  await client.request("configurationDone");
+  await client.until_stopped("pause");
+  assert.equal((await client.request("threads")).threads.length, 2);
+  const { stackFrames: [second] } = await client.request("stackTrace", { threadId: 2 });
+  const { stackFrames: [unknown] } = await client.request("stackTrace", { threadId: 1 });
+  assert.equal(unknown.name, "Stopped (position unknown)");
+  assert.notEqual(unknown.id, second.id);
+  assert.deepEqual((await client.request("scopes", { frameId: unknown.id })).scopes, []);
+  await client.request("disconnect");
+});
+
+test("C: local variables that start with an underscore", async () => {
+  await launch_c(15, { FAKE_UNDERSCORE: "1" });
+  assert.deepEqual((await children(await scope("Locals"))).map(entry => entry.name), ["_extra"]);
+  await client.request("disconnect");
+});
+
+test("C: global variables if the local ones can't be read, and another try", async () => {
+  await launch_c(15, { FAKE_NO_LOCALS: "2" });
+  assert.match((await children(await scope("Locals")))[0].value, /can't list the variables|CPF7E15/);
+  assert.deepEqual((await children(await scope("Globals"))).map(entry => entry.name), ["count", "ds", "name"]);
+  assert.equal((await children(await scope("Locals")))[0].name, "extra");
+  await client.request("disconnect");
+});
+
+/** Attach to a job in which COUNT is 1 and 2 by turns, and watch COUNT */
+async function watch_count(condition: string, env: NodeJS.ProcessEnv = {}): Promise<{ dataId: string, set: (condition?: string) => Promise<any> }> {
+  client = new Client({ env });
+  await client.request("initialize");
+  await client.request("attach", { program: "TESTLIB/ORDERS", job: "123456/ME/LOOP" });
+  await client.event("initialized");
+  const from = client.messages.length;
+  await client.set_breakpoints(MEMBER, 7);
+  await client.request("configurationDone");
+  await client.wait(message => message.event === "stopped", from);
+  const dataId = await watch("Globals", "COUNT");
+  const set = async (text?: string) => (await client.request("setDataBreakpoints", { breakpoints: [{ dataId, condition: text }] })).breakpoints[0];
+  assert.deepEqual(await set(condition), { id: 1, verified: true, message: undefined });
+  await client.set_breakpoints(MEMBER);
+  return { dataId, set };
+}
+const count_is = async () => (await client.request("evaluate", { expression: "count", frameId: (await client.top_frame()).id })).result;
+
+test("watch with a condition", async () => {
+  const { set } = await watch_count("COUNT = 1");
+  for (let i = 0; i < 2; i++) {
+    const { body } = await client.until_stopped("continue");
+    assert.deepEqual([body.reason, body.description, await count_is()], ["data breakpoint", "COUNT has changed", "1"]);
+  }
+  // Another condition for an active watch. IBM i would refuse to set the watch twice.
+  assert.deepEqual(await set("COUNT > 1 AND NAME = 'A'"), { id: 1, verified: true, message: undefined });
+  await client.until_stopped("continue");
+  assert.equal(await count_is(), "2");
+  // Without a condition, it stops at every change again
+  await set();
+  await client.until_stopped("continue");
+  assert.equal(await count_is(), "1");
+  await client.until_stopped("continue");
+  assert.equal(await count_is(), "2");
+  // A wrong one ends the watch
+  assert.match((await set("NOT COUNT = 1")).message, /NOT is not possible/);
+  await client.request("continue");
+  await new Promise(resolve => setTimeout(resolve, 300));
+  assert.equal(client.messages.filter(message => message.event === "stopped").length, 6);
+  await client.request("disconnect");
+});
+
+test("watch with a condition that can't be checked: rather stop", async () => {
+  await watch_count("NIX = 1");
+  assert.equal((await client.until_stopped("continue")).body.reason, "data breakpoint");
+  assert.ok(client.messages.some(message => /The condition for COUNT could not be checked. CPF7E12/.test(message.body?.output)));
+  await client.request("disconnect");
+});
+
+test("watch with a condition: a pause, a breakpoint and steps work as usual", async () => {
+  await watch_count("COUNT = 99");
+  await client.request("continue");
+  for (let i = 0; i < 5; i++) {
+    assert.equal((await client.until_stopped("pause")).body.reason, "pause");
+    await client.request("continue");
+  }
+  await client.until_stopped("pause");
+  // A breakpoint at the line where the watch is reported: COUNT is changed in line 4
+  await client.set_breakpoints(MEMBER, 5);
+  assert.equal((await client.until_stopped("continue")).body.reason, "breakpoint");
+  assert.equal((await client.top_frame()).line, 5);
+
+  // COUNT is changed in ADD, during the step over its call and during the step out
+  await client.set_breakpoints(MEMBER, 7);
+  await client.until_stopped("continue");
+  await client.set_breakpoints(MEMBER, 13);
+  await client.until_stopped("continue");
+  assert.equal((await client.until_stopped("stepOut")).body.reason, "step");
+  assert.equal((await client.top_frame()).line, 8);
+  await client.set_breakpoints(MEMBER, 7);
+  await client.until_stopped("continue");
+  await client.set_breakpoints(MEMBER);
+  assert.equal((await client.until_stopped("next")).body.reason, "step");
+  assert.equal((await client.top_frame()).line, 8);
+  await client.request("disconnect");
+});
+
+test("watch with a condition: step out of a procedure that calls itself", async () => {
+  await launch({ env: { FAKE_RECURSION: "1" } });
+  await client.set_breakpoints(MEMBER, 13);
+  await client.until_stopped("configurationDone");
+  const dataId = await watch("Globals", "COUNT");
+  await client.request("setDataBreakpoints", { breakpoints: [{ dataId, condition: "COUNT = 99" }] });
+  await client.until_stopped("continue");
+  await client.set_breakpoints(MEMBER);
+  assert.equal((await stack()).filter(entry => entry.startsWith("ADD")).length, 2);
+  assert.equal((await client.until_stopped("stepOut")).body.reason, "step");
+  assert.equal((await stack()).filter(entry => entry.startsWith("ADD")).length, 1);
+  await client.request("disconnect");
+});
+
+test("continue ends a step that was interrupted", async () => {
+  // By a breakpoint in the called procedure
+  await launch();
+  await client.set_breakpoints(MEMBER, 7, 13);
+  await client.until_stopped("configurationDone");
+  assert.equal((await client.until_stopped("next")).body.reason, "breakpoint");
+  await client.set_breakpoints(MEMBER, 9);
+  assert.equal((await client.until_stopped("continue")).body.reason, "breakpoint");
+  assert.equal((await client.top_frame()).line, 9);
+  assert.equal((await client.until_stopped("next")).body.reason, "step");
+  await client.request("disconnect");
+
+  // By a watch, and a new step replaces the first one
+  for (const command of ["continue", "stepOut"]) {
+    await launch();
+    await client.set_breakpoints(MEMBER, 7);
+    await client.until_stopped("configurationDone");
+    const dataId = await watch("Globals", "COUNT");
+    await client.request("setDataBreakpoints", { breakpoints: [{ dataId }] });
+    await client.set_breakpoints(MEMBER, 9);
+    assert.equal((await client.until_stopped("next")).body.reason, "data breakpoint");
+    assert.equal((await stack())[0], "ADD (TESTLIB/ORDERS):14");
+    assert.equal((await client.until_stopped(command)).body.reason, command === "continue" ? "breakpoint" : "step");
+    assert.equal((await client.top_frame()).line, command === "continue" ? 9 : 8);
+    await client.request("disconnect");
+  }
 });

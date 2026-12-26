@@ -4,6 +4,7 @@ import Module from "node:module";
 import { readFileSync } from "node:fs";
 import * as path from "node:path";
 import { after, test } from "node:test";
+import { HOST_FILES } from "../shared/hostProgram";
 
 /** Loads the bundled extension with a stub of the vscode module and a stub of Code for IBM i */
 
@@ -192,12 +193,12 @@ test("the extension runs a session over the connection of Code for IBM i", async
     return { code: 0, output: "" };
   };
   assert.equal(await resolve(), configuration);
-  assert.equal(commands.length, 5);
+  assert.equal(commands.length, HOST_FILES.length + 3);
   assert.match(commands[0], /umask 077; mkdir/);
   assert.match(written[1], /int main\(int argc/);
-  assert.match(written[2], /CRTCMOD/);
-  assert.match(commands[3], /build\.sh" '\\''IDEBUGGER'\\''/);
-  assert.match(commands[4], /rmdir/);
+  assert.match(written[HOST_FILES.length], /CRTCMOD/);
+  assert.match(commands.at(-2)!, /build\.sh" '\\''IDEBUGGER'\\''/);
+  assert.match(commands.at(-1)!, /rmdir/);
   assert.match(dialogs.at(-1)!, /is installed/);
 
   // It is there now: no more questions

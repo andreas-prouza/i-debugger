@@ -20,14 +20,15 @@ The extension starts `system -bs "CALL PGM(IDEBUGGER/IDBG) PARM('IDEBUGGER')"` o
 | `BREAK` | view, line, condition (optional, for example `COUNT = 5`) | line the breakpoint really is on |
 | `CLEAR` | view, line | line |
 | `EVAL` | expression, view and line (optional: the scope, for example a caller), thread (optional) | one data line per value: name, value |
-| `WATCH` | variable, view and line (the scope), thread, local variable (0/1) | number of the watch, watched bytes, size of the variable |
-| `UNWATCH` | number of the watch | |
+| `WATCH` | variable, view and line (the scope), thread (empty for a global variable), local variable (0/1) | number of the watch, watched bytes, size of the variable |
+| `UNWATCH` | number of the watch. After an error, `IDBG` ignores this watch | |
 | `THREADS` | | one data line per thread: thread, initial thread (0/1), state (0 = runs, 1 = stopped, 2 = waits for the stopped one) |
 | `STACK` | thread (optional) | one data line per call stack entry, the current position first: program, library, module, procedure, statement number, view (-1 = no debug data), line |
 | `VARS` | view, procedure, line and thread (needed for C and C++) | one data line per variable: `LOCAL` or `GLOBAL`, `SCALAR`, `ARRAY`, `STRUCTS` (array of a data structure) or `POINTER` (C and C++), type number of IBM i (for an array of its elements, for a pointer of its target, 0 = unknown), bounds (`1:500,1:3`), name |
 | `DESCRIBE` | view and line (the scope), thread, C expressions separated by commas | the same as `VARS`, always with `GLOBAL`. Expressions the debugger doesn't know are left out |
 | `STEP` | `OVER`, `INTO` or `OUT`, thread (optional) | |
 | `GO` | | |
+| `SKIP` | | go on after a watch as if it had not stopped the program: a step or step out goes on |
 | `PAUSE` | | |
 | `QUIT` | end the job (0/1) | |
 | `SEPSTART` | `*PGM` or `*SRVPGM`, program | |
@@ -39,9 +40,11 @@ A view is given by its index. `*TEXT` is the first source view.
 
 A thread is given by its ID, 16 hex digits. Without it, the command uses the thread that has stopped.
 
-`STEP`, `EVAL`, `STACK`, `WATCH`, `VARS` for C and `DESCRIBE` need a stopped program.
+`STEP`, `SKIP`, `EVAL`, `STACK`, `WATCH`, `VARS` for C and `DESCRIBE` need a stopped program.
 
 `STEP OUT` has no function on IBM i: `IDBG` sets breakpoints on all statements of the caller and removes them at the next stop. A stop in a deeper, recursive call or in another thread is skipped. A breakpoint with a condition is replaced by one without for this time, and set again afterwards.
+
+A step goes on after a breakpoint, a watch or a pause, and no API ends it. After `GO`, `IDBG` ignores the stop at its end. A new `STEP` replaces it.
 
 IBM i doesn't tell which procedure is the main one. `ENTRY` takes the one with the name of the module, then `main`, then the only one. Everything else is an error.
 
@@ -107,6 +110,7 @@ What the system does (seen on 7.5, partly documented):
 - `WATCH` must be alone in a command, so the scope is set with a separate `QUAL` before it. `EVAL %LOCALVARS` needs that, too.
 - Not more than 128 bytes can be watched. Of a larger array in RPG, `WATCH` without a length only takes the first element. Arrays of C are refused; `WATCH *name : length` works.
 - The address is fixed. After the end of a procedure, its storage is used again, and the watch stops the program at any other place. `IDBG` then looks for the procedure in the call stack. If it is gone, `IDBG` removes the watch, sends `UNWATCH` and lets the program run on. A step that is active goes on.
+- There are no conditions. The extension checks them after `STOP` and sends `SKIP` if they are not met.
 - A new call of the procedure often gets the same storage. Then the watch stays, but the first value that is set before the first line of the procedure is no stop.
 - The stop handler gets the position in another format than for a breakpoint, and the number of lines isn't set.
 

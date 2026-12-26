@@ -1,5 +1,5 @@
 /**
- * Condition of a service entry point, for example  COUNT = 5 AND (NAME = 'ABC' OR NAME = 'XYZ').
+ * Condition of a service entry point or a watch, for example  COUNT = 5 AND (NAME = 'ABC' OR NAME = 'XYZ').
  *
  * IBM i can't check it: a job that comes to a service entry point with a condition waits forever.
  * So the extension reads both sides of each comparison and compares them. It never sends the whole
@@ -40,8 +40,19 @@ function split(text: string, word: "AND" | "OR"): string[] {
   return [...parts, text.slice(start)];
 }
 
+/** An operand like TAB(1), but not one side of  NOT (A = 1) */
+function is_operand(text: string): boolean {
+  let depth = 0;
+  for (const [part] of text.matchAll(PARTS)) {
+    depth += part === "(" ? 1 : part === ")" ? -1 : 0;
+    if (depth < 0)
+      return false;
+  }
+  return depth === 0 && text.trim() !== "";
+}
+
 function wrong_condition(text: string): Error {
-  return new Error(`The condition of a service entry point needs comparisons like COUNT = 5, joined with AND or OR: ${text}`);
+  return new Error(`The condition needs comparisons like COUNT = 5, joined with AND or OR: ${text}`);
 }
 
 /** The text inside of parentheses that are around all of it. An index like TAB(1) is something else. */
@@ -67,8 +78,10 @@ export function parse_condition(text: string): Condition {
   const inner = inside_parentheses(text.trim());
   if (inner !== undefined)
     return parse_condition(inner);
+  if (/^\s*\*?NOT(?=[\s(])/i.test(text))
+    throw new Error(`NOT is not possible in this condition. Use another comparison, for example <> instead of =: ${text.trim()}`);
   const [, left = "", operator = "", right = ""] = COMPARISON.exec(text) ?? [];
-  if (!left.trim() || !right.trim())
+  if (!is_operand(left) || !is_operand(right))
     throw wrong_condition(text);
   return { left, operator, right };
 }

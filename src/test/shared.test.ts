@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import * as path from "node:path";
-import { HOST_VERSION, host_state, host_state_sql, install_commands } from "../shared/hostProgram";
+import { HOST_FILES, HOST_VERSION, host_state, host_state_sql, install_commands } from "../shared/hostProgram";
 import { breakpoint_changes, merge_profiles, read_profiles, saved_configuration } from "../shared/profiles";
 import { check_condition, compare, debugger_condition, is_text, literal_value, parse_condition } from "../shared/condition";
 import { global_names } from "../shared/cSource";
@@ -101,6 +101,11 @@ test("condition of a service entry point", async () => {
   for (const wrong of ["", "COUNT", "= 5", "A = 'x", "A == 5", "A = B = C", "A = 1 AND", "AND A = 1", "A = 1 OR (B = 2", "A = 1 AND OR B = 2", "()", "(A) AND B = 1"])
     assert.throws(() => parse_condition(wrong), /needs comparisons/, wrong);
   // AND binds stronger than OR. An index and a text are not part of the structure.
+  for (const wrong of ["NOT (A = 1)", "not(A = 1) AND B = 2", "*NOT A = 1", "B = 2 OR NOT A = 1"])
+    assert.throws(() => parse_condition(wrong), /NOT is not possible/, wrong);
+  for (const wrong of ["TAB(A = 1)", "!(A = 1)", "A) = (1"])
+    assert.throws(() => parse_condition(wrong), /needs comparisons/, wrong);
+  assert.deepEqual(parse_condition("NOTE = 1"), { left: "NOTE", operator: "=", right: "1" });
   const both = parse_condition("tab(i) = 1 or (A = 'x OR (y' OR B<2)and C > 3");
   assert.deepEqual(both, { join: "OR", parts: [
     { left: "tab(i)", operator: "=", right: "1" },
@@ -213,6 +218,21 @@ test("version of the host program", () => {
   assert.throws(() => install_commands("MY LIB", "00ff"));
   assert.throws(() => install_commands("MYLIB", "../x"));
   assert.throws(() => install_commands("MYLIB", "00ff").write("../x"));
+});
+
+test("files of the host program", () => {
+  const folder = path.join(__dirname, "../../host");
+  const sources = readdirSync(folder).filter(file => /\.[ch]$/.test(file));
+  assert.deepEqual([...sources, "build.sh"].sort(), [...HOST_FILES].sort());
+  const main = readFileSync(path.join(folder, "idbg.c"), "utf8");
+  for (const file of sources) {
+    assert.ok(file === "idbg.c" || main.includes(`#include "${file}"`), file);
+    // The compiler reads the source in ASCII. These characters are different in the EBCDIC code pages.
+    const text = readFileSync(path.join(folder, file), "utf8").replace(/\/\*[\s\S]*?\*\//g, "").replace(/^#include.*$/gm, "");
+    assert.ok(/^[\x09\x0a\x20-\x7e]*$/.test(text), `${file} is not ASCII`);
+    for (const [literal] of text.matchAll(/"(?:\\.|[^"\\\n])*"/g))
+      assert.doesNotMatch(literal.replace(/\\[0n"]/g, ""), /[[\]{}\\^~|#@$!]/, `${file}: ${literal}`);
+  }
 });
 
 test("debug profiles", () => {

@@ -13,6 +13,8 @@ make deploy HOST=myibmi  # copies the host program to IBM i and builds it
 
 Put `HOST`, `LIB` and `DIR` into a file `local.mk` to set them once. Without `make`, use the scripts in `package.json`.
 
+GitHub runs the tests for every push and pull request ([test.yml](.github/workflows/test.yml)), also with memory checks in the C code (`SANITIZE=1 npm test`).
+
 ## Documents
 
 - [docs/host-program.md](docs/host-program.md): installing and testing the host program without VS Code

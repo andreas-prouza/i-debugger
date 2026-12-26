@@ -1,6 +1,6 @@
 import * as crypto from "node:crypto";
 import * as vscode from "vscode";
-import { install_commands } from "../shared/hostProgram";
+import { HOST_FILES, install_commands } from "../shared/hostProgram";
 import { get_host_state, host_library, run_shell } from "./IBMi";
 
 const INSTALL = "Install";
@@ -23,7 +23,7 @@ async function install(context: vscode.ExtensionContext, output: vscode.LogOutpu
       progress.report({ message: "Copying the host program to IBM i..." });
       await run(commands.create);
       try {
-        for (const file of ["idbg.c", "build.sh"])
+        for (const file of HOST_FILES)
           await run(commands.write(file), await vscode.workspace.fs.readFile(vscode.Uri.joinPath(context.extensionUri, "host", file)));
         progress.report({ message: `Building ${library}/IDBG...` });
         await run(commands.build);

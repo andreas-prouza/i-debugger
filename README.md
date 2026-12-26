@@ -86,7 +86,10 @@ Details of every session are in the output channel *i-debugger* (log level *Debu
 - The program stops after the statement that changed the variable, also if another program or an API changed it.
 - IBM i watches up to 128 bytes. Of a longer variable, only the first 128 bytes are watched; the *Debug Console* tells you.
 - A local variable is watched until its procedure ends. After that, i-debugger removes the watch and tells you.
-- A watch can't have a condition, and it is gone when the session ends.
+- A watch can have a condition, for example `TOTAL > 500`: right-click it in the *Breakpoints* view and choose *Edit Condition...*. It has the same form as the `condition` of [service entry points](#service-entry-points), also in C and C++. The program waits for a moment at every change while i-debugger checks it.
+- A watch is gone when the session ends.
+
+![The program has stopped because TOTAL has changed, and its new value is more than 500](images/screenshots/watch.png)
 
 ### C and C++
 
@@ -106,7 +109,7 @@ Programs that start threads need a job that allows them. For a batch job, add `"
 | `user` | Only jobs of this user profile. Default: the user of the connection |
 | `procedure` | Default: the main procedure of the program. If i-debugger can't tell which one it is, it shows the names to choose from |
 | `serviceProgram` | Wait for a procedure of this service program. `procedure` is needed then |
-| `condition` | Comparisons, joined with `AND`, `OR` and parentheses: `COUNT = 5 AND (NAME = 'ABC' OR NAME = 'XYZ')`. The operators are `=`, `<>`, `<`, `>`, `<=`, `>=`. A value in quotes is compared as text |
+| `condition` | Comparisons, joined with `AND`, `OR` and parentheses: `COUNT = 5 AND (NAME = 'ABC' OR NAME = 'XYZ')`. The operators are `=`, `<>`, `<`, `>`, `<=`, `>=`. `NOT` is not possible. A value in quotes is compared as text |
 
 `true` instead of the object uses the defaults. Only one job is debugged; all others run on. With a condition, every job that is checked waits for a moment, and calls that come in during that time are not checked. So don't use a condition for a program that is called many times per second.
 
