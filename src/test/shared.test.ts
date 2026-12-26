@@ -3,8 +3,9 @@ import { readFileSync } from "node:fs";
 import * as path from "node:path";
 import { HOST_VERSION, host_state, host_state_sql, install_commands } from "../shared/hostProgram";
 import { breakpoint_changes, merge_profiles, read_profiles, saved_configuration } from "../shared/profiles";
-import { compare, debugger_condition, is_text, literal_value, parse_condition } from "../shared/condition";
-import { debug_name, field_labels, parse_variable, quote, tree_level } from "../shared/variables";
+import { check_condition, compare, debugger_condition, is_text, literal_value, parse_condition } from "../shared/condition";
+import { global_names } from "../shared/cSource";
+import { base_name, debug_name, element_name, field_labels, parse_variable, quote, structure_path, tree_level } from "../shared/variables";
 import { test } from "node:test";
 import { find_job_name, host_command, job_name, qualified_name } from "../shared/names";
 import { to_active_jobs } from "../shared/jobs";
@@ -94,11 +95,30 @@ test("the search pattern ignores upper and lower case", () => {
   assert.equal(search_pattern("MYLIB/QRPGLESRC/A#[1"), "**/{[aA]#?1,[aA]#?1.*}");
 });
 
-test("condition of a service entry point", () => {
+test("condition of a service entry point", async () => {
   assert.deepEqual(parse_condition(" ORDER.ID >= 10 "), { left: "ORDER.ID", operator: ">=", right: "10" });
   assert.deepEqual(parse_condition("NAME <> 'a = ''b'''"), { left: "NAME", operator: "<>", right: "'a = ''b'''" });
-  for (const wrong of ["", "COUNT", "A = 1 AND B = 2", "= 5", "A = 'x", "A == 5", "A = B = C"])
-    assert.throws(() => parse_condition(wrong), /one comparison/, wrong);
+  for (const wrong of ["", "COUNT", "= 5", "A = 'x", "A == 5", "A = B = C", "A = 1 AND", "AND A = 1", "A = 1 OR (B = 2", "A = 1 AND OR B = 2", "()", "(A) AND B = 1"])
+    assert.throws(() => parse_condition(wrong), /needs comparisons/, wrong);
+  // AND binds stronger than OR. An index and a text are not part of the structure.
+  const both = parse_condition("tab(i) = 1 or (A = 'x OR (y' OR B<2)and C > 3");
+  assert.deepEqual(both, { join: "OR", parts: [
+    { left: "tab(i)", operator: "=", right: "1" },
+    { join: "AND", parts: [
+      { join: "OR", parts: [{ left: "A", operator: "=", right: "'x OR (y'" }, { left: "B", operator: "<", right: "2" }] },
+      { left: "C", operator: ">", right: "3" },
+    ] },
+  ] });
+  assert.deepEqual(parse_condition("ORDER = 5 AND FORAND = 1"), { join: "AND", parts: [{ left: "ORDER", operator: "=", right: "5" }, { left: "FORAND", operator: "=", right: "1" }] });
+  assert.deepEqual(parse_condition("(A = 1)"), { left: "A", operator: "=", right: "1" });
+  assert.deepEqual(parse_condition("(A + B) * 2 = (C)"), { left: "(A + B) * 2", operator: "=", right: "(C)" });
+  const read: string[] = [];
+  const check = (text: string) => check_condition(parse_condition(text), async name => { read.push(name); return { A: "1", B: "0005.", C: "x  " }[name] ?? ""; });
+  assert.ok(await check("A = 1 AND B = 5 AND C = 'x'"));
+  assert.ok(await check("A = 2 AND B = 5 OR C = 'x'"));
+  assert.ok(!await check("A = 2 AND (B = 5 OR C = 'x')"));
+  // Only what is needed is read
+  assert.deepEqual(read, ["A", "B", "C", "A", "C", "A"]);
   assert.equal(literal_value("'it''s'"), "it's");
   assert.equal(literal_value("-1.5"), "-1.5");
   assert.equal(literal_value("*on"), "1");
@@ -115,6 +135,8 @@ test("condition of a service entry point", () => {
   assert.equal(debugger_condition("count = 5", "rpgle"), "count = 5");
   assert.equal(debugger_condition("count = 5", "c"), "count == 5");
   assert.equal(debugger_condition("a <> 5 && b=1", "cpp"), "a != 5 && b==1");
+  assert.equal(debugger_condition("(a = 5) and b = ' and ' OR order = 1", "c"), "(a == 5) && b == ' and ' || order == 1");
+  assert.equal(debugger_condition("a = 5 AND b = 1", "rpgle"), "a = 5 AND b = 1");
   for (const same of ["a == 5", "a != 5", "a >= 5 || b <= 3", "c == '='", "s == \"a = \\\"b\""])
     assert.equal(debugger_condition(same, "c"), same);
 });
@@ -135,6 +157,45 @@ test("variables as a tree", () => {
   assert.deepEqual(field_labels(["ID OF A OF REC", "ID OF B OF REC"], "REC", false), ["ID OF A OF REC", "ID OF B OF REC"]);
   assert.equal(quote("it's"), "'it''s'");
   assert.equal(quote("'x'"), "'x'");
+});
+
+test("names of variables in C", () => {
+  assert.equal(element_name("grid", [1, 2], true), "grid[1][2]");
+  assert.equal(element_name("TAB", [1, 2], false), "TAB(1,2)");
+  assert.equal(structure_path("*item", ["(*item).id", "(*item).pos.x"]), "(*item)");
+  assert.equal(structure_path("order.pos", ["order.pos.x"]), "order.pos");
+  // The target of a pointer outlives the procedure, so it isn't a local variable
+  assert.deepEqual(["one.id", "(items[1]).id", "*p", "item->id", "(*item).id"].map(name => base_name(name, "c")), ["one", "items", undefined, undefined, undefined]);
+  assert.deepEqual(["rec.id", "tab(3)", "tab(3).x"].map(name => base_name(name, "rpgle")), ["REC", "TAB", "TAB"]);
+  assert.equal(base_name("ITEM OF LINES OF ORDER(2)", "cblle"), "ORDER");
+  assert.equal(base_name("&NAME", "clle"), "&NAME");
+});
+
+test("global variables in a C source", () => {
+  assert.deepEqual(global_names(`
+    #include <stdio.h>
+    #define MAX(a, b) \\
+      int not_this;
+    /* int comment; */ // int comment2;
+    static int total = 5, *pointer, list[3] = { 1, 2, 3 };
+    const char *text = "int quoted;", c = ';';
+    typedef struct item { int id; } item_t;
+    struct point { int x; } origin = { 1 }, target;
+    struct point;
+    extern int printf(const char *format, ...);
+    extern "C" {
+      int in_c;
+      int add(int a, int b) { int local; return a; }
+    }
+    static int work(item_t *item)
+    {
+      int local2 = '{';
+      for (;;) { }
+    }
+    namespace shop { int stock = 3; namespace { int inner; } struct box { int x; } first; }
+    std::map<int, char> lookup;
+    item_t after;
+  `), ["total", "pointer", "list", "text", "c", "origin", "target", "point", "in_c", "shop::stock", "shop::inner", "shop::first", "lookup", "after"]);
 });
 
 test("version of the host program", () => {

@@ -126,7 +126,7 @@ async function launch(options: ConstructorParameters<typeof Client>[0] = {}, arg
 
 test("batch: breakpoint, evaluate, step, continue, end of the job", async () => {
   await launch();
-  assert.deepEqual(client.submitted, [{ program: "TESTLIB/ORDERS", command: "CALL PGM(TESTLIB/ORDERS)", job_queue: undefined }]);
+  assert.deepEqual(client.submitted, [{ program: "TESTLIB/ORDERS", command: "CALL PGM(TESTLIB/ORDERS)", job_queue: undefined, multi_threaded: false }]);
 
   // Line 6 of the member is a comment, the next statement is line 7
   const { breakpoints } = await client.set_breakpoints(MEMBER, 6);
@@ -653,7 +653,7 @@ test("service entry point: errors at the start", async () => {
   assert.match((await client.raw("attach", { program: "TESTLIB/ORDERS", serviceEntryPoint: { procedure: "nix" } })).message, /not found/);
   client = new Client();
   assert.match((await client.raw("attach", { serviceEntryPoint: { serviceProgram: "TESTLIB/SRV" } })).message, /name of the procedure/);
-  assert.match((await client.raw("attach", { program: "A/B", serviceEntryPoint: { condition: "A = 1 AND B = 2" } })).message, /one comparison/);
+  assert.match((await client.raw("attach", { program: "A/B", serviceEntryPoint: { condition: "A = 1 AND B" } })).message, /needs comparisons/);
 });
 
 test("service entry point: disconnect while waiting", async () => {
@@ -691,5 +691,234 @@ test("watched variables", async () => {
   // An expression in the Watch view is evaluated at every stop and must not change anything
   assert.equal((await client.raw("evaluate", { expression: "count = 9", context: "watch", frameId: 1 })).success, false);
   assert.equal((await client.request("evaluate", { expression: "count", context: "watch", frameId: 1 })).result, "3");
+  await client.request("disconnect");
+});
+
+/** The variables of a scope, or of an entry in it */
+async function children(variablesReference: number, args = {}): Promise<any[]> {
+  return (await client.request("variables", { variablesReference, ...args })).variables;
+}
+
+async function scope(name: string, frameId = 1): Promise<number> {
+  return (await client.request("scopes", { frameId })).scopes.find((entry: any) => entry.name === name).variablesReference;
+}
+
+/** Choose "Break on Value Change" for a variable */
+async function watch(scope_name: string, name: string): Promise<string> {
+  const variablesReference = await scope(scope_name);
+  await children(variablesReference);
+  return (await client.request("dataBreakpointInfo", { variablesReference, name })).dataId;
+}
+
+test("watch: the program stops when a variable changes", async () => {
+  await launch();
+  await client.set_breakpoints(MEMBER, 4);
+  await client.until_stopped("configurationDone");
+  const dataId = await watch("Globals", "COUNT");
+  // IBM i has no condition for a watch
+  assert.equal((await client.request("setDataBreakpoints", { breakpoints: [{ dataId, condition: "x" }] })).breakpoints[0].verified, false);
+  const { breakpoints } = await client.request("setDataBreakpoints", { breakpoints: [{ dataId }, { dataId: "from another session" }] });
+  assert.deepEqual(breakpoints.map((entry: any) => entry.verified), [true, false]);
+
+  let stopped = await client.until_stopped("continue");
+  assert.equal(stopped.body.reason, "data breakpoint");
+  assert.equal(stopped.body.description, "COUNT has changed");
+  assert.deepEqual(stopped.body.hitBreakpointIds, [breakpoints[0].id]);
+  assert.equal((await client.top_frame()).line, 5);
+
+  // Another one doesn't change the first one. IBM i would refuse to set it twice.
+  const name = (await client.request("dataBreakpointInfo", { name: "name", frameId: 1 })).dataId;
+  const both = await client.request("setDataBreakpoints", { breakpoints: [{ dataId }, { dataId: name }] });
+  assert.deepEqual(both.breakpoints.map((entry: any) => entry.verified), [true, true]);
+  stopped = await client.until_stopped("next");
+  assert.equal(stopped.body.description, "name has changed");
+  assert.equal((await client.top_frame()).line, 7);
+
+  await client.request("setDataBreakpoints", { breakpoints: [] });
+  await client.request("continue");
+  await client.event("terminated");
+});
+
+test("watch: a breakpoint at the same line, and entries that can't be watched", async () => {
+  await launch();
+  await client.set_breakpoints(MEMBER, 4, 5);
+  await client.until_stopped("configurationDone");
+  const dataId = await watch("Globals", "COUNT");
+  assert.equal((await client.request("dataBreakpointInfo", { name: "COUNT = 5", frameId: 1 })).dataId, null);
+  assert.equal((await client.request("dataBreakpointInfo", { name: "nix", variablesReference: await scope("Globals") })).dataId, null);
+  const unknown = (await client.request("dataBreakpointInfo", { name: "nix", frameId: 1 })).dataId;
+  const { breakpoints } = await client.request("setDataBreakpoints", { breakpoints: [{ dataId }, { dataId: unknown }] });
+  assert.match(breakpoints[1].message, /CPF7E12/);
+  assert.equal((await client.until_stopped("continue")).body.reason, "data breakpoint");
+  assert.equal((await client.top_frame()).line, 5);
+  await client.request("disconnect");
+});
+
+test("watch: a local variable is not watched any more when its procedure has ended", async () => {
+  await launch();
+  await client.set_breakpoints(MEMBER, 13);
+  await client.until_stopped("configurationDone");
+  const dataId = await watch("Locals", "EXTRA");
+  const { breakpoints: [{ id }] } = await client.request("setDataBreakpoints", { breakpoints: [{ dataId }] });
+  assert.equal((await client.until_stopped("continue")).body.reason, "data breakpoint");
+  assert.equal((await stack())[0], "ADD (TESTLIB/ORDERS):14");
+
+  // Its storage is used for something else later. That is no change of the variable, so nothing stops.
+  const from = client.messages.length;
+  await client.request("continue");
+  await client.event("terminated");
+  assert.ok(!client.messages.slice(from).some(message => message.event === "stopped"));
+  const lost = client.messages.find(message => message.event === "breakpoint")!;
+  assert.deepEqual([lost.body.breakpoint.id, lost.body.breakpoint.verified], [id, false]);
+  assert.match(lost.body.breakpoint.message, /EXTRA is not watched any more/);
+});
+
+test("watch: the first value of a local variable in a new call is no change", async () => {
+  await launch({ env: { FAKE_ENTRY: "1" } });
+  await client.set_breakpoints(MEMBER, 13, 8);
+  await client.until_stopped("configurationDone");
+  const dataId = await watch("Locals", "EXTRA");
+  await client.request("setDataBreakpoints", { breakpoints: [{ dataId }] });
+  // Not at line 14, which looks like the start of a procedure here
+  assert.equal((await client.until_stopped("continue")).body.reason, "breakpoint");
+  assert.equal((await client.top_frame()).line, 8);
+  await client.request("disconnect");
+});
+
+test("watch: the end of a local variable doesn't end a step", async () => {
+  await launch();
+  await client.set_breakpoints(MEMBER, 13, 8);
+  await client.until_stopped("configurationDone");
+  const dataId = await watch("Locals", "EXTRA");
+  await client.request("setDataBreakpoints", { breakpoints: [{ dataId }] });
+  await client.until_stopped("next");
+  await client.until_stopped("continue");
+  assert.equal((await client.top_frame()).line, 8);
+  assert.equal((await client.until_stopped("next")).body.reason, "step");
+  assert.equal((await client.top_frame()).line, 9);
+  assert.ok(client.messages.some(message => message.event === "breakpoint"));
+  await client.request("disconnect");
+});
+
+test("several threads: call stack, variables and step of each", async () => {
+  await launch({ env: { FAKE_THREADS: "1" } }, { multiThreaded: true });
+  assert.equal(client.submitted[0].multi_threaded, true);
+  await client.set_breakpoints(MEMBER, 7);
+  assert.equal((await client.until_stopped("configurationDone")).body.threadId, 1);
+  assert.deepEqual((await client.request("threads")).threads, [{ id: 1, name: "Initial thread 1" }, { id: 2, name: "Thread 2" }]);
+
+  const { stackFrames: [first] } = await client.request("stackTrace", { threadId: 1 });
+  const { stackFrames: [second] } = await client.request("stackTrace", { threadId: 2 });
+  assert.deepEqual([first.name, first.line, second.name, second.line], ["TESTLIB/ORDERS", 7, "ADD (TESTLIB/ORDERS)", 13]);
+  assert.notEqual(first.id, second.id);
+  assert.equal((await client.request("evaluate", { expression: "extra", frameId: second.id })).result, "2");
+  assert.equal((await client.request("evaluate", { expression: "count", frameId: first.id })).result, "1");
+  assert.match((await client.raw("evaluate", { expression: "extra", frameId: first.id })).message, /CPF7E12/);
+  assert.deepEqual((await children(await scope("Locals", second.id))).map(entry => `${entry.name}=${entry.value}`)[0], "EXTRA=2");
+
+  const stepped = await client.until_stopped("next", { threadId: 2 });
+  assert.deepEqual([stepped.body.reason, stepped.body.threadId], ["step", 2]);
+  const { stackFrames: [top] } = await client.request("stackTrace", { threadId: 2 });
+  assert.deepEqual([top.name, top.line], ["ADD (TESTLIB/ORDERS)", 14]);
+  await client.request("disconnect");
+});
+
+test("several threads: another thread doesn't end a step out", async () => {
+  await launch({ env: { FAKE_THREADS: "1" } });
+  await client.set_breakpoints(MEMBER, 13);
+  await client.until_stopped("configurationDone");
+  // The second thread passes line 8 before the procedure returns there
+  const stopped = await client.until_stopped("stepOut", { threadId: 1 });
+  assert.deepEqual([stopped.body.reason, stopped.body.threadId], ["step", 1]);
+  assert.equal((await stack())[0], "TESTLIB/ORDERS:8");
+  await client.request("disconnect");
+});
+
+async function launch_c(line: number, env: NodeJS.ProcessEnv = {}): Promise<void> {
+  await launch({ env: { FAKE_C: "1", ...env } });
+  await client.request("setBreakpoints", { source: { sourceReference: 2 }, breakpoints: [{ line }] });
+  await client.until_stopped("configurationDone");
+}
+
+test("C: local and global variables, arrays, pointers and texts", async () => {
+  await launch_c(15);
+  const text = (list: any[]) => list.map(({ name, value }) => `${name}=${value}`);
+  const find = (list: any[], name: string) => list.find(entry => entry.name === name).variablesReference;
+  const locals = await scope("Locals");
+  const list = await children(locals);
+  assert.deepEqual(text(list), ["extra=1", "grid=Array(2, 3)", "item=SPP:C01253FC3C001110", "parts=Array(2)", "words=Array(2)"]);
+
+  // What a pointer points to. The next one is NULL.
+  const item = await children(find(list, "item"));
+  assert.deepEqual(text(item), ["code=\"bolt\"", "id=5", "next=SYP:*NULL"]);
+  assert.deepEqual(item.map(entry => entry.evaluateName), ["(*item).code", "(*item).id", "(*item).next"]);
+  assert.match((await children(find(item, "next")))[0].value, /CPF7E12/);
+
+  const row = (await children(find(list, "grid")))[1];
+  assert.deepEqual(text(await children(row.variablesReference)), ["[0]=4", "[1]=5", "[2]=6"]);
+  const parts = await children(find(list, "parts"));
+  assert.deepEqual(text(await children(parts[1].variablesReference)), ["id=21"]);
+  // An address that can't be read as a text is shown as it is
+  assert.deepEqual(text(await children(find(list, "words"))), ["[0]=\"one\"", "[1]=SPP:C01253FC3C001110"]);
+
+  // Names in the source that the debugger doesn't know are left out
+  const globals = await scope("Globals");
+  assert.deepEqual(text(await children(globals)), ["count=1", "ds=", "name=\"A\""]);
+  await client.request("disconnect");
+});
+
+test("C: variables of a block with a name the debugger can't read", async () => {
+  await launch_c(16, { FAKE_NULL: "1" });
+  assert.deepEqual((await children(await scope("Locals"))).map(entry => entry.name), ["extra", "grid", "item", "parts", "words"]);
+  await client.request("disconnect");
+});
+
+test("C++: the names in the call stack are those of the source", async () => {
+  await launch_c(15, { FAKE_CPP: "1" });
+  assert.deepEqual((await stack()).slice(0, 2), ["Order::add(int) (TESTLIB/ORDERS):15", "TESTLIB/ORDERS:9"]);
+  const dataId = await watch("Locals", "extra");
+  await client.request("setDataBreakpoints", { breakpoints: [{ dataId }] });
+  assert.equal((await client.until_stopped("continue")).body.reason, "data breakpoint");
+  assert.equal((await client.until_stopped("stepOut")).body.reason, "step");
+  assert.equal((await stack())[0], "TESTLIB/ORDERS:10");
+  await client.request("disconnect");
+});
+
+test("C: watch of an array", async () => {
+  await launch_c(6);
+  const dataId = await watch("Globals", "name");
+  const { breakpoints: [entry] } = await client.request("setDataBreakpoints", { breakpoints: [{ dataId }] });
+  assert.deepEqual([entry.verified, entry.message], [true, "Only the first 128 of 200 bytes are watched"]);
+  assert.equal((await client.until_stopped("continue")).body.description, "name has changed");
+  assert.equal((await client.top_frame()).line, 9);
+  await client.request("disconnect");
+});
+
+test("conditions with AND and OR", async () => {
+  await launch();
+  await client.request("setBreakpoints", { source: { path: MEMBER }, breakpoints: [
+    { line: 7, condition: "count = 1 AND count = 2" }, { line: 13, condition: "count = 5 or count = 1" }] });
+  await client.until_stopped("configurationDone");
+  assert.equal((await client.top_frame()).line, 13);
+  await client.request("disconnect");
+
+  await launch({ env: { FAKE_C: "1" } });
+  const { breakpoints } = await client.request("setBreakpoints", { source: { sourceReference: 2 }, breakpoints: [{ line: 7, condition: "count = 2 OR count = 1" }] });
+  assert.equal(breakpoints[0].verified, true, breakpoints[0].message);
+  await client.until_stopped("configurationDone");
+  await client.request("disconnect");
+});
+
+test("service entry point with AND and OR in the condition", async () => {
+  await wait_for_call({ procedure: "ADD", condition: "count = 0 and extra = 5 OR (count = 5 AND name <> 'X')" });
+  await client.until_stopped("configurationDone");
+  assert.equal((await client.request("threads")).threads[0].name, "123456/ME/CALL2");
+  await client.request("disconnect");
+
+  // A later call of the first job: the breakpoint gets the whole condition
+  await wait_for_call({ procedure: "ADD", condition: "count = 99 OR count = 1" });
+  await client.until_stopped("configurationDone");
+  assert.equal((await client.request("threads")).threads[0].name, "123456/ME/CALL1");
+  assert.ok(!client.messages.some(message => /Only the first call/.test(message.body?.output)));
   await client.request("disconnect");
 });

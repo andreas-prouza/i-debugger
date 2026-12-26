@@ -3,12 +3,12 @@
  * The host program only returns the lowest level: ORDER.ID, ORDER.CUSTOMER.NAME, ...
  */
 
-export type VariableKind = "SCALAR" | "ARRAY" | "STRUCTS";
+export type VariableKind = "SCALAR" | "ARRAY" | "STRUCTS" | "POINTER";
 
 export interface Variable {
   scope: "LOCAL" | "GLOBAL";
   kind: VariableKind;
-  /** Type number of IBM i, 0 = unknown */
+  /** Type number of IBM i, 0 = unknown. For an array the one of its elements, for a pointer the one of its target */
   type: number;
   /** Bounds of an array, for example [1, 500] */
   dimensions: [number, number][];
@@ -28,7 +28,7 @@ export function parse_variable(fields: string[]): Variable {
   const [scope, kind, type, dimensions = "", name = ""] = fields;
   return {
     scope: scope === "LOCAL" ? "LOCAL" : "GLOBAL",
-    kind: kind === "ARRAY" || kind === "STRUCTS" ? kind : "SCALAR",
+    kind: kind === "ARRAY" || kind === "STRUCTS" || kind === "POINTER" ? kind : "SCALAR",
     type: Number(type) || 0,
     dimensions: dimensions.split(",").filter(part => part).map(part => {
       const [low, high] = part.split(":").map(Number);
@@ -83,6 +83,31 @@ function field_label(name: string, array: string, is_element: boolean): string {
     const others = indexes.split(",").slice(1).join(",");
     return others ? `(${others.trim()})` : "";
   });
+}
+
+/** Type of the elements of an array of pointers in C */
+export const POINTER_TYPE = 10;
+/** One character in C. An array of them, or a pointer to one, usually is a text */
+export const C_CHARACTER = 1;
+
+/** Element of an array: TAB(1,2), in C grid[1][2] */
+export function element_name(array: string, indexes: number[], is_c: boolean): string {
+  return is_c ? array + indexes.map(index => `[${index}]`).join("") : `${array}(${indexes.join(",")})`;
+}
+
+/** The debugger returns the fields of  *item  as  (*item).id  and those of  order  as  order.id */
+export function structure_path(expression: string, names: string[]): string {
+  return names.every(name => name.startsWith(`(${expression}).`)) ? `(${expression})` : expression;
+}
+
+/**
+ * Name of the variable an expression belongs to, for example ORDER for ORDER.ID(3).
+ * Undefined for the target of a pointer in C: that doesn't end with the procedure.
+ */
+export function base_name(expression: string, language: string): string | undefined {
+  if (language === "c" || language === "cpp")
+    return /\*|->/.test(expression) ? undefined : /[A-Za-z_]\w*/.exec(expression)?.[0];
+  return (expression.split(/\s+OF\s+/i).pop() ?? "").trim().split(/[.(]/)[0].toUpperCase();
 }
 
 const CHARACTER_TYPES = [1, 11, 25];

@@ -2,13 +2,13 @@
 
 Debugger for IBM i in VS Code. It debugs batch jobs (`SBMJOB`) and jobs that are already active, for example a 5250 session (`STRSRVJOB`).
 
-It has breakpoints with conditions, stepping, variables, the call stack, service entry points and debug profiles.
+It has breakpoints with conditions, watches that stop when a variable changes, stepping, variables, the call stack, threads, service entry points and debug profiles.
 
 It uses the SSH connection of [Code for IBM i](https://marketplace.visualstudio.com/items?itemName=HalcyonTechLtd.code-for-ibmi). The IBM i Debug Service, its certificates and its ports are not needed.
 
 ![A program stopped at a breakpoint, with its variables, watched values and the call stack](images/screenshots/debug.png)
 
-> **Status: preview.** Tried on IBM i 7.5 with ILE programs in RPG, CL, COBOL and C. Not tried yet: other releases and programs with embedded SQL. Use it on a development system, not in production. Please report what doesn't work as an [issue](https://github.com/andreas-prouza/i-debugger/issues).
+> **Status: preview.** Tried on IBM i 7.5 with ILE programs in RPG, CL, COBOL, C and C++. Not tried yet: other releases and programs with embedded SQL. Use it on a development system, not in production. Please report what doesn't work as an [issue](https://github.com/andreas-prouza/i-debugger/issues).
 
 ## Set up
 
@@ -60,7 +60,7 @@ Or use `launch.json`:
       "request": "attach",
       "name": "Wait for the web service",
       "program": "MYLIB/ORDERWS",
-      "serviceEntryPoint": { "user": "WEBUSER", "condition": "ORDERID = 4711" }
+      "serviceEntryPoint": { "user": "WEBUSER", "condition": "ORDERID = 4711 AND STATUS <> 'X'" }
     }
   ]
 }
@@ -71,14 +71,33 @@ Or use `launch.json`:
 - If the program stops in a source without breakpoints, the debugger looks for the file in the open folders: an IFS file by its name, a member by its name and source file (`qrpglesrc/orders.rpgle`). Folders that start with a dot are skipped. If no file or several files match equally well, it shows the source of IBM i.
 - The local file must be the version that was compiled, otherwise the lines don't match.
 - The *Variables* view shows the variables of the procedure and the global ones. Double-click a value to change it. Data structures and arrays can be expanded.
+- To stop when a variable changes, right-click it in the *Variables* view and choose *Break on Value Change*. See [Watches](#watches).
 - Hover over a variable, add it to *Watch*, or type it in the *Debug Console*. `COUNT = 5` in the console changes the value.
 - Click an entry of the *Call Stack* to see the variables of that caller. Grey entries have no debug data.
 - *Step Out* runs until the caller continues. It also stops there at a breakpoint whose condition is not met. If no caller has debug data, it shows an error: use *Continue*.
-- Breakpoints can have a condition, for example `COUNT = 5` or `NAME = 'ABC'` (right-click the breakpoint). In C and C++, `=` and `<>` work like `==` and `!=`.
+- Breakpoints can have a condition, for example `COUNT = 5 AND NAME = 'ABC'` (right-click the breakpoint). In C and C++, `=`, `<>`, `AND` and `OR` work like `==`, `!=`, `&&` and `||`.
 - The program can't change files in production libraries unless `updateProductionFiles` is `true`.
 - Stopping a batch session ends the job. Stopping an attached session leaves the job running.
 
 Details of every session are in the output channel *i-debugger* (log level *Debug*).
+
+### Watches
+
+- The program stops after the statement that changed the variable, also if another program or an API changed it.
+- IBM i watches up to 128 bytes. Of a longer variable, only the first 128 bytes are watched; the *Debug Console* tells you.
+- A local variable is watched until its procedure ends. After that, i-debugger removes the watch and tells you.
+- A watch can't have a condition, and it is gone when the session ends.
+
+### C and C++
+
+- *Globals* has the variables that are defined in the source of the module, not those from its headers. You can use all others in *Watch* and the *Debug Console*.
+- Pointers can be expanded to see what they point to. A `char` array or pointer is shown as text.
+
+### Threads
+
+Every thread is in the *Call Stack* with its own position and variables, and can be stepped on its own. When one thread stops, all others wait.
+
+Programs that start threads need a job that allows them. For a batch job, add `"multiThreaded": true` to the configuration.
 
 ### Service entry points
 
@@ -87,7 +106,7 @@ Details of every session are in the output channel *i-debugger* (log level *Debu
 | `user` | Only jobs of this user profile. Default: the user of the connection |
 | `procedure` | Default: the main procedure of the program. If i-debugger can't tell which one it is, it shows the names to choose from |
 | `serviceProgram` | Wait for a procedure of this service program. `procedure` is needed then |
-| `condition` | One comparison: `COUNT = 5`, `NAME <> 'ABC'`. The operators are `=`, `<>`, `<`, `>`, `<=`, `>=`. A value in quotes is compared as text |
+| `condition` | Comparisons, joined with `AND`, `OR` and parentheses: `COUNT = 5 AND (NAME = 'ABC' OR NAME = 'XYZ')`. The operators are `=`, `<>`, `<`, `>`, `<=`, `>=`. A value in quotes is compared as text |
 
 `true` instead of the object uses the defaults. Only one job is debugged; all others run on. With a condition, every job that is checked waits for a moment, and calls that come in during that time are not checked. So don't use a condition for a program that is called many times per second.
 
@@ -104,13 +123,6 @@ A profile saves how a session is started (program, command, service programs, ..
 - A variable in *Watch* is saved after the program has stopped at least once.
 - If you were attached to a job, the profile asks for the job when it starts.
 - The profiles are in the setting `i-debugger.profiles` of the workspace. You can edit them there and share them. If your user settings have a profile with the same name, the one of the workspace is used.
-
-## Not there yet
-
-- Watch breakpoints: stop when a variable changes
-- The list of variables for C and C++; *Watch* and the *Debug Console* work
-- Conditions of service entry points with `AND` and `OR`
-- Jobs with several threads
 
 ## Contributing
 

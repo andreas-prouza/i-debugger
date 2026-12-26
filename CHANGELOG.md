@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+The host program on IBM i needs an update; the extension offers it.
+
+- Watches: right-click a variable and choose *Break on Value Change* to stop the program when it changes
+- C and C++: the *Variables* view shows local and global variables, arrays, structures, texts and what pointers point to
+- Conditions of service entry points can have `AND`, `OR` and parentheses. In C and C++, `AND` and `OR` also work in the conditions of breakpoints
+- Jobs with several threads: each thread has its own call stack, variables and steps. `"multiThreaded": true` submits a batch job that may start threads
+- Fixed: member functions and overloaded functions of C++ had no source line in the call stack
+
 ## [0.2.0] - 2026-12-25
 
 First version in the Marketplace. The host program on IBM i needs an update; the extension offers it.

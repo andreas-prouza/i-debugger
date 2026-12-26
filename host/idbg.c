@@ -34,7 +34,7 @@
 #include <qtedmpv.h>
 
 /* The extension installs the host program again if the version is not the one it needs */
-#define HOST_VERSION   "0.2.1"
+#define HOST_VERSION   "0.3.0"
 #define PROGRAM_NAME   "IDBG"
 
 /* Bytes of the protocol, always UTF-8. Never compare them with character literals: those are EBCDIC. */
@@ -54,6 +54,14 @@
 #define MAX_NAME       256
 #define MAX_PROCEDURES 500
 #define MAX_DIMENSIONS 8
+#define MAX_WATCHES    256
+#define WATCH_LENGTH   128      /* IBM i can't watch more bytes */
+#define MAX_EXPRESSION 512
+
+/* Classes of variables, as returned by ATTR and EVAL */
+#define CLASS_POINTER  10
+#define CLASS_STRUCT   13
+#define CLASS_ARRAY    14
 
 /* Statement types of a statement view */
 #define STMT_PROC_ENTRY 2
@@ -121,6 +129,30 @@ typedef struct {
   int         count;
 } positions_t;
 
+/* ID of a thread as the APIs use it. All zero = not known */
+typedef struct {
+  char id[8];
+} thread_t;
+
+/* A variable that stops the program when it changes */
+typedef struct {
+  int      number;        /* number of IBM i, 0 = this entry is free */
+  int      view;
+  int      is_local;      /* its storage is used for something else when the procedure has ended */
+  thread_t thread;        /* the procedure it belongs to */
+  int      depth;
+  char     module[11];
+  char     proc[MAX_NAME];
+} watch_t;
+
+/* What ATTR returns */
+typedef struct {
+  int class;              /* class of the elements if it is an array */
+  int bits;
+  int dimensions;         /* 0 = not an array */
+  int bounds[MAX_DIMENSIONS][2];
+} attributes_t;
+
 /* A breakpoint with a condition */
 typedef struct {
   position_t  statement;  /* line of the statement view, as in the list of all breakpoints */
@@ -138,6 +170,7 @@ typedef struct {
   int  view;          /* view and line of the position, view -1 = no debug data */
   int  line;
   int  statement_view;
+  int  is_position;   /* the entry where the program has stopped */
 } frame_t;
 
 static char      g_own_lib[11] = "*LIBL";
@@ -159,6 +192,7 @@ static int       g_program_count = 0;
 
 static int       g_stop_view = -1;        /* view that shows the current stop position */
 static int       g_stop_line = 0;         /* line of this view */
+static int       g_stop_statement = 0;    /* line of its statement view, 0 = not known */
 
 static char      g_stop_pgm[11] = "";     /* program and module of the stop position */
 static char      g_stop_module[11] = "";
@@ -172,6 +206,13 @@ static condition_t *g_conditions = NULL;  /* breakpoints of the client that have
 static int       g_condition_count = 0;
 static int       g_stop_frame = 0;        /* call stack entry of the stop position */
 static int       g_out_depth = 0;         /* a step out ends at this depth of the call stack, 0 = none */
+
+static thread_t  g_out_thread;            /* thread of the step out */
+
+static thread_t  g_stop_thread;           /* thread that has stopped */
+static thread_t  g_thread;                /* thread that EVAL, STEP and WATCH use at the moment */
+
+static watch_t   g_watches[MAX_WATCHES];
 
 static int       g_skipped = 0;           /* steps through generated code */
 
@@ -763,7 +804,7 @@ static void statement_info(int index, int line, int *number, int *type, char *pr
 static int is_hidden_procedure(const char *proc)
 {
   return strncmp(proc, "_QRNP_PEP", 9) == 0 || strcmp(proc, "_CL_PEP") == 0
-      || strcmp(proc, "_C_pep") == 0 || strcmp(proc, "_Qln_pep") == 0;
+      || strcmp(proc, "_C_pep") == 0 || strcmp(proc, "_Qln_pep") == 0 || strncmp(proc, "_CXX_PEP", 8) == 0;
 }
 
 /* Find the statement view of a module of a program or service program. -1 = no debug data */
@@ -789,7 +830,51 @@ static int find_statement_view(const char *pgm, const char *lib, const char *mod
   return -1;
 }
 
-/* Fill in view and line of a call stack entry */
+/*
+ * Is a name of the call stack the one of a statement view? They are different in C++:
+ *
+ *   next__5OrderFi    Order::next(int)
+ *   __ct__5OrderFi    Order::Order(int)
+ *   work__Fi          work(int)
+ */
+static int same_procedure(const char *stack, const char *proc)
+{
+  const char *end = strchr(proc, '(');
+  const char *name = proc;
+  const char *group = NULL;         /* class or namespace */
+  const char *p;
+  int         len;
+  int         group_len = 0;
+  char        wanted[MAX_NAME + 8];
+
+  if (strcmp(stack, proc) == 0)
+    return 1;
+  if (end == NULL)
+    return 0;
+  for (p = proc; p + 1 < end; p++) {
+    if (p[0] == ':' && p[1] == ':') {
+      group = name;
+      group_len = (int) (p - name);
+      name = p + 2;
+    }
+  }
+  len = (int) (end - name);
+  if (group != NULL && len == group_len && memcmp(name, group, (size_t) len) == 0)
+    strcpy(wanted, "__ct__");
+  else if (group != NULL && len == group_len + 1 && memcmp(name + 1, group, (size_t) group_len) == 0)
+    strcpy(wanted, "__dt__");
+  else
+    sprintf(wanted, "%.*s__", len, name);
+  if (strncmp(stack, wanted, strlen(wanted)) != 0)
+    return 0;
+  if (group == NULL)
+    return 1;
+  p = stack + strlen(wanted);
+  sprintf(wanted, "%d%.*s", group_len, group_len, group);
+  return strstr(p, wanted) != NULL;
+}
+
+/* Fill in view and line of a call stack entry, and use the name of the procedure from the debug data */
 static void locate_frame(frame_t *frame)
 {
   char         type[11];
@@ -797,7 +882,9 @@ static void locate_frame(frame_t *frame)
   int          number;
   int          kind;
   int          line;
+  int          found = 0;
   int          i;
+  char         found_proc[MAX_NAME];
   error_code_t ec;
 
   frame->view = -1;
@@ -810,12 +897,20 @@ static void locate_frame(frame_t *frame)
     return;
   for (line = 1; line <= statement_count(i); line++) {
     statement_info(i, line, &number, &kind, proc);
-    if (number == frame->statement && strcmp(proc, frame->proc) == 0) {
-      frame->statement_view = i;
-      frame->view = find_stop_view(frame->pgm, frame->lib, type, frame->module, line, &frame->line);
-      return;
+    if (number != frame->statement || !same_procedure(frame->proc, proc))
+      continue;
+    if (found == 0 || (frame->is_position && line == g_stop_statement)) {
+      found = line;
+      strcpy(found_proc, proc);
+    } else if (!(frame->is_position && found == g_stop_statement)) {
+      return;                       /* functions of C++ with other parameters: better no line than a wrong one */
     }
   }
+  if (found == 0)
+    return;
+  strcpy(frame->proc, found_proc);
+  frame->statement_view = i;
+  frame->view = find_stop_view(frame->pgm, frame->lib, type, frame->module, found, &frame->line);
 }
 
 /* Name of the debugged job as the APIs want it: name, user, number. Returns 0 if it worked. */
@@ -838,11 +933,99 @@ static int api_job(char *qualified)
   return 0;
 }
 
-/* Read the call stack of the stopped job into g_frames, without views. Returns 0 if it worked. */
-static int read_stack(error_code_t *ec)
+static int same_thread(const thread_t *a, const thread_t *b)
+{
+  return memcmp(a->id, b->id, sizeof(a->id)) == 0;
+}
+
+static int is_known(const thread_t *thread)
+{
+  static const thread_t none;
+  return !same_thread(thread, &none);
+}
+
+/* A thread is written with 16 hex digits */
+static void put_thread(line_t *line, const thread_t *thread)
+{
+  char text[17];
+
+  text[0] = '\0';
+  if (is_known(thread))
+    sprintf(text, "%08X%08X", (unsigned) get_int(thread->id), (unsigned) get_int(thread->id + 4));
+  put(line, text);
+}
+
+/*
+ * List of the debugged threads, format THDL0100: number of threads at 16, offset at 12, length of
+ * an entry at 20. An entry has the thread ID, and at 8 the flags current, initial and state.
+ * The caller releases it. NULL = error.
+ */
+static char *read_threads(error_code_t *ec)
+{
+  char  all[8];
+  char *buffer = NULL;
+  int   size = 8192;
+  int   count = -1;                 /* a special value, not a list */
+  int   pass;
+
+  to_api(all, "*ALL", 8);
+  init_error(ec);
+  for (pass = 0; pass < 2; pass++) {
+    char *grown = (char *) realloc(buffer, (size_t) size);
+    if (grown == NULL)
+      break;
+    buffer = grown;
+    memset(buffer, 0, (size_t) size);
+    init_error(ec);
+    QteRetrieveDebuggedThreads((void *) buffer, (void *) &size, (void *) "THDL0100", (void *) all,
+                               (void *) &count, (void *) ec);
+    if (ec->available > 0)
+      break;
+    if (get_int(buffer + 4) <= size)
+      return buffer;
+    size = get_int(buffer + 4);
+  }
+  free(buffer);
+  return NULL;
+}
+
+/* The thread that a pause has stopped */
+static void find_current_thread(thread_t *thread)
+{
+  error_code_t ec;
+  char        *list = read_threads(&ec);
+  int          i;
+
+  memset(thread, 0, sizeof(*thread));
+  if (list == NULL)
+    return;
+  for (i = 0; i < get_int(list + 16); i++) {
+    const char *entry = list + get_int(list + 12) + i * get_int(list + 20);
+    if (entry[8] == '1')
+      memcpy(thread->id, entry, sizeof(thread->id));
+  }
+  free(list);
+}
+
+/* EVAL, STEP and WATCH work in the current thread. Returns 0 if it worked. */
+static int use_thread(const thread_t *thread, error_code_t *ec)
+{
+  init_error(ec);
+  if (!is_known(thread) || same_thread(thread, &g_thread))
+    return 0;
+  QteChangeCurrentThread((void *) thread->id, (void *) ec);
+  if (ec->available > 0)
+    return 1;
+  g_thread = *thread;
+  return 0;
+}
+
+/* Read the call stack of a thread into g_frames, without views. Returns 0 if it worked. */
+static int read_stack(const thread_t *thread, error_code_t *ec)
 {
   char  job[56];
   int   initial_thread = 2;
+  int   is_position = g_stop_pgm[0] != '\0' && (same_thread(thread, &g_stop_thread) || !is_known(thread));
   int   size = 65536;
   int   pass;
   int   count;
@@ -857,7 +1040,10 @@ static int read_stack(error_code_t *ec)
   if (api_job(job) != 0)
     return 1;
   memset(job + 26, ' ', 16);
-  memcpy(job + 44, &initial_thread, sizeof(int));
+  if (is_known(thread))
+    memcpy(job + 48, thread->id, sizeof(thread->id));
+  else
+    memcpy(job + 44, &initial_thread, sizeof(int));
 
   for (pass = 0; pass < 2; pass++) {
     char *grown = (char *) realloc(buffer, (size_t) size);
@@ -890,9 +1076,9 @@ static int read_stack(error_code_t *ec)
       from_api(pgm, entry + 24, 10);
       from_api(module, entry + 48, 10);
       if (pass == 0) {
-        if (g_stop_pgm[0] != '\0' && strcmp(pgm, g_stop_pgm) == 0 && strcmp(module, g_stop_module) == 0)
+        if (is_position && strcmp(pgm, g_stop_pgm) == 0 && strcmp(module, g_stop_module) == 0)
           break;
-        if (g_stop_pgm[0] == '\0' && strncmp(pgm, "QTE", 3) != 0)
+        if (!is_position && strncmp(pgm, "QTE", 3) != 0)
           break;
       } else if (i >= first && g_frame_count < MAX_FRAMES) {
         frame_t *frame = &g_frames[g_frame_count];
@@ -912,6 +1098,7 @@ static int read_stack(error_code_t *ec)
           frame->statement = atoi(number);
         }
         frame->depth = count - i;
+        frame->is_position = is_position && i == first;
         g_frame_count++;
       }
       if (get_int(entry) <= 0)
@@ -1101,8 +1288,61 @@ static int start_step_out(const frame_t *frame)
     }
     found++;
   }
-  if (found > 0)
+  if (found > 0) {
     g_out_depth = frame->depth;
+    g_out_thread = g_thread;
+  }
+  return found;
+}
+
+/* ------------------------------------------------------------------ */
+/* Watches                                                             */
+/* ------------------------------------------------------------------ */
+
+static watch_t *find_watch(int number)
+{
+  int i;
+  for (i = 0; i < MAX_WATCHES; i++)
+    if (g_watches[i].number == number)
+      return &g_watches[i];
+  return NULL;
+}
+
+/* Returns 0 if it worked. The entry is free in any case: IBM i removes some watches by itself. */
+static int clear_watch(watch_t *watch, error_code_t *ec)
+{
+  char  command[40];
+  char *result;
+  int   size;
+
+  sprintf(command, "CLEAR WATCH %d", watch->number);
+  watch->number = 0;
+  result = submit_command(watch->view, command, &size, ec);
+  free(result);
+  return result == NULL;
+}
+
+/*
+ * Is the storage still the one of the variable? A local variable is gone when its procedure has
+ * ended. A static one belongs to a procedure, too, but that can be called from another place: then
+ * the procedure itself is at the stop position.
+ */
+static int is_watch_valid(const watch_t *watch)
+{
+  int          i;
+  int          found = 0;
+  error_code_t ec;
+
+  if (!watch->is_local)
+    return 1;
+  if (read_stack(&g_stop_thread, &ec) == 0 && g_frame_count > 0
+      && strcmp(g_frames[0].module, watch->module) == 0 && strcmp(g_frames[0].proc, watch->proc) == 0)
+    return 1;
+  if (read_stack(&watch->thread, &ec) != 0)
+    return 0;
+  for (i = 0; i < g_frame_count && !found; i++)
+    found = g_frames[i].depth == watch->depth && strcmp(g_frames[i].module, watch->module) == 0
+         && strcmp(g_frames[i].proc, watch->proc) == 0;
   return found;
 }
 
@@ -1154,6 +1394,9 @@ static void remove_breakpoints(void)
       QteRemoveAllBreakpoints((void *) &g_views[i].id, (void *) "*PGM      ", (void *) &ec);
     }
   }
+  for (i = 0; i < MAX_WATCHES; i++)
+    if (g_watches[i].number != 0)
+      clear_watch(&g_watches[i], &ec);
 }
 
 static void end_session(void)
@@ -1241,6 +1484,32 @@ static int valid_view(int id, const char *field, int *index)
   if (*index >= 0 && *index < g_view_count)
     return 1;
   send_error(id, "", "Unknown view");
+  return 0;
+}
+
+/* The thread of a command, as in put_thread. Empty: the one that has stopped. Reports errors. */
+static int valid_thread(int id, const char *field, thread_t *thread)
+{
+  error_code_t ec;
+
+  *thread = g_stop_thread;
+  if (strlen(field) == 16) {
+    char     part[9];
+    unsigned value;
+    int      i;
+    for (i = 0; i < 2; i++) {
+      memcpy(part, field + i * 8, 8);
+      part[8] = '\0';
+      value = (unsigned) strtoul(part, NULL, 16);
+      memcpy(thread->id + i * 4, &value, 4);
+    }
+  } else if (field[0] != '\0') {
+    send_error(id, "", "Unknown thread");
+    return 0;
+  }
+  if (use_thread(thread, &ec) == 0)
+    return 1;
+  send_api_error(id, &ec);
   return 0;
 }
 
@@ -1343,6 +1612,11 @@ static const char *language(const view_t *view)
     case 0x00170002: return "rpgle";
     default:         return "";
   }
+}
+
+static int is_c(const view_t *view)
+{
+  return strcmp(language(view), "c") == 0 || strcmp(language(view), "cpp") == 0;
 }
 
 static void cmd_views(int id)
@@ -1636,7 +1910,7 @@ static void cmd_breakpoint(int id, char f[][MAX_FIELD], int add)
 }
 
 /*
- * EVAL expression [view line], for example  COUNT  or  COUNT = 5
+ * EVAL expression [view line [thread]], for example  COUNT  or  COUNT = 5
  * View and line set the scope, for example to a caller. Default: the stop position.
  */
 static void cmd_eval(int id, char f[][MAX_FIELD])
@@ -1648,7 +1922,8 @@ static void cmd_eval(int id, char f[][MAX_FIELD])
   int          size;
   int          count;
   int          i;
-  char         name[512];
+  char         name[MAX_EXPRESSION];
+  thread_t     thread;
   error_code_t ec;
   line_t       line;
 
@@ -1665,6 +1940,8 @@ static void cmd_eval(int id, char f[][MAX_FIELD])
     send_api_error(id, &ec);
     return;
   }
+  if (!valid_thread(id, f[5], &thread))
+    return;
   /* QUAL sets the scope, otherwise local variables are not found */
   sprintf(command, "QUAL %d EVAL %s", scope, f[2]);
   buffer = debug_command(id, view, command, &size);
@@ -1697,10 +1974,40 @@ static void cmd_eval(int id, char f[][MAX_FIELD])
   send_ok(id);
 }
 
-/* STACK: the call stack of the stopped job, the current position first */
-static void cmd_stack(int id)
+/* THREADS: thread ID, initial thread (0/1), state (0 = runs, 1 = stopped, 2 = waits for the stopped one) */
+static void cmd_threads(int id)
 {
   int          i;
+  error_code_t ec;
+  char        *list = read_threads(&ec);
+  line_t       line;
+
+  if (list == NULL) {
+    if (ec.available > 0)
+      send_api_error(id, &ec);
+    else
+      send_error(id, "", "Not enough storage");
+    return;
+  }
+  for (i = 0; i < get_int(list + 16); i++) {
+    const char *entry = list + get_int(list + 12) + i * get_int(list + 20);
+    thread_t    thread;
+    memcpy(thread.id, entry, sizeof(thread.id));
+    begin(&line, "D", id);
+    put_thread(&line, &thread);
+    put_n(&line, entry + 9, 1);
+    put_n(&line, entry + 10, 1);
+    send_line(&line);
+  }
+  free(list);
+  send_ok(id);
+}
+
+/* STACK [thread]: the call stack of a thread, the current position first */
+static void cmd_stack(int id, char f[][MAX_FIELD])
+{
+  int          i;
+  thread_t     thread;
   error_code_t ec;
   line_t       line;
 
@@ -1708,7 +2015,9 @@ static void cmd_stack(int id)
     send_error(id, "", "The program is not stopped");
     return;
   }
-  if (read_stack(&ec) != 0) {
+  if (!valid_thread(id, f[2], &thread))
+    return;
+  if (read_stack(&thread, &ec) != 0) {
     send_api_error(id, &ec);
     return;
   }
@@ -1795,7 +2104,199 @@ static void send_variable(int id, const char *b, int section, const char *scope)
   send_line(&line);
 }
 
-/* VARS view procedure: names of the variables that can be used in a procedure, without values */
+/* Read the class and the bounds of a variable in the scope of the last QUAL. Returns 0 if it worked. */
+static int read_attributes(int view, const char *name, attributes_t *result)
+{
+  char         command[MAX_EXPRESSION + 16];
+  char        *buffer;
+  int          size;
+  int          count;
+  int          bounds = 0;
+  int          i;
+  error_code_t ec;
+
+  memset(result, 0, sizeof(*result));
+  if (strlen(name) > MAX_EXPRESSION)
+    return 1;
+  sprintf(command, "ATTR %s", name);
+  buffer = submit_command(view, command, &size, &ec);
+  if (buffer == NULL)
+    return 1;
+  /* A class (12) and its size. An array has its dimensions (14), bounds (15) and a class for the elements */
+  count = get_int(buffer + 8);
+  for (i = 0; i < count && 12 + (i + 1) * 12 <= size; i++) {
+    const char *record = buffer + 12 + i * 12;
+    int         type = (unsigned char) record[0];
+
+    if (type == 12) {
+      result->class = get_int(record + 4);
+      if (result->dimensions == 0)
+        result->bits = get_int(record + 8);
+    } else if (type == 14) {
+      result->dimensions = get_int(record + 4);
+    } else if (type == 15 && bounds < MAX_DIMENSIONS) {
+      result->bounds[bounds][0] = get_int(record + 4);
+      result->bounds[bounds++][1] = get_int(record + 8);
+    }
+  }
+  if (result->dimensions > bounds)
+    result->dimensions = bounds;
+  free(buffer);
+  return 0;
+}
+
+/* Send one variable that EVAL has returned. Arrays and pointers of C both have the class of a pointer. */
+static void send_evaluated(int id, int view, const char *name, int class, const char *scope)
+{
+  attributes_t attributes;
+  char         dimensions[MAX_DIMENSIONS * 24 + 1];
+  char         target[MAX_EXPRESSION + 8];
+  const char  *kind = "SCALAR";
+  int          i;
+  line_t       line;
+
+  dimensions[0] = '\0';
+  if (class == CLASS_POINTER && read_attributes(view, name, &attributes) == 0) {
+    if (attributes.dimensions > 0) {
+      for (i = 0; i < attributes.dimensions; i++)
+        sprintf(dimensions + strlen(dimensions), "%s%d:%d", i > 0 ? "," : "",
+                attributes.bounds[i][0], attributes.bounds[i][1]);
+      class = attributes.class;
+      kind = class == 0 || class == CLASS_STRUCT ? "STRUCTS" : "ARRAY";
+    } else {
+      kind = "POINTER";
+      sprintf(target, "*%s", name);
+      class = read_attributes(view, target, &attributes) == 0 && attributes.dimensions == 0 ? attributes.class : 0;
+    }
+  }
+  begin(&line, "D", id);
+  put(&line, scope);
+  put(&line, kind);
+  put_int(&line, class);
+  put(&line, dimensions);
+  put(&line, name);
+  send_line(&line);
+}
+
+/* Send the variables that EVAL returns for an expression. Returns 0 if it worked. */
+static int describe(int id, int view, const char *expression, const char *scope, int with_hidden, error_code_t *ec)
+{
+  char  command[MAX_FIELD + 16];
+  char  name[MAX_EXPRESSION];
+  char *buffer;
+  int   size;
+  int   count;
+  int   i;
+
+  strcpy(command, "EVAL ");
+  strcat(command, expression);
+  buffer = submit_command(view, command, &size, ec);
+  if (buffer == NULL)
+    return 1;
+  name[0] = '\0';
+  count = get_int(buffer + 8);
+  for (i = 0; i < count && 12 + (i + 1) * 12 <= size; i++) {
+    const char *record = buffer + 12 + i * 12;
+    int         type = (unsigned char) record[0];
+    int         offset = get_int(record + 4);
+    int         len = get_int(record + 8);
+
+    if (type == 7) {
+      name[0] = '\0';
+      if (offset >= 0 && len >= 0 && offset + len <= size && len < (int) sizeof(name))
+        from_api(name, buffer + offset, len);
+    } else if (type == 9 && name[0] != '\0' && (with_hidden || !is_hidden_variable(name))) {
+      send_evaluated(id, view, name, (unsigned char) record[4], scope);
+    }
+  }
+  free(buffer);
+  return 0;
+}
+
+/* Set the scope for the next commands. The debugger doesn't accept everything after QUAL in one command. */
+static int set_scope(int view, int line, error_code_t *ec)
+{
+  char  command[32];
+  int   size;
+  char *result;
+
+  sprintf(command, "QUAL %d", line);
+  result = submit_command(view, command, &size, ec);
+  free(result);
+  return result == NULL;
+}
+
+/* First line with code of a procedure, 0 = not found */
+static int first_line(int view, int statements, const char *name)
+{
+  int  line;
+  int  number;
+  int  type;
+  char proc[MAX_NAME];
+
+  for (line = 1; line <= statement_count(statements); line++) {
+    statement_info(statements, line, &number, &type, proc);
+    if (type == STMT_NORMAL && strcmp(proc, name) == 0)
+      return map_line(statements, line, view);
+  }
+  return 0;
+}
+
+/*
+ * The variables of a procedure in C and C++: no API lists them, but the debugger evaluates them all.
+ * That fails if one of them has a name the debugger can't read, for example "null". Then the
+ * variables of an inner block are left out. Returns 0 if it worked.
+ */
+static int local_variables(int id, int view, int statements, const char *proc, int line)
+{
+  static const char all[] = "%LOCALVARS";
+  int          first;
+  error_code_t ec;
+
+  if (set_scope(view, line, &ec) == 0 && describe(id, view, all, "LOCAL", 0, &ec) == 0)
+    return 0;
+  first = first_line(view, statements, proc);
+  return first == 0 || first == line || set_scope(view, first, &ec) != 0
+      || describe(id, view, all, "LOCAL", 0, &ec) != 0;
+}
+
+/*
+ * DESCRIBE view line thread expressions: kind and class of C expressions, separated by commas.
+ * What the debugger doesn't know is left out: the client guesses the names of global variables.
+ */
+static void cmd_describe(int id, char f[][MAX_FIELD])
+{
+  int          index;
+  char        *expression = f[5];
+  thread_t     thread;
+  error_code_t ec;
+
+  if (!valid_view(id, f[2], &index))
+    return;
+  if (g_state != ST_STOPPED) {
+    send_error(id, "", "The program is not stopped");
+    return;
+  }
+  if (!valid_thread(id, f[4], &thread))
+    return;
+  if (register_view(index, &ec) != 0 || set_scope(index, atoi(f[3]), &ec) != 0) {
+    send_api_error(id, &ec);
+    return;
+  }
+  while (expression != NULL && expression[0] != '\0') {
+    char *next = strchr(expression, ',');
+    if (next != NULL)
+      *next++ = '\0';
+    describe(id, index, expression, "GLOBAL", 1, &ec);
+    expression = next;
+  }
+  send_ok(id);
+}
+
+/*
+ * VARS view procedure [line thread]: names of the variables that can be used in a procedure, without
+ * values. The line is the position in the procedure, it is needed for C and C++.
+ */
 static void cmd_variables(int id, char f[][MAX_FIELD])
 {
   int          index;
@@ -1811,6 +2312,7 @@ static void cmd_variables(int id, char f[][MAX_FIELD])
   char         module[10];
   const char  *scope = "";
   char        *buffer = NULL;
+  thread_t     thread;
   error_code_t ec;
 
   if (!valid_view(id, f[2], &index))
@@ -1839,8 +2341,16 @@ static void cmd_variables(int id, char f[][MAX_FIELD])
                            (void *) type, (void *) module, (void *) &names_only,
                            (void *) "                ", (void *) &ec);
     if (ec.available > 0) {
-      send_api_error(id, &ec);
       free(buffer);
+      if (memcmp(ec.msgid, "CPF956E", 7) == 0 && g_state == ST_STOPPED && f[4][0] != '\0') {
+        if (!valid_thread(id, f[5], &thread))
+          return;
+        if (local_variables(id, index, statements, f[3], atoi(f[4])) == 0) {
+          send_ok(id);
+          return;
+        }
+      }
+      send_api_error(id, &ec);
       return;
     }
     if (get_int(buffer + 4) <= size)
@@ -1875,17 +2385,24 @@ static void cmd_variables(int id, char f[][MAX_FIELD])
   send_ok(id);
 }
 
-/* STEP OUT: IBM i has no function for it, so the statements of the caller get breakpoints */
-static void cmd_step_out(int id)
+/* First call stack entry of a thread that has debug data. -1 = none */
+static int find_position_frame(void)
 {
-  int          i;
-  error_code_t ec;
-
-  if (read_stack(&ec) != 0) {
-    send_api_error(id, &ec);
-    return;
+  int i;
+  for (i = 0; i < g_frame_count; i++) {
+    locate_frame(&g_frames[i]);
+    if (g_frames[i].view >= 0)
+      return i;
   }
-  for (i = g_stop_frame + 1; i < g_frame_count; i++) {
+  return -1;
+}
+
+/* STEP OUT: IBM i has no function for it, so the statements of the caller get breakpoints */
+static void cmd_step_out(int id, int position)
+{
+  int i;
+
+  for (i = position + 1; i < g_frame_count; i++) {
     if (is_hidden_procedure(g_frames[i].proc))
       continue;
     locate_frame(&g_frames[i]);
@@ -1898,29 +2415,165 @@ static void cmd_step_out(int id)
   send_error(id, "", "No caller has debug data, so there is nothing to step out to");
 }
 
+/* STEP type [thread] */
 static void cmd_step(int id, char f[][MAX_FIELD])
 {
   int          count = 1;
+  int          view = g_stop_view;
+  int          position = g_stop_frame;
+  int          is_out = strcmp(f[2], "OUT") == 0;
   char         type[10];
+  thread_t     thread;
   error_code_t ec;
 
-  if (g_state != ST_STOPPED || g_stop_view < 0) {
+  if (g_state != ST_STOPPED) {
+    send_error(id, "", "The program is not stopped");
+    return;
+  }
+  if (!valid_thread(id, f[3], &thread))
+    return;
+  if (is_out || !same_thread(&thread, &g_stop_thread)) {
+    if (read_stack(&thread, &ec) != 0) {
+      send_api_error(id, &ec);
+      return;
+    }
+    if (!same_thread(&thread, &g_stop_thread)) {
+      position = find_position_frame();
+      view = position >= 0 ? g_frames[position].view : -1;
+    }
+  }
+  if (view < 0) {
     send_error(id, "", "The program is not stopped at a source line");
     return;
   }
-  if (strcmp(f[2], "OUT") == 0) {
-    cmd_step_out(id);
+  if (is_out) {
+    cmd_step_out(id, position);
     return;
   }
   to_api(type, strcmp(f[2], "INTO") == 0 ? "*INTO" : "*OVER", 10);
   init_error(&ec);
-  QteStep((void *) &g_views[g_stop_view].id, (void *) &count, (void *) type, (void *) &ec);
+  QteStep((void *) &g_views[view].id, (void *) &count, (void *) type, (void *) &ec);
   if (ec.available > 0) {
     send_api_error(id, &ec);
     return;
   }
   send_ok(id);
   g_resume = 1;
+}
+
+/*
+ * WATCH expression view line thread local: stop when a variable changes. The answer has the number of
+ * the watch, the number of watched bytes and the size of the variable.
+ */
+static void cmd_watch(int id, char f[][MAX_FIELD])
+{
+  char         command[MAX_FIELD + MAX_DIMENSIONS + 32];
+  char         stars[MAX_DIMENSIONS + 1];
+  char         proc[MAX_NAME];
+  char        *result;
+  int          index;
+  int          statement;
+  int          number;
+  int          kind;
+  int          size;
+  int          count;
+  int          bytes = 0;
+  int          watched = 0;
+  int          i;
+  thread_t     thread;
+  attributes_t attributes;
+  error_code_t ec;
+  line_t       line;
+  watch_t      *watch = find_watch(0);
+
+  if (!valid_view(id, f[3], &index))
+    return;
+  if (g_state != ST_STOPPED) {
+    send_error(id, "", "The program is not stopped");
+    return;
+  }
+  if (watch == NULL) {
+    send_error(id, "", "Too many watches");
+    return;
+  }
+  if (!valid_thread(id, f[5], &thread))
+    return;
+  if (register_view(index, &ec) != 0 || set_scope(index, atoi(f[4]), &ec) != 0) {
+    send_api_error(id, &ec);
+    return;
+  }
+
+  /* The debugger watches only the first element of a large array, and no array of C at all */
+  stars[0] = '\0';
+  if (read_attributes(index, f[2], &attributes) == 0) {
+    bytes = (attributes.bits + 7) / 8;
+    if (attributes.dimensions > 0 && is_c(&g_views[index]))
+      for (i = 0; i < attributes.dimensions; i++)
+        strcat(stars, "*");
+  }
+  sprintf(command, "WATCH %s%s", stars, f[2]);
+  if (stars[0] != '\0' || bytes > WATCH_LENGTH)
+    sprintf(command + strlen(command), " : %d", bytes > WATCH_LENGTH ? WATCH_LENGTH : bytes);
+  result = submit_command(index, command, &size, &ec);
+  if (result == NULL && memcmp(ec.msgid, "CPF7E63", 7) == 0) {       /* its size was not known */
+    sprintf(command, "WATCH %s : %d", f[2], WATCH_LENGTH);
+    result = submit_command(index, command, &size, &ec);
+  }
+  if (result == NULL) {
+    send_api_error(id, &ec);
+    return;
+  }
+
+  number = 0;
+  count = get_int(result + 8);
+  for (i = 0; i < count && 12 + (i + 1) * 12 <= size; i++) {
+    const char *record = result + 12 + i * 12;
+    if ((unsigned char) record[0] == 17) {
+      number = get_int(record + 4);
+      watched = get_int(record + 8);
+    }
+  }
+  free(result);
+  if (number == 0) {
+    send_error(id, "", "The debugger did not return the number of the watch");
+    return;
+  }
+
+  memset(watch, 0, sizeof(*watch));
+  watch->view = index;
+  watch->thread = thread;
+  if (f[6][0] == '1' && (statement = statement_view(index, &ec)) >= 0 && load_statements(statement, &ec) == 0
+      && (i = map_line(index, atoi(f[4]), statement)) > 0 && read_stack(&thread, &ec) == 0) {
+    statement_info(statement, i, &kind, &kind, proc);
+    for (i = 0; i < g_frame_count && !watch->is_local; i++) {
+      if (strcmp(g_frames[i].module, g_views[index].module) == 0 && same_procedure(g_frames[i].proc, proc)) {
+        watch->is_local = 1;
+        watch->depth = g_frames[i].depth;
+        strcpy(watch->module, g_frames[i].module);
+        strcpy(watch->proc, g_frames[i].proc);
+      }
+    }
+  }
+  watch->number = number;
+  begin(&line, "R", id);
+  put(&line, "OK");
+  put_int(&line, number);
+  put_int(&line, watched);
+  put_int(&line, bytes > watched ? bytes : watched);
+  send_line(&line);
+}
+
+/* UNWATCH number */
+static void cmd_unwatch(int id, char f[][MAX_FIELD])
+{
+  int          number = atoi(f[2]);
+  watch_t     *watch = number > 0 ? find_watch(number) : NULL;
+  error_code_t ec;
+
+  if (watch != NULL && clear_watch(watch, &ec) != 0)
+    send_api_error(id, &ec);
+  else
+    send_ok(id);
 }
 
 static void cmd_pause(int id)
@@ -2168,7 +2821,15 @@ static void process_line(const char *utf8, int len)
   else if (strcmp(f[1], "STEP") == 0)
     cmd_step(id, f);
   else if (strcmp(f[1], "STACK") == 0)
-    cmd_stack(id);
+    cmd_stack(id, f);
+  else if (strcmp(f[1], "THREADS") == 0)
+    cmd_threads(id);
+  else if (strcmp(f[1], "DESCRIBE") == 0)
+    cmd_describe(id, f);
+  else if (strcmp(f[1], "WATCH") == 0)
+    cmd_watch(id, f);
+  else if (strcmp(f[1], "UNWATCH") == 0)
+    cmd_unwatch(id, f);
   else if (strcmp(f[1], "VARS") == 0)
     cmd_variables(id, f);
   else if (strcmp(f[1], "SEPSTART") == 0)
@@ -2326,6 +2987,52 @@ static int session_handler(char *argv[])
   return 0;
 }
 
+/* Is this line of the statement view the start of a procedure, before the first line with code? */
+static int is_procedure_entry(int view, int line)
+{
+  int          statements;
+  int          number;
+  int          type;
+  char         proc[MAX_NAME];
+  error_code_t ec;
+
+  statements = statement_view(view, &ec);
+  if (statements < 0 || load_statements(statements, &ec) != 0 || line > statement_count(statements))
+    return 0;
+  statement_info(statements, line, &number, &type, proc);
+  return type == STMT_PROC_ENTRY;
+}
+
+/*
+ * Where the program has stopped: thread, line of the statement view (0 = not known) and number of the
+ * watch. A stop because of a watch has another format than the others.
+ */
+static int stop_position(char *argv[], const char *reason, thread_t *thread, int *watch)
+{
+  const char *receiver = argv[5];
+  int         count = get_int(argv[6]);
+
+  *watch = 0;
+  memset(thread, 0, sizeof(*thread));
+  if (reason[6] == '1') {           /* stopped by QteStopDebuggedJob: nothing is returned */
+    find_current_thread(thread);
+    return 0;
+  }
+  if (reason[4] == '1' || reason[5] == '1') {
+    const char *info = receiver + get_int(receiver + 4);
+    *watch = get_int(receiver);
+    if (get_int(receiver + 4) <= 0)
+      return 0;
+    memcpy(thread->id, info + 20, sizeof(thread->id));
+    /* '1' = the locations are lines of the statement view */
+    return info[16] == '1' && get_int(info + 12) > 0 ? get_int(receiver + get_int(info + 8)) : 0;
+  }
+  if (count < 1 || count > 3)
+    return 0;
+  memcpy(thread->id, receiver + count * 4, sizeof(thread->id));
+  return get_int(receiver);
+}
+
 /* Program-Stop Handler */
 static int stop_handler(char *argv[])
 {
@@ -2340,6 +3047,8 @@ static int stop_handler(char *argv[])
   int    view = -1;
   int    view_line = 0;
   int    i;
+  int    number;
+  watch_t      *watch = NULL;
   error_code_t ec;
   line_t line;
 
@@ -2352,17 +3061,16 @@ static int stop_handler(char *argv[])
   memcpy(reason, argv[4], 10);
   reason[10] = '\0';
   pgm[0] = lib[0] = type[0] = module[0] = msgid[0] = text[0] = '\0';
+  g_stop_statement = statement_line = stop_position(argv, reason, &g_stop_thread, &number);
+  g_thread = g_stop_thread;
 
   if (reason[6] != '1') {           /* 7th flag: stopped by QteStopDebuggedJob, no position */
     from_api(pgm, argv[1], 10);
     from_api(lib, argv[1] + 10, 10);
     from_api(type, argv[2], 10);
     from_api(module, argv[3], 10);
-    if ((reason[0] == '1' || reason[1] == '1' || reason[2] == '1' || reason[3] == '1')
-        && get_int(argv[6]) > 0) {
-      statement_line = get_int(argv[5]);
+    if (statement_line > 0)
       view = find_stop_view(pgm, lib, type, module, statement_line, &view_line);
-    }
     if (reason[0] == '1') {         /* unmonitored exception */
       const char *message = argv[7];
       int         len = get_int(message);
@@ -2375,18 +3083,39 @@ static int stop_handler(char *argv[])
     }
     strcpy(g_stop_pgm, pgm);
     strcpy(g_stop_module, module);
-  } else if (read_stack(&ec) == 0) {
-    /* Usually paused in a system program. The first program with debug data is the position. */
-    for (i = 0; i < g_frame_count && view < 0; i++) {
-      locate_frame(&g_frames[i]);
-      view = g_frames[i].view;
-      view_line = g_frames[i].line;
-      g_stop_frame = view >= 0 ? i : 0;
-    }
+  }
+  if (number > 0)
+    watch = find_watch(number);
+
+  if (reason[5] == '1' || (watch != NULL && !is_watch_valid(watch))) {
+    /* The variable doesn't exist any more: its procedure has ended, or its storage is gone */
+    if (watch != NULL)
+      clear_watch(watch, &ec);
+    event(&line, "UNWATCH");
+    put_int(&line, number);
+    send_line(&line);
+    reason[4] = reason[5] = '0';
+    watch = NULL;
+    if (memchr(reason, '1', 7) == NULL)
+      return 0;                     /* a step goes on by itself */
+  }
+
+  /* A new call of the procedure sets the first value of a local variable before its first line */
+  if (watch != NULL && watch->is_local && reason[4] == '1' && view >= 0 && memchr(reason, '1', 4) == NULL
+      && is_procedure_entry(view, statement_line))
+    return 0;
+
+  /* Paused, or the variable was changed in a program without debug data, usually one of the system. */
+  /* The first program with debug data is the position.                                               */
+  if ((reason[6] == '1' || (watch != NULL && view < 0)) && read_stack(&g_stop_thread, &ec) == 0
+      && (i = find_position_frame()) >= 0) {
+    view = g_frames[i].view;
+    view_line = g_frames[i].line;
+    g_stop_frame = i;
   }
 
   /* Stepping into an RPG program for the first time stops in its generated startup code */
-  if (reason[2] == '1' && reason[0] != '1' && reason[1] != '1' && view >= 0 && g_skipped < 20) {
+  if (reason[2] == '1' && reason[0] != '1' && reason[1] != '1' && watch == NULL && view >= 0 && g_skipped < 20) {
     int  statements = statement_view(view, &ec);
     int  number;
     int  kind;
@@ -2410,11 +3139,13 @@ static int stop_handler(char *argv[])
     int statement = view >= 0 ? statement_view(view, &ec) : -1;
     int is_users = find_position(&g_user, statement, statement_line) >= 0;
     int has_condition = find_condition(statement, statement_line) >= 0;
-    if (reason[0] != '1' && reason[1] == '1' && find_position(&g_temporary, statement, statement_line) >= 0
+    if (reason[0] != '1' && reason[1] == '1' && watch == NULL && find_position(&g_temporary, statement, statement_line) >= 0
         && (!is_users || has_condition)) {
-      /* Deeper in the call stack than the caller: a recursive call, go on. But not at a breakpoint */
-      /* whose condition was replaced: it could be met here, so rather stop once too often.        */
-      int is_deeper = read_stack(&ec) == 0 && g_frame_count > 0 && g_frames[0].depth > g_out_depth;
+      /* Another thread, or deeper in the call stack than the caller, which is a recursive call: go on. */
+      /* But not at a breakpoint whose condition was replaced: it could be met here, so rather stop     */
+      /* once too often.                                                                                 */
+      int is_deeper = !same_thread(&g_stop_thread, &g_out_thread)
+                   || (read_stack(&g_stop_thread, &ec) == 0 && g_frame_count > 0 && g_frames[0].depth > g_out_depth);
       if (is_deeper && !has_condition)
         return 0;
       if (!is_deeper)
@@ -2436,6 +3167,8 @@ static int stop_handler(char *argv[])
   put_int(&line, view_line);
   put(&line, msgid);
   put(&line, text);
+  put_thread(&line, &g_stop_thread);
+  put_int(&line, watch != NULL ? number : 0);
   send_line(&line);
 
   command_loop(ST_STOPPED);

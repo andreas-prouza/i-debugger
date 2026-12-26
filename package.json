@@ -291,6 +291,11 @@
                 "type": "string",
                 "description": "Job queue, for example QSYS/QUSRNOMAX. Default: the setting i-debugger.jobQueue."
               },
+              "multiThreaded": {
+                "type": "boolean",
+                "default": false,
+                "description": "The job may start threads (ALWMLTTHD). Needed for programs that use threads."
+              },
               "updateProductionFiles": {
                 "type": "boolean",
                 "default": false,
@@ -373,7 +378,7 @@
                       },
                       "condition": {
                         "type": "string",
-                        "description": "One comparison, for example COUNT = 5 or NAME <> 'ABC'. Jobs that don't meet it run on."
+                        "description": "Comparisons, for example COUNT = 5 AND (NAME = 'ABC' OR NAME = 'XYZ'). Jobs that don't meet it run on."
                       }
                     }
                   }

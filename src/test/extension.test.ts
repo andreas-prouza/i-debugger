@@ -250,6 +250,14 @@ test("the extension runs a session over the connection of Code for IBM i", async
   assert.deepEqual(commands, ["/QOpenSys/usr/bin/system -bs 'CALL PGM(IDEBUGGER/IDBG) PARM('\\''IDEBUGGER'\\'')'"]);
   assert.deepEqual(cl, ["SBMJOB CMD(CALL PGM(TESTLIB/ORDERS)) JOB(ORDERS) JOBQ(QSYS/QUSRNOMAX) HOLD(*YES) INLLIBL(TESTLIB QGPL) CURLIB(TESTLIB) MSGQ(*USRPRF)"]);
 
+  // Threads are only allowed if the user wants them
+  const threads = factory.createDebugAdapterDescriptor({ configuration: { ...configuration, job: "123456/ME/X" } }).implementation;
+  threads.handleMessage({ seq: 1, type: "request", command: "launch", arguments: { program: "TESTLIB/ORDERS", multiThreaded: true } });
+  while (cl.length < 2)
+    await new Promise(resolve => setTimeout(resolve, 20));
+  threads.dispose();
+  assert.match(cl[1], / ALWMLTTHD\(\*YES\)$/);
+
   // The view in the activity bar: empty until a profile is saved
   const { views: { "i-debugger": [{ id: view_id }] }, menus } = require("../../package.json").contributes;
   const view = views.get(view_id);

@@ -1,26 +1,89 @@
 /**
- * Condition of a service entry point, for example  COUNT = 5  or  NAME <> 'ABC'.
+ * Condition of a service entry point, for example  COUNT = 5 AND (NAME = 'ABC' OR NAME = 'XYZ').
  *
  * IBM i can't check it: a job that comes to a service entry point with a condition waits forever.
- * So the extension reads both sides and compares them. It never sends the whole condition to the
- * host program, because the debugger of IBM i would read  COUNT = 5  as an assignment.
+ * So the extension reads both sides of each comparison and compares them. It never sends the whole
+ * condition to the host program, because the debugger of IBM i would read  COUNT = 5  as an assignment.
  */
 
-export interface Condition {
+export interface Comparison {
   left: string;
   operator: string;
   right: string;
 }
 
+export type Condition = Comparison | { join: "AND" | "OR", parts: Condition[] };
+
 const OPERAND = String.raw`'(?:[^']|'')*'|[^'<>=]+?`;
-const CONDITION = new RegExp(String.raw`^\s*(${OPERAND})\s*(<>|<=|>=|=|<|>)\s*(${OPERAND})\s*$`);
+const COMPARISON = new RegExp(String.raw`^\s*(${OPERAND})\s*(<>|<=|>=|=|<|>)\s*(${OPERAND})\s*$`);
+
+/** Text in quotes, or AND and OR between two comparisons */
+const PARTS = /'(?:[^']|'')*'|(?<=^|[\s)'])(?:AND|OR)(?=[\s(]|$)|[()]/gi;
+
+/** Parts between AND or OR, but not inside of parentheses or quotes */
+function split(text: string, word: "AND" | "OR"): string[] {
+  const parts: string[] = [];
+  let depth = 0;
+  let start = 0;
+  for (const match of text.matchAll(PARTS)) {
+    if (match[0] === "(")
+      depth++;
+    else if (match[0] === ")")
+      depth--;
+    else if (depth === 0 && match[0].toUpperCase() === word) {
+      parts.push(text.slice(start, match.index));
+      start = match.index + word.length;
+    }
+  }
+  if (depth !== 0)
+    throw wrong_condition(text);
+  return [...parts, text.slice(start)];
+}
+
+function wrong_condition(text: string): Error {
+  return new Error(`The condition of a service entry point needs comparisons like COUNT = 5, joined with AND or OR: ${text}`);
+}
+
+/** The text inside of parentheses that are around all of it. An index like TAB(1) is something else. */
+function inside_parentheses(text: string): string | undefined {
+  if (!text.startsWith("("))
+    return undefined;
+  let depth = 0;
+  for (const match of text.matchAll(PARTS)) {
+    if (match[0] === "(")
+      depth++;
+    else if (match[0] === ")" && --depth === 0)
+      return match.index === text.length - 1 ? text.slice(1, -1) : undefined;
+  }
+  return undefined;
+}
 
 export function parse_condition(text: string): Condition {
-  const match = CONDITION.exec(text);
-  const [, left = "", operator = "", right = ""] = match ?? [];
-  if (!match || !left.trim() || !right.trim() || [left, right].some(side => /^[^'].*\s(?:AND|OR)\s/i.test(side)))
-    throw new Error(`The condition of a service entry point must be one comparison, for example COUNT = 5: ${text}`);
+  for (const join of ["OR", "AND"] as const) {
+    const parts = split(text, join);
+    if (parts.length > 1)
+      return { join, parts: parts.map(parse_condition) };
+  }
+  const inner = inside_parentheses(text.trim());
+  if (inner !== undefined)
+    return parse_condition(inner);
+  const [, left = "", operator = "", right = ""] = COMPARISON.exec(text) ?? [];
+  if (!left.trim() || !right.trim())
+    throw wrong_condition(text);
   return { left, operator, right };
+}
+
+/** The value of a variable is only read if the result depends on it */
+export async function check_condition(condition: Condition, value: (operand: string) => Promise<string>): Promise<boolean> {
+  if ("join" in condition) {
+    for (const part of condition.parts)
+      if (await check_condition(part, value) === (condition.join === "OR"))
+        return condition.join === "OR";
+    return condition.join === "AND";
+  }
+  const { left, operator, right } = condition;
+  const read = async (operand: string) => literal_value(operand) ?? await value(operand);
+  return compare(await read(left), operator, await read(right), is_text(left) || is_text(right));
 }
 
 /** Value of a literal: 'text', a number, *ON or *OFF. Undefined for the name of a variable. */
@@ -42,11 +105,16 @@ export function is_text(operand: string): boolean {
  * In C, "=" would change the variable whenever the program comes to the breakpoint.
  */
 export function debugger_condition(condition: string, language: string): string {
-  if (language !== "c" && language !== "cpp")
+  if (!is_c(language))
     return condition;
+  const operators: Record<string, string> = { "=": "==", "<>": "!=", "AND": "&&", "OR": "||" };
   // Text in quotes and operators like >= stay as they are
-  return condition.replace(/"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|<>|[-+*/%&|^=!<>]=|=/g,
-    part => part === "=" ? "==" : part === "<>" ? "!=" : part);
+  return condition.replace(/"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|<>|[-+*/%&|^=!<>]=|=|(?<=[\s)'])(?:AND|OR)(?=[\s(])/gi,
+    part => operators[part.toUpperCase()] ?? part);
+}
+
+export function is_c(language: string): boolean {
+  return language === "c" || language === "cpp";
 }
 
 /** Compares numbers as numbers (00005. = 5), everything else as text without trailing blanks */

@@ -109,7 +109,8 @@ export class IBMiEnvironment implements SessionEnvironment {
     const libraries = config.libraryList.map(library => object_name(library, "The library list")).join(" ");
     const current = config.currentLibrary ? object_name(config.currentLibrary, "The current library") : "*CRTDFT";
     const command = `SBMJOB CMD(${request.command}) JOB(${request.program.split("/")[1]}) JOBQ(${queue})`
-      + ` HOLD(*YES) INLLIBL(${libraries || "*CURRENT"}) CURLIB(${current}) MSGQ(*USRPRF)`;
+      + ` HOLD(*YES) INLLIBL(${libraries || "*CURRENT"}) CURLIB(${current}) MSGQ(*USRPRF)`
+      + (request.multi_threaded ? " ALWMLTTHD(*YES)" : "");
 
     this.output.info(command);
     const result = await connection.runCL(command);

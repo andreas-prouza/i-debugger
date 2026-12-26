@@ -37,6 +37,13 @@ static const char *SOURCE[] = {
   "  count += extra;",                       /* 15  file 0 line 13  statement 7 */
   "end-proc;"                                /* 16  file 0 line 14  statement 8, end of the procedure */
 };
+/* FAKE_C: the same statements in C */
+static const char *C_SOURCE[] = {
+  "#include <stdio.h>", "static int count; /* int comment; */", "struct { int a; char *b; } ds = { 1 }, unused;", "typedef struct item { int id; } item_t;",
+  "extern int printf(const char *, ...); char name[] = \"int fake;\";", "int main(void) { count = 1;", "strcpy(name, \"A\");", "/* text", "*/ count = add(count);", "puts(name);", "count = 0;", "return 0; }",
+  "static int add(int extra) {", "  item_t *item; int grid[2][3];", "  count += extra;", "}"
+};
+#define SOURCE_LINE(i) (getenv("FAKE_C") ? C_SOURCE[i] : SOURCE[i])
 #define LINES 16
 #define STATEMENTS 8
 #define MAIN_STATEMENTS 6
@@ -47,15 +54,24 @@ static const int LINE_OF[STATEMENTS + 1] = { 0, 6, 7, 9, 10, 11, 12, 15, 16 };
 
 static char handler[21], session_program[64];
 static int  serviced, held, debug_mode, source_debug, active, ended, released, loops;
-static int  bp[STATEMENTS + 1], bp_count[STATEMENTS + 1], step_pending, step_depth, stop_requested;
+static char bp_condition[STATEMENTS + 1][200];
+static int  bp[STATEMENTS + 1], step_pending, step_depth, stop_requested;
 static int  pc[RECURSION + 1] = { 0, 1 }, depth = 1;      /* statement per call level */
 #define statement (pc[depth])
 static int  sep_statement, sep_handler, sep_calls, sep_ticks, caught; static char sep_user[11];
 static int  count_value; static char name_value[21] = "M\xC3\xBCller 100%";
 static int  in_handler;
+/* Watches: 1 = COUNT, 2 = NAME, 3 = EXTRA. The storage of EXTRA is used again after ADD has ended. */
+static int  watched[4], watch_hit;
+/* FAKE_THREADS: a second thread that waits in ADD. It runs one statement of ORDERS while the first one is in ADD. */
+static int  stopped_thread = 1, current_thread = 1, thread2_pc = 7, thread2_runs, thread2_steps, qual_line;
 static int  is_paused;                     /* the last stop was a pause */
 /* FAKE_MAIN: another name for the main procedure */
 static const char *main_name(void) { return getenv("FAKE_MAIN") ? getenv("FAKE_MAIN") : "ORDERS"; }
+
+/* FAKE_CPP: the procedure ADD is a function of a class in C++. The call stack has another name for it. */
+static const char *add_name(void) { return getenv("FAKE_CPP") ? "Order::add(int)" : "ADD"; }
+static const char *add_stack_name(void) { return getenv("FAKE_CPP") ? "add__5OrderFi" : "ADD"; }
 
 static void fail(void *e, const char *id) { ec_t *ec = e; ec->available = 16; memcpy(ec->msgid, id, 7); }
 static void put_int_at(void *b, int off, int v) { memcpy((char *) b + off, &v, 4); }
@@ -70,16 +86,43 @@ static void call_session(const char *why) {
   argv[0] = "IDBG"; argv[1] = reason; argv[2] = list; argv[3] = (char *) &n;
   idbg_main(4, argv);
 }
+static void put_thread_at(char *b, int off, int thread) { put_int_at(b, off, 0); put_int_at(b, off + 4, thread); }
 static int stops;
+/* Watches have another format than the other stops, and no number of lines */
 static void call_stop(int flag) {
-  char pgm[20], type[10], module[10], reason[10], recv[12], msg[544]; int n = 1; char *argv[8];
+  char pgm[20], type[10], module[10], reason[10], recv[200], msg[544]; int n = 1; char *argv[8];
   pad(pgm, "ORDERS", 10); pad(pgm + 10, "TESTLIB", 10); pad(type, "*PGM", 10); pad(module, "ORDERS", 10);
   memset(reason, '0', 10); if (flag < 0) reason[1] = reason[2] = '1'; else reason[flag] = '1';
-  memset(recv, 0, 12); put_int_at(recv, 0, statement);
+  memset(recv, 0, sizeof(recv)); put_int_at(recv, 0, stopped_thread == 1 ? statement : thread2_runs ? 4 : thread2_pc); put_thread_at(recv, 4, stopped_thread);
+  current_thread = stopped_thread; qual_line = 0;
+  if (watch_hit) {
+    if (flag >= 0 && flag != 4) reason[4] = '1';
+    memset(recv, 0, sizeof(recv)); n = 0x40404040;
+    put_int_at(recv, 0, watch_hit); put_int_at(recv, 4, 12); put_int_at(recv, 8, 40);
+    put_int_at(recv, 20, 140); put_int_at(recv, 24, 1); recv[28] = '1'; put_thread_at(recv, 32, stopped_thread); put_int_at(recv, 140, statement);
+    watch_hit = 0;
+  }
+  if (flag == 6) memset(recv, 0, sizeof(recv));
   memset(msg, 0, 544); put_int_at(msg, 0, 4); memcpy(msg + 4, "MCH1211", 7); pad(msg + 11, "QCPFMSG", 10); pad(msg + 21, "*LIBL", 10); memcpy(msg + 32, "DATA", 4);
   argv[0] = "IDBG"; argv[1] = pgm; argv[2] = type; argv[3] = module; argv[4] = reason; argv[5] = recv; argv[6] = (char *) &n; argv[7] = msg;
   is_paused = flag == 6;
   stops++; in_handler = 1; idbg_main(8, argv); in_handler = 0;
+  stopped_thread = 1;
+}
+/* The simulated debugger only knows COUNT = number, joined with AND and OR of the language */
+static int condition_met(const char *text, int *is_valid) {
+  int is_c = getenv("FAKE_C") != NULL, result = 0, all = 1, number, n; char name[20], op[3], word[4];
+  *is_valid = 0;
+  for (;;) {
+    if (sscanf(text, " %19[A-Za-z] %2[=<>!] %d%n", name, op, &number, &n) != 3 || strcasecmp(name, "count") || strcmp(op, is_c ? "==" : "=")) return 0;
+    all = all && count_value == number; text += n;
+    if (sscanf(text, " %3s%n", word, &n) != 1) break;
+    text += n;
+    if (!strcasecmp(word, is_c ? "||" : "or")) { result = result || all; all = 1; }
+    else if (strcasecmp(word, is_c ? "&&" : "and")) return 0;
+  }
+  *is_valid = 1;
+  return result || all;
 }
 
 /* Two jobs come to the service entry point, the second one half a second later */
@@ -95,6 +138,8 @@ static void call_service_entry(void) {
 
 /* ---- the debugged job: runs one statement whenever the host waits for input ---- */
 static void tick(void) {
+  int valid, before_count = count_value; char before_name[21];
+  strcpy(before_name, name_value);
   if (sep_handler && sep_statement && !getenv("FAKE_NO_CALLS") && !in_handler && sep_calls < 2 && sep_ticks++ % 150 == 0) { call_service_entry(); return; }
   if (!serviced || ended || in_handler) return;
   if (released && !active) {
@@ -107,19 +152,27 @@ static void tick(void) {
   if (stop_requested && (!getenv("FAKE_SYSTEM_CALL") || depth > 1)) { stop_requested = 0; call_stop(6); if (ended) return; }
   if (source_debug) {
     if (caught) { caught = 0; call_stop(-1); }
+    else if (thread2_steps) { thread2_steps = 0; thread2_pc = 8; stopped_thread = 2; call_stop(2); }
     else if (step_pending && (step_pending == 2 || depth <= step_depth)) { step_pending = 0; call_stop(2); }
-    else if (bp[statement] && (!bp_count[statement] || bp_count[statement] == count_value)) call_stop(1);
+    else if (bp[statement] && (!bp_condition[statement][0] || condition_met(bp_condition[statement], &valid))) call_stop(1);
+    else if (watch_hit) call_stop(4);
+    if (ended) return;
+    /* The second thread passes statement 4 while the first one is in ADD */
+    if (getenv("FAKE_THREADS") && depth > 1 && bp[4] && !thread2_runs) { thread2_runs = 1; stopped_thread = 2; call_stop(1); }
+    thread2_runs = depth > 1;
     if (ended) return;
   }
   switch (statement) {
     case 1: count_value = 1; break;
     case 2: strcpy(name_value, "A"); break;
     case 3: pc[++depth] = 7; return;
-    case 4: if (strcmp(name_value, "BOOM") == 0 && source_debug) { call_stop(0); strcpy(name_value, "A"); } break;
-    case 7: count_value++; if (getenv("FAKE_RECURSION") && depth < RECURSION) { pc[++depth] = 7; return; } break;
+    case 4: if (watched[3]) watch_hit = 3; if (strcmp(name_value, "BOOM") == 0 && source_debug) { call_stop(0); strcpy(name_value, "A"); } break;
+    case 7: count_value++; if (watched[3]) watch_hit = 3; if (getenv("FAKE_RECURSION") && depth < RECURSION) { pc[++depth] = 7; return; } break;
     case 8: depth--; break;
     default: break;
   }
+  if (watched[1] && count_value != before_count) watch_hit = 1;
+  if (watched[2] && strcmp(before_name, name_value)) watch_hit = 2;
   if (++statement > MAIN_STATEMENTS && depth == 1) { statement = 1; if (!loops) { active = 0; ended = 1; } }
 }
 int fake_select(int n, fd_set *r, fd_set *w, fd_set *e, struct timeval *t) {
@@ -189,9 +242,9 @@ void QteEndSourceDebug(void *e) { (void) e; source_debug = 0; }
 void QteStopDebuggedJob(void *e) { (void) e; stop_requested = 1; }
 
 /* As on a real system: 4 binary bytes, the first one is zero */
-static const char RPG_COMPILER[20] = { 0x00, 0x17, 0x00, 0x02 }, C_COMPILER[20] = { 0x00, 0x05 };
+static const char RPG_COMPILER[20] = { 0x00, 0x17, 0x00, 0x02 }, C_COMPILER[20] = { 0x00, 0x05 }, CPP_COMPILER[20] = { 0x00, 0x05, 0x00, 0x01 };
 /* FAKE_C: the program is written in C */
-static const char *compiler_id(void) { return getenv("FAKE_C") ? C_COMPILER : RPG_COMPILER; }
+static const char *compiler_id(void) { return getenv("FAKE_CPP") ? CPP_COMPILER : getenv("FAKE_C") ? C_COMPILER : RPG_COMPILER; }
 static void view_entry(char *b, int i, const char *type, const char *desc, int no) {
   char *p = b + 12 + i * 124;
   pad(p, "ORDERS", 10); pad(p + 10, type, 10); memcpy(p + 20, compiler_id(), 20); pad(p + 40, "*MAIN", 10);
@@ -224,7 +277,7 @@ void QteRetrieveViewText(void *b, int *size, int *id, int *start, int *count, in
   int i, n = 0, off = *id == 102 ? 12 : 0, max = *id == 102 ? LINES : LINES + 1; NEED_DEBUG(e)
   if (*count > 5) *count = 5;                 /* return less than requested */
   for (i = *start; i <= max && n < *count && 16 + (n + 1) * *width <= *size; i++, n++) {
-    char *p = (char *) b + 16 + n * *width; const char *t = *id == 102 ? SOURCE[i - 1] : i == 1 ? "Listing" : SOURCE[i - 2];
+    char *p = (char *) b + 16 + n * *width; const char *t = *id == 102 ? SOURCE_LINE(i - 1) : i == 1 ? "Listing" : SOURCE_LINE(i - 2);
     memset(p, ' ', *width); memcpy(p + off, t, strlen(t));
   }
   put_int_at(b, 8, n); put_int_at(b, 12, *width);
@@ -247,26 +300,28 @@ void QteAddBreakpoint(int *id, int *line, int *col, int *stmt, void *e) {
   if (*col != 1) { fail(e, "CPF9549"); return; }
   for (l = *line; l <= LINES + 1 && !s; l++) s = to_statement(*id, l);
   if (!s) { fail(e, "CPF7102"); return; }
-  bp[s] = 1; bp_count[s] = 0; *stmt = s;
+  bp[s] = 1; bp_condition[s][0] = 0; *stmt = s;
 }
 void QteRemoveBreakpoint(int *id, int *line, int *col, int *stmt, void *e) { int s; (void) col; NEED_DEBUG(e) s = to_statement(*id, *line); bp[s] = 0; *stmt = s; }
 void QteRemoveAllBreakpoints(int *id, char *type, void *e) { (void) id; if (memcmp(type, "*PGM      ", 10)) { fail(e, "CPF9549"); return; } memset(bp, 0, sizeof(bp)); }
-void QteStep(int *id, int *count, char *type, void *e) { (void) id; NEED_DEBUG(e) if (*count != 1 || (memcmp(type, "*OVER     ", 10) && memcmp(type, "*INTO     ", 10))) { fail(e, "CPF9549"); return; } step_pending = memcmp(type, "*INTO", 5) ? 1 : 2; step_depth = depth; }
+void QteStep(int *id, int *count, char *type, void *e) { (void) id; NEED_DEBUG(e) if (*count != 1 || (memcmp(type, "*OVER     ", 10) && memcmp(type, "*INTO     ", 10))) { fail(e, "CPF9549"); return; }
+  if (current_thread == 2) { thread2_steps = 1; return; }
+  step_pending = memcmp(type, "*INTO", 5) ? 1 : 2; step_depth = depth; }
 
 /* One line per statement: number, type and procedure. The formats of the offsets as documented. */
 void QteRetrieveStatementView(char *b, int *size, int *id, int *start, int *count, void *e) {
-  int s, need = 32 + STATEMENTS * 12 + 2 * 24; char *names = b + 32 + STATEMENTS * 12; NEED_DEBUG(e)
+  int s, need = 32 + STATEMENTS * 12 + 2 * 48; char *names = b + 32 + STATEMENTS * 12; NEED_DEBUG(e)
   if (*id != 101 || *start != 1 || *count != 0) { fail(e, "CPF9549"); return; }
   put_int_at(b, 4, need); if (*size < need) return;
   put_int_at(b, 0, need); put_int_at(b, 8, 32); put_int_at(b, 12, STATEMENTS); put_int_at(b, 16, 12);
   for (s = 1; s <= STATEMENTS; s++) {
     char *p = b + 32 + (s - 1) * 12;
-    put_int_at(p, 0, NUMBER_OF(s)); put_int_at(p, 4, s == MAIN_STATEMENTS || s == STATEMENTS ? 3 : 5);
-    put_int_at(p, 8, 32 + STATEMENTS * 12 + (s > MAIN_STATEMENTS ? 24 : 0));
+    put_int_at(p, 0, NUMBER_OF(s)); put_int_at(p, 4, s == STATEMENTS && getenv("FAKE_ENTRY") ? 2 : s == MAIN_STATEMENTS || s == STATEMENTS ? 3 : 5);   /* FAKE_ENTRY: start of a procedure */
+    put_int_at(p, 8, 32 + STATEMENTS * 12 + (s > MAIN_STATEMENTS ? 48 : 0));
   }
   for (s = 0; s < 2; s++) {
-    put_int_at(names + s * 24, 8, (int) (names - b) + s * 24 + 16); put_int_at(names + s * 24, 12, s ? 3 : (int) strlen(main_name()));
-    memcpy(names + s * 24 + 16, s ? "ADD" : main_name(), s ? 3 : strlen(main_name()));
+    put_int_at(names + s * 48, 8, (int) (names - b) + s * 48 + 16); put_int_at(names + s * 48, 12, (int) strlen(s ? add_name() : main_name()));
+    memcpy(names + s * 48 + 16, s ? add_name() : main_name(), strlen(s ? add_name() : main_name()));
   }
 }
 static char *stack_entry(char *b, char *p, const char *pgm, const char *lib, const char *module, const char *proc, int number) {
@@ -279,12 +334,20 @@ static char *stack_entry(char *b, char *p, const char *pgm, const char *lib, con
 }
 void QWVRCSTK(char *b, int *size, char *fmt, char *job, char *jobfmt, void *e) {
   char *p = b + 32; int d;
+  int indicator, thread;
+  memcpy(&indicator, job + 44, 4); memcpy(&thread, job + 52, 4);
   if (memcmp(fmt, "CSTK0100", 8) || memcmp(jobfmt, "JIDF0100", 8) || memcmp(job + 20, "123456                ", 22)
-      || *(int *) (void *) (job + 44) != 2 || *size < 2000) { fail(e, "CPF3C53"); return; }
+      || !(indicator == 0 && (thread == 1 || (thread == 2 && getenv("FAKE_THREADS")))) || *size < 2000) { fail(e, "CPF3C53"); return; }
   put_int_at(b, 4, 2000); put_int_at(b, 12, 32); put_int_at(b, 16, 0); b[28] = ' ';
+  if (thread == 2) {
+    if (stopped_thread == 2) p = stack_entry(b, p, "QTEVSIRF", "QSYS", "", "", 0);
+    p = stack_entry(b, p, "ORDERS", "TESTLIB", "ORDERS", stopped_thread == 2 && thread2_runs ? main_name() : "ADD", NUMBER_OF(stopped_thread == 2 && thread2_runs ? 4 : thread2_pc));
+    stack_entry(b, p, "QLESPI", "QSYS", "", "", 0);
+    return;
+  }
   p = stack_entry(b, p, "QTEVSIRF", "QSYS", "", "", 0);
   if (is_paused && getenv("FAKE_SYSTEM_CALL")) p = stack_entry(b, p, "QRNXIO", "QSYS", "", "", 0);
-  for (d = depth; d > 0; d--) p = stack_entry(b, p, "ORDERS", "TESTLIB", "ORDERS", d > 1 ? "ADD" : main_name(), NUMBER_OF(pc[d]));
+  for (d = depth; d > 0; d--) p = stack_entry(b, p, "ORDERS", "TESTLIB", "ORDERS", d > 1 ? add_stack_name() : main_name(), NUMBER_OF(pc[d]));
   p = stack_entry(b, p, "ORDERS", "TESTLIB", "ORDERS", "_QRNP_PEP_ORDERS", 0);
   p = stack_entry(b, p, "CALLER", "TESTLIB", "CALLER", "CALLER", 500);          /* has no debug data */
   stack_entry(b, p, "QCMD", "QSYS", "", "", 0);
@@ -320,7 +383,7 @@ void QteDumpModuleVariables(char *b, int *size, char *fmt, char *pgm, char *type
   if (memcmp(fmt, "DMPV0100", 8) || memcmp(pgm, "ORDERS    TESTLIB   ", 20) || memcmp(type, "*PGM      ", 10)
       || memcmp(module, "ORDERS    ", 10) || memcmp(handle, "                ", 16)) { fail(e, "CPF9549"); return; }
   if (*option != 0) { fail(e, "CPF9574"); return; }
-  if (getenv("FAKE_NO_VARIABLES")) { fail(e, "CPF956E"); return; }
+  if (getenv("FAKE_NO_VARIABLES") || getenv("FAKE_C")) { fail(e, "CPF956E"); return; }
   if (*size < 4000) { put_int_at(b, 4, 4000); return; }
   o = block(b, o, 0, "     ");
   o = variable(b, o, 1, "*ind_id.*INLR", 0); o = variable(b, o, 7, "COUNT", 0); o = variable(b, o, 11, "NAME", 0);
@@ -339,15 +402,102 @@ void QteRegSrvEntPntStpHdlr(char *pgm, void *e) {
   sep_handler = 1;
 }
 
+void QteRetrieveDebuggedThreads(char *b, int *size, char *fmt, char *list, int *n, void *e) {
+  int i, count = getenv("FAKE_THREADS") ? 2 : 1; NEED_DEBUG(e)
+  if (memcmp(fmt, "THDL0100", 8) || memcmp(list, "*ALL    ", 8) || *n != -1 || *size < 200) { fail(e, "CPF9549"); return; }
+  put_int_at(b, 4, 24 + count * 16); put_int_at(b, 12, 24); put_int_at(b, 16, count); put_int_at(b, 20, 16);
+  for (i = 1; i <= count; i++) {
+    char *p = b + 24 + (i - 1) * 16;
+    put_thread_at(p, 0, i); p[8] = i == current_thread ? '1' : '0'; p[9] = i == 1 ? '1' : '0'; p[10] = i == stopped_thread ? '1' : '2'; p[11] = '1';
+  }
+}
+void QteChangeCurrentThread(char *id, void *e) {
+  int thread; memcpy(&thread, id + 4, 4); NEED_DEBUG(e)
+  if (thread < 1 || thread > (getenv("FAKE_THREADS") ? 2 : 1)) { fail(e, "CPF9589"); return; }
+  current_thread = thread;
+}
+
 /* As on a real system: the type is one byte, the other three are not used. Values are padded with blanks. */
 static void put_type(char *b, int r, int type) { memset(b + r, 0x55, 4); b[r] = (char) type; }
-static int add_value(char *b, int n, int *str, const char *name, const char *value) {
+static int get_bits(const char *b) { int v; memcpy(&v, b + 20, 4); return v; }
+static int add_class(char *b, int n, int *str, const char *name, const char *value, int class) {
   int r = 12 + n * 12;
   put_type(b, r, 6); put_int_at(b, r + 4, 4);
   put_type(b, r + 12, 7); put_int_at(b, r + 16, *str); put_int_at(b, r + 20, (int) strlen(name)); strcpy(b + *str, name); *str += (int) strlen(name) + 1;
   put_type(b, r + 24, 8); put_int_at(b, r + 28, *str); put_int_at(b, r + 32, 30); snprintf(b + *str, 31, "%-30s", value); *str += 31;
-  put_type(b, r + 36, 9); put_int_at(b, r + 40, 7);
+  put_type(b, r + 36, 9); put_int_at(b, r + 40, 0); b[r + 40] = (char) class;
   return n + 4;
+}
+static int add_value(char *b, int n, int *str, const char *name, const char *value) { return add_class(b, n, str, name, value, 7); }
+static int add_record(char *b, int n, int type, int a, int c) { put_type(b, 12 + n * 12, type); put_int_at(b, 16 + n * 12, a); put_int_at(b, 20 + n * 12, c); return n + 1; }
+/* Attributes of a variable: class, size in bits, bounds, class of the elements */
+static int attributes(char *b, const char *name) {
+  static const struct { const char *name; int class, bits, dimensions, high[2], element; } LIST[] = {
+    { "count", 7, 32, 0, { 0, 0 }, 0 }, { "extra", 7, 32, 0, { 0, 0 }, 0 }, { "item", 10, 128, 0, { 0, 0 }, 0 }, { "*item", 13, 200, 0, { 0, 0 }, 0 },
+    { "(*item).code", 14, 80, 1, { 9, 0 }, 1 }, { "(*item).next", 10, 128, 0, { 0, 0 }, 0 }, { "*(*item).next", 13, 200, 0, { 0, 0 }, 0 },
+    { "grid", 14, 192, 2, { 1, 2 }, 7 }, { "words", 14, 256, 1, { 1, 0 }, 10 }, { "words[0]", 10, 128, 0, { 0, 0 }, 0 }, { "words[1]", 10, 128, 0, { 0, 0 }, 0 },
+    { "*words[0]", 1, 8, 0, { 0, 0 }, 0 }, { "*words[1]", 1, 8, 0, { 0, 0 }, 0 }, { "parts", 14, 400, 1, { 1, 0 }, 0 }, { "name", 14, 1600, 1, { 199, 0 }, 1 }, { "ds.b", 10, 128, 0, { 0, 0 }, 0 } };
+  int i, d, n = 0;
+  if (!getenv("FAKE_C")) {
+    if (!strcasecmp(name, "count") || !strcasecmp(name, "extra")) return add_record(b, 0, 12, 7, 32);
+    if (!strcasecmp(name, "name")) return add_record(b, 0, 12, 30, 160);
+    if (strcasecmp(name, "tab")) return 0;
+    add_record(b, 0, 12, 14, 8000); add_record(b, 1, 14, 1, 0); add_record(b, 2, 15, 1, 250); return add_record(b, 3, 12, 7, 32);
+  }
+  for (i = 0; i < (int) (sizeof(LIST) / sizeof(LIST[0])); i++) {
+    if (strcmp(LIST[i].name, name)) continue;
+    n = add_record(b, n, 12, LIST[i].class, LIST[i].bits);
+    if (LIST[i].dimensions) {
+      n = add_record(b, n, 14, LIST[i].dimensions, 0);
+      for (d = 0; d < LIST[i].dimensions; d++) n = add_record(b, n, 15, 0, LIST[i].high[d]);
+      n = add_record(b, n, 12, LIST[i].element, 0);
+    }
+  }
+  return n;
+}
+/* EVAL in C. Arrays and pointers return an address */
+static int evaluate_c(char *b, int n, int *str, const char *c, int line, void *e) {
+  char v[64]; int i, k;
+#define ADDRESS "SPP:C01253FC3C001110"
+  if (!strcmp(c, "%LOCALVARS")) {
+    /* A name like "null" in the block can't be read */
+    if (line < 13) return add_class(b, n, str, "__func__", ADDRESS, 10);
+    if (getenv("FAKE_NULL") && line == 16) { fail(e, "CPF7E15"); return 0; }
+    n = add_class(b, n, str, "__func__", ADDRESS, 10); n = add_value(b, n, str, "extra", "1"); n = add_class(b, n, str, "grid", ADDRESS, 10);
+    n = add_class(b, n, str, "item", ADDRESS, 10); n = add_class(b, n, str, "parts", ADDRESS, 10); return add_class(b, n, str, "words", ADDRESS, 10);
+  }
+  if (!strcmp(c, "count")) { sprintf(v, "%d", count_value); return add_value(b, n, str, "count", v); }
+  if (!strcmp(c, "ds")) { n = add_value(b, n, str, "ds.a", "1"); return add_class(b, n, str, "ds.b", ADDRESS, 10); }
+  if (!strcmp(c, "name")) return add_class(b, n, str, "name", ADDRESS, 10);
+  if (!strncmp(c, "*name :s ", 9)) return add_class(b, n, str, c, name_value, 16);
+  if (line >= 13) {
+    if (!strcmp(c, "extra")) return add_value(b, n, str, "extra", "1");
+    if (!strcmp(c, "*item")) { n = add_value(b, n, str, "(*item).id", "5"); n = add_class(b, n, str, "(*item).code", ADDRESS, 10); return add_class(b, n, str, "(*item).next", "SYP:*NULL", 10); }
+    if (!strcmp(c, "(*item).id")) return add_value(b, n, str, c, "5");
+    if (!strcmp(c, "(*item).next")) return add_class(b, n, str, c, "SYP:*NULL", 10);
+    if (!strncmp(c, "*(*item).code :s ", 17)) return add_class(b, n, str, c, "bolt", 16);
+    if (!strcmp(c, "item") || !strcmp(c, "words[0]") || !strcmp(c, "words[1]")) return add_class(b, n, str, c, ADDRESS, 10);
+    if (!strncmp(c, "*words[0] :s ", 13)) return add_class(b, n, str, c, "one", 16);
+    if (sscanf(c, "grid[%d][%d]", &i, &k) == 2 && i < 2 && k < 3) { sprintf(v, "%d", i * 3 + k + 1); return add_value(b, n, str, c, v); }
+    if (!strcmp(c, "parts[1]")) return add_value(b, n, str, "(parts[1]).id", "21");
+    if (!strcmp(c, "(parts[1]).id")) return add_value(b, n, str, c, "21");
+  }
+  fail(e, "CPF7E12"); return 0;
+}
+/* WATCH variable [: length]. Not more than 128 bytes, and no arrays in C */
+static int add_watch(char *b, int *str, const char *c, int line, void *e) {
+  static const char *NAMES[] = { "", "count", "name", "extra" };
+  char name[64] = "", copy[100]; int i, n, length = 0, is_c = getenv("FAKE_C") != NULL, bits, is_array;
+  snprintf(copy, sizeof(copy), "%s", c); sscanf(copy, "%63s : %d", name, &length);
+  n = attributes(b, name + (name[0] == '*')); if (!n) { fail(e, "CPF7E12"); return 0; }
+  bits = get_bits(b); is_array = n > 1; if (is_c && is_array && name[0] != '*') { fail(e, "CPF7E62"); return 0; }
+  if (length > 128 || (!length && bits > 1024)) { fail(e, "CPF7E63"); return 0; }
+  for (i = 1; i <= 3 && strcasecmp(NAMES[i], name + (name[0] == '*')); i++) ;
+  if (i > 3 || (i == 3 && line < 13)) { fail(e, "CPF7E12"); return 0; }
+  if (watched[i]) { fail(e, "CPF8E2B"); return 0; }
+  watched[i] = 1;
+  add_record(b, 0, 16, 4, 0); add_record(b, 1, 17, i, length ? length : bits / 8); (void) str;
+  return 2;
 }
 static int command_position(char *b, int id, int type, int line, void *e) {
   int s = to_statement(id, line);
@@ -368,16 +518,33 @@ void QteSubmitDebugCommand(void *rb, int *size, int *id, char *cmd, int *len, ch
     return;
   }
   if (sscanf(c, "BREAK %d WHEN %n", &line, &skip) == 1 && skip) {
-    const char *condition = getenv("FAKE_C") ? "COUNT == " : "COUNT = "; int n_condition = (int) strlen(condition);
-    if (strncasecmp(c + skip, condition, n_condition)) { fail(e, "CPF7E12"); return; }
-    i = atoi(c + skip + n_condition);
-    if ((s = command_position(b, *id, 5, line, e)) != 0) { bp[s] = 1; bp_count[s] = i; }
+    condition_met(c + skip, &i);
+    if (!i) { fail(e, "CPF7E12"); return; }
+    if ((s = command_position(b, *id, 5, line, e)) != 0) { bp[s] = 1; snprintf(bp_condition[s], sizeof(bp_condition[s]), "%s", c + skip); }
     return;
+  }
+  if (sscanf(c, "CLEAR WATCH %d", &i) == 1) {
+    if (i < 1 || i > 3 || !watched[i]) { fail(e, "CPF7E64"); return; }
+    watched[i] = 0; put_type(b, 12, 18); put_int_at(b, 16, i); put_int_at(b, 8, 1); return;
+  }
+  /* QUAL alone is remembered. Only the procedure ADD runs in the second thread */
+  skip = 0;
+  if (sscanf(c, "QUAL %d%n", &line, &skip) == 1 && !c[skip]) {
+    if (current_thread == 2 && line < 13) { fail(e, "CPF8E25"); return; }
+    qual_line = line; put_type(b, 12, 10); put_int_at(b, 16, line); put_int_at(b, 8, 1); return;
+  }
+  if (!strncmp(c, "ATTR ", 5) || !strncmp(c, "WATCH ", 6) || (getenv("FAKE_C") && !strncmp(c, "EVAL ", 5))) {
+    if (!qual_line) { fail(e, "CPF7E12"); return; }
+    n = c[0] == 'A' ? attributes(b, c + 5) : c[0] == 'W' ? add_watch(b, &str, c + 6, qual_line, e) : evaluate_c(b, 0, &str, c + 5, qual_line, e);
+    if (!n && !((ec_t *) e)->available) fail(e, "CPF7E12");
+    put_int_at(b, 8, n); return;
   }
   /* Local variables are only found after QUAL with a line of their procedure */
   if (sscanf(c, "QUAL %d %n", &line, &skip) != 1 || line < 1 || !skip) { fail(e, "CPF7E12"); return; }
   memmove(c, c + skip, strlen(c + skip) + 1);
+  if (current_thread == 2 && line < 13) { fail(e, "CPF8E25"); return; }
   put_type(b, 12, 10); put_int_at(b, 16, line); n = 1;    /* record of QUAL */
+  if (getenv("FAKE_C") && !strncmp(c, "EVAL ", 5)) { put_int_at(b, 8, evaluate_c(b, n, &str, c + 5, line, e)); return; }
   if (!strncasecmp(c, "EVAL count = ", 13)) count_value = atoi(c + 13);
   else if (!strncasecmp(c, "EVAL name = ", 12)) {
     if (c[12] != '\'') { fail(e, "CPF7E12"); return; }
@@ -390,7 +557,7 @@ void QteSubmitDebugCommand(void *rb, int *size, int *id, char *cmd, int *len, ch
   else if (!strcasecmp(c, "EVAL ds")) { n = add_value(b, n, &str, "DS.A", "1"); n = add_value(b, n, &str, "DS.SUB.B", "x\ty"); }
   else if (!strcasecmp(c, "EVAL extra")) {
     if (line < 13 || (*id == 103 && line < 14)) { fail(e, "CPF7E12"); return; }
-    n = add_value(b, n, &str, "EXTRA", "1");
+    n = add_value(b, n, &str, "EXTRA", current_thread == 2 ? "2" : "1");
   } else if (sscanf(c, "EVAL TAB(%d..%d)", &from, &to) == 2 && from >= 1 && to <= 250) {
     str = 12 + 12 * (1 + 4 * (to - from + 1));
     for (i = from; i <= to; i++) { sprintf(n2, "TAB(%d)", i); sprintf(v, "%d", i * 10); n = add_value(b, n, &str, n2, v); }

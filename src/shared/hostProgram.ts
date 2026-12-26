@@ -3,7 +3,7 @@
 import { object_name, sh_quote } from "./names";
 
 /** Must be the HOST_VERSION of host/idbg.c */
-export const HOST_VERSION = "0.2.1";
+export const HOST_VERSION = "0.3.0";
 
 /** build.sh writes this text and the version into the text of the program */
 const HOST_TEXT = "i-debugger host program";

@@ -21,6 +21,10 @@ export interface StopInfo {
   line: number;
   message_id: string;
   message: string;
+  /** ID of the thread that has stopped, empty = not known */
+  thread: string;
+  /** Number of the watch whose variable has changed, 0 = none */
+  watch: number;
 }
 
 export const StopReason = {
@@ -65,11 +69,12 @@ export function parse_line(line: string): HostLine | undefined {
 }
 
 export function parse_stop(fields: string[]): StopInfo {
-  const [flags = "", program = "", library = "", type = "", module = "", statement, view, line, message_id = "", message = ""] = fields;
+  const [flags = "", program = "", library = "", type = "", module = "", statement, view, line, message_id = "", message = "", thread = "", watch] = fields;
   return {
-    flags, program, library, type, module, message_id, message,
+    flags, program, library, type, module, message_id, message, thread,
     statement: Number(statement ?? 0),
     view: Number(view ?? -1),
     line: Number(line ?? 0),
+    watch: Number(watch ?? 0),
   };
 }
