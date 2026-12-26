@@ -6,53 +6,27 @@ It has breakpoints with conditions, stepping, variables, the call stack, service
 
 It uses the SSH connection of [Code for IBM i](https://marketplace.visualstudio.com/items?itemName=HalcyonTechLtd.code-for-ibmi). The IBM i Debug Service, its certificates and its ports are not needed.
 
+![A program stopped at a breakpoint, with its variables, watched values and the call stack](images/screenshots/debug.png)
+
 > **Status: preview.** Tried on IBM i 7.5 with ILE programs in RPG, CL, COBOL and C. Not tried yet: other releases and programs with embedded SQL. Use it on a development system, not in production. Please report what doesn't work as an [issue](https://github.com/andreas-prouza/i-debugger/issues).
 
 ## Set up
 
+i-debugger needs its own small program on IBM i, `IDEBUGGER/IDBG`. When you start the first debug session, it offers to install it for you. More about this program, for example how to use another library: [docs/host-program.md](docs/host-program.md).
+
 You need:
 
 - Code for IBM i 3 or later
-- the ILE C compiler (5770WDS) and QSYSINC (5770SS1 option 13), only to install the host program
-- authority to create the library `IDEBUGGER`, or an own library for the host program (setting `i-debugger.hostLibrary`)
+- the ILE C compiler (5770WDS) and QSYSINC (5770SS1 option 13), only to install the program `IDBG`
+- authority to create the library `IDEBUGGER`, or an own library for this program
 - `*USE` authority to the user profile of the job you debug, or a profile that may use `STRSRVJOB` anyway
 - programs compiled with `DBGVIEW(*SOURCE)`
-
-### 1. Install the extension
-
-In VS Code: open *Extensions*, search for `i-debugger` and choose *Install*. For a VSIX file: *Extensions* > `...` > *Install from VSIX...*
-
-### 2. Install the host program
-
-There is nothing to do on IBM i. When you start the first debug session, i-debugger checks if its program `IDEBUGGER/IDBG` is there. If not, it asks and then copies the source to IBM i, compiles it and removes the copied files. It asks again when a new version of the extension needs a new host program.
-
-- For another library, change the setting `i-debugger.hostLibrary` first.
-- *i-debugger: Install Host Program on IBM i* does the same at any time.
-- An update replaces the program for everybody who uses this library. Debug sessions that are active at that time will fail.
-
-### Without VS Code
-
-The host program can also be built and tried in an SSH session. Copy the folder `host` to the IFS:
-
-```sh
-sh build.sh                    # creates IDEBUGGER/IDBG, or: sh build.sh MYLIB
-sh try.sh MYLIB/MYPGM 25       # submits the program and lists what works with a breakpoint at line 25
-```
-
-The program must run without parameters. If a result is NO:
-
-| Result | Reason |
-|---|---|
-| 1. The host program runs over SSH | See the messages above the result, for example a missing library |
-| 2. It is attached to the job | Usually authority: `STRSRVJOB` or the program |
-| 3. The system reports the released job (`*RLSJOB`) | The program starts before breakpoints are set |
-| 4. The breakpoint is set | `DBGVIEW` is missing, or there is no code after that line |
-| 5. The stop handler is called while the host program waits | Please open an issue |
-| 6. Stepping works | See the message of answer 5 |
 
 ## Use
 
 The i-debugger icon in the activity bar opens a view with your [debug profiles](#debug-profiles). Its title bar has buttons for the commands below.
+
+![The view with three debug profiles, with buttons to start and delete them](images/screenshots/profiles.png)
 
 **Batch:** run the command *i-debugger: Debug Program in Batch*. Enter the program and the command that starts it.
 
@@ -138,21 +112,9 @@ A profile saves how a session is started (program, command, service programs, ..
 - Conditions of service entry points with `AND` and `OR`
 - Jobs with several threads
 
-## Development
+## Contributing
 
-```sh
-make                     # list of all targets
-make test                # needs a C compiler; runs the host program against a simulated IBM i
-make install             # builds the VSIX and installs it in VS Code
-make deploy HOST=myibmi  # copies the host program to IBM i and builds it
-```
-
-Put `HOST`, `LIB` and `DIR` into a file `local.mk` to set them once. Without `make`, use the scripts in `package.json`.
-
-- [docs/protocol.md](docs/protocol.md): lines between the extension and the host program
-- [CLAUDE.md](CLAUDE.md): architecture and rules
-
-New version: raise `version` in `package.json`, give the changes in the changelog a version and a date, then run `make publish`. It needs a [Marketplace token](https://code.visualstudio.com/api/working-with-extensions/publishing-extension).
+Bug reports and ideas are welcome as an [issue](https://github.com/andreas-prouza/i-debugger/issues). To work on the code, see [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## License
 
