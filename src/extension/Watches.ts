@@ -1,12 +1,14 @@
 import { check_condition, Condition, parse_condition } from "../shared/condition";
-import { base_name, whole_value } from "../shared/variables";
+import { base_name } from "../shared/variables";
 import { Frame, SessionContext } from "./sessionTypes";
 import { Variables } from "./Variables";
 
 /** A variable that stops the program when it changes */
 export interface Watch {
   id: number;
+  /** For the debugger, and as the user knows it: SQLP_L2.V_COUNT and V_COUNT */
   expression: string;
+  label: string;
   frame: Frame;
   is_local: boolean;
   /** Number of the host program, 0 = not active */
@@ -31,12 +33,14 @@ export class Watches {
     if (!expression || !frame || expression.includes("="))
       return { dataId: null, description: "This entry can't be watched" };
 
+    const label = expression;
+    expression = await this.variables.debugger_expression(expression, frame);
     const is_local = await this.is_local(expression, frame);
     const id = [expression, frame.view, ...is_local ? [frame.procedure, frame.thread] : []].join("|");
     const old = this.watches.get(id);
     if (!old?.number)
-      this.watches.set(id, { id: old?.id ?? this.watches.size + 1, expression, frame, is_local, number: 0 });
-    return { dataId: id, description: expression, accessTypes: ["write"], canPersist: false };
+      this.watches.set(id, { id: old?.id ?? this.watches.size + 1, expression, label, frame, is_local, number: 0 });
+    return { dataId: id, description: label, accessTypes: ["write"], canPersist: false };
   }
 
   /** IBM i uses the storage of a local variable for something else when its procedure has ended */
@@ -81,7 +85,7 @@ export class Watches {
     if (watch.number)
       return undefined;
 
-    const { expression, frame, is_local } = watch;
+    const { expression, label, frame, is_local } = watch;
     // A global variable can be watched from any thread, and the one of the call stack entry may have ended
     const { fields: [number, watched, size] } = await this.context.request("WATCH",
       [expression, frame.view, frame.line, is_local ? frame.thread : "", is_local ? "1" : "0"]);
@@ -89,13 +93,13 @@ export class Watches {
     if (Number(watched) >= Number(size))
       return undefined;
     const message = `Only the first ${watched} of ${size} bytes are watched`;
-    this.context.output(`${expression}: ${message}\n`);
+    this.context.output(`${label}: ${message}\n`);
     return message;
   }
 
   private async remove(watch: Watch): Promise<void> {
     // If it fails, the host program ignores this watch from now on
-    await this.context.request("UNWATCH", [watch.number]).catch(error => this.context.log(`${watch.expression}: ${error}`));
+    await this.context.request("UNWATCH", [watch.number]).catch(error => this.context.log(`${watch.label}: ${error}`));
     watch.number = 0;
   }
 
@@ -108,13 +112,11 @@ export class Watches {
       return true;
     const frame = watch.is_local ? watch.frame : { ...watch.frame, thread };
     try {
-      return await check_condition(watch.condition, async operand => {
-        const { data } = await this.variables.eval(operand, frame).catch(() => this.variables.eval(operand));
-        return whole_value(operand, data);
-      });
+      return await check_condition(watch.condition, operand =>
+        this.variables.operand_value(operand, frame, watch.expression).catch(() => this.variables.operand_value(operand)));
     } catch (error) {
       // Rather stop once too often
-      this.context.output(`The condition for ${watch.expression} could not be checked. ${error instanceof Error ? error.message : String(error)}\n`);
+      this.context.output(`The condition for ${watch.label} could not be checked. ${error instanceof Error ? error.message : String(error)}\n`);
       return true;
     }
   }
@@ -125,7 +127,7 @@ export class Watches {
     if (!watch)
       return;
     watch.number = 0;
-    const message = `${watch.expression} is not watched any more, because its procedure has ended`;
+    const message = `${watch.label} is not watched any more, because its procedure has ended`;
     this.context.output(`${message}\n`);
     this.context.event("breakpoint", { reason: "changed", breakpoint: { id: watch.id, verified: false, message } });
   }

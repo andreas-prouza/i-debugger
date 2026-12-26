@@ -53,6 +53,56 @@ static int convert(iconv_t cd, const char *from, int from_len, char *to, int to_
   return to_size - (int) out_left;
 }
 
+/* Prepare the conversion from the CCSID of a variable. Returns 0 if there is none, so the one of the job is used. */
+static int use_ccsid(int ccsid)
+{
+  QtqCode_T from;
+  QtqCode_T utf8;
+  char      at = U_AT;
+  char      converted[8];
+  int       result;
+
+  if (ccsid <= 0 || ccsid == CCSID_HEX)
+    return 0;
+  if (ccsid == g_ccsid)
+    return 1;
+  if (g_ccsid != 0)
+    iconv_close(g_from_ccsid);
+  g_ccsid = 0;
+  memset(&from, 0, sizeof(from));
+  memset(&utf8, 0, sizeof(utf8));
+  from.CCSID = ccsid;
+  utf8.CCSID = CCSID_UTF8;
+  g_from_ccsid = QtqIconvOpen(&utf8, &from);
+  memcpy(&result, &g_from_ccsid, sizeof(result));     /* -1 = error, whatever iconv_t is */
+  if (result == -1)
+    return 0;
+  /* The byte of a blank in EBCDIC is an @ in all others */
+  g_ccsid_ascii = convert(g_from_ccsid, &at, 1, converted, (int) sizeof(converted)) == 1 && converted[0] == U_AT;
+  g_ccsid = ccsid;
+  return 1;
+}
+
+/* Number of bytes up to the first one that is no UTF-8 */
+static int valid_utf8(const char *text, int len)
+{
+  int i = 0;
+
+  while (i < len) {
+    int c = (unsigned char) text[i];
+    int more = c < 0x80 ? 0 : c >= 0xC2 && c < 0xE0 ? 1 : c >= 0xE0 && c < 0xF0 ? 2 : c >= 0xF0 && c < 0xF5 ? 3 : -1;
+    int k;
+
+    if (more < 0 || i + more >= len)
+      return i;
+    for (k = 1; k <= more; k++)
+      if (((unsigned char) text[i + k] & 0xC0) != 0x80)
+        return i;
+    i += more + 1;
+  }
+  return i;
+}
+
 /* ------------------------------------------------------------------ */
 /* Output: one line = fields separated by tab                          */
 /* ------------------------------------------------------------------ */
@@ -181,8 +231,10 @@ static void event(line_t *line, const char *name)
 /*
  * Send a value of any length: name, text and state. All lines but the last one have the state MORE.
  * The state of the last one is the given one, or CUT if a part of the text can't be converted.
+ * CCSID: the one of the text, 0 = that of the job. Size: bytes of a variable with a fixed length,
+ * 0 = it is varying, -1 = unknown. If it is known, the last line has both, for an assignment.
  */
-static void send_value(int id, const char *name, const char *text, int len, const char *state)
+static void send_value(int id, const char *name, const char *text, int len, const char *state, int ccsid, int size_of)
 {
   size_t  size = (size_t) len * 3 + 16;
   char   *utf8 = (char *) malloc(size);
@@ -195,8 +247,12 @@ static void send_value(int id, const char *name, const char *text, int len, cons
   int     part;
   line_t  line;
 
-  if (utf8 != NULL) {
-    iconv(g_to_utf8, &in, &in_left, &out, &out_left);
+  if (utf8 != NULL && ccsid == CCSID_UTF8) {
+    n = valid_utf8(text, len);
+    memcpy(utf8, text, (size_t) n);
+    in_left = (size_t) (len - n);
+  } else if (utf8 != NULL) {
+    iconv(ccsid != 0 ? g_from_ccsid : g_to_utf8, &in, &in_left, &out, &out_left);
     n = (int) (size - out_left);
   }
   if (in_left > 0)
@@ -214,8 +270,12 @@ static void send_value(int id, const char *name, const char *text, int len, cons
     from += part;
     if (from < n)
       put(&line, "MORE");
-    else if (state[0] != '\0')
+    else if (state[0] != '\0' || (ccsid != 0 && size_of >= 0))
       put(&line, state);
+    if (from >= n && ccsid != 0 && size_of >= 0) {
+      put_int(&line, ccsid);
+      put_int(&line, size_of);
+    }
     send_line(&line);
   } while (from < n);
   free(utf8);

@@ -12,6 +12,17 @@ export interface Segment {
   count: number;
 }
 
+/**
+ * Number of a view for VS Code. VS Code sends the breakpoints of a listing in later sessions, too, with the
+ * number of that time. So it must be the same in every session, and another one for every other program.
+ */
+export function source_reference(view: string[]): number {
+  let hash = 0x811c9dc5;                        // FNV-1a
+  for (const char of view.join("|"))
+    hash = Math.imul(hash ^ char.codePointAt(0)!, 0x01000193);
+  return (hash >>> 1) || 1;
+}
+
 export function view_to_file(segments: Segment[], view_line: number): { file: string, line: number } {
   let before = 0;
   for (const segment of segments) {

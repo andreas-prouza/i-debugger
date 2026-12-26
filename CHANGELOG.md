@@ -1,13 +1,20 @@
 # Changelog
 
-## [Unreleased]
+## [0.4.0]
 
 The host program on IBM i needs an update; the extension offers it.
 
 - Debug views: *Switch Debug View* shows the stopped module in another view, for example the listing instead of the source. Breakpoints work in all of them
-- Long character variables, for example `CHAR(3000)`, are shown completely and can be changed. Before, the end was missing without a message
+- Long character variables, for example `CHAR(3000)`, are shown completely and can be changed. Before, the end was missing without a message. A new value can have up to about 8000 characters
+- `UCS2` variables with a fixed length are shown completely, too
+- Text with an own CCSID, for example `CCSID(*UTF8)`, is readable and can be changed with all its characters
+- *Watch*, hover and the *Debug Console*: data structures, arrays and pointers can be expanded. Data structures inside of an array element are entries of their own
+- SQL procedures, functions and triggers: *Locals* only has the variables of the SQL source, with their names and with `NULL`. `V_COUNT` works in *Watch*, in conditions and in the *Debug Console*. The variables of the generated C program are under *SQL Internals*
+- A pointer that is not set is shown as `NULL`, and so is everything that is based on it. Before, it was an error, or a data structure full of `*`
 - A value that can't be read completely is marked and can't be edited in the *Variables* view, because the rest would be lost
 - C and C++: a `char` array is shown with up to 65535 characters instead of 256
+- Fixed: breakpoints in a source that was shown from IBM i in an earlier session could be set in another program
+- Fixed: if a breakpoint could not be removed, it was forgotten and the program still stopped there. Now there is a message, and i-debugger tries it again the next time
 
 ## [0.3.0]
 

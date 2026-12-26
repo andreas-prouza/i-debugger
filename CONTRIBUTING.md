@@ -19,6 +19,8 @@ GitHub runs the tests for every push and pull request ([test.yml](.github/workfl
 
 - [docs/host-program.md](docs/host-program.md): installing and testing the host program without VS Code
 - [docs/protocol.md](docs/protocol.md): lines between the extension and the host program
+- [docs/open-bugs.md](docs/open-bugs.md): known bugs that are not fixed yet
+- [docs/possible-features.md](docs/possible-features.md): ideas for later
 - [CLAUDE.md](CLAUDE.md): architecture and rules
 - [CHANGELOG.md](CHANGELOG.md): add changes that users notice under `[Unreleased]`
 

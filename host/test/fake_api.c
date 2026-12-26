@@ -69,6 +69,13 @@ static int  watched[4], watch_hit;
 static int  stopped_thread = 1, current_thread = 1, thread2_pc = 7, thread2_runs, thread2_steps, qual_line;
 static int  is_paused;                     /* the last stop was a pause */
 /* FAKE_MAIN: another name for the main procedure */
+/* FAKE_SQL, together with FAKE_C: the C program of an SQL procedure. Its declarations are at the end of the listing. */
+static const char *SQL_LISTING[] = {
+  "       typedef struct {", "       long COUNT;", "       short SQLP_I1;", "       struct { short int LEN; char DAT[20]; }", "       V_NAME;", "       short SQLP_I2;",
+  "       /***$$$", "       EXEC SQL BEGIN DECLARE SECTION }", "       $$$***/", "       decimal(9,2) DUP;", "       short SQLP_I3;", "         } SQLP_L2_T;",
+  "       typedef struct {", "       long DUP;", "       short SQLP_I4;", "       short AT_END;", "         } INNER1_T;",
+  "       SQLP_L2_T SQLP_L2;", "       SQLP_L2_T * SQLP_L2_x;", "       INNER1_T INNER1;", "       INNER1_T * INNER1_x;" };
+#define SQL_LINES (getenv("FAKE_SQL") ? (int) (sizeof(SQL_LISTING) / sizeof(SQL_LISTING[0])) : 0)
 static const char *main_name(void) { return getenv("FAKE_OVERLOAD") ? "Order::add(char)" : getenv("FAKE_MAIN") ? getenv("FAKE_MAIN") : "ORDERS"; }
 /* FAKE_OVERLOAD, with FAKE_CPP: the main procedure and ADD have the same name, but other parameters */
 static const char *main_stack_name(void) { return getenv("FAKE_OVERLOAD") ? "add__5OrderFc" : main_name(); }
@@ -86,7 +93,7 @@ static void fail(void *e, const char *id) { ec_t *ec = e; ec->available = 16; me
 static void put_int_at(void *b, int off, int v) { memcpy((char *) b + off, &v, 4); }
 static void pad(char *to, const char *from, int n) { int l = (int) strlen(from); memset(to, ' ', n); memcpy(to, from, l > n ? n : l); }
 
-iconv_t QtqIconvOpen(QtqCode_T *to, QtqCode_T *from) { (void) to; (void) from; return iconv_open("UTF-8", "UTF-8"); }
+iconv_t QtqIconvOpen(QtqCode_T *to, QtqCode_T *from) { (void) to; return iconv_open("UTF-8", from->CCSID == 819 ? "ISO-8859-1" : "UTF-8"); }
 
 /* ---- handlers ---- */
 static void call_session(const char *why) {
@@ -124,7 +131,7 @@ static int condition_met(const char *text, int *is_valid) {
   int is_c = getenv("FAKE_C") != NULL, result = 0, all = 1, number, n; char name[20], op[3], word[4];
   *is_valid = 0;
   for (;;) {
-    if (sscanf(text, " %19[A-Za-z] %2[=<>!] %d%n", name, op, &number, &n) != 3 || strcasecmp(name, "count") || strcmp(op, is_c ? "==" : "=")) return 0;
+    if (sscanf(text, " %19[A-Z_a-z0-9.] %2[=<>!] %d%n", name, op, &number, &n) != 3 || strcasecmp(name, getenv("FAKE_SQL") ? "SQLP_L2.COUNT" : "count") || strcmp(op, is_c ? "==" : "=")) return 0;
     all = all && count_value == number; text += n;
     if (sscanf(text, " %3s%n", word, &n) != 1) break;
     text += n;
@@ -271,7 +278,7 @@ void QteRetrieveModuleViews(void *b, int *size, char *fmt, char *pgm, char *type
   put_int_at(b, 0, *size); put_int_at(b, 8, VIEWS);
   view_entry(b, 0, "*STATEMENT", "Statement view", 1);
   /* FAKE_LISTING_FIRST: as RPG on a real system */
-  view_entry(b, getenv("FAKE_LISTING_FIRST") ? 2 : 1, "*TEXT", "SOURCE FILE", 2);
+  view_entry(b, getenv("FAKE_LISTING_FIRST") ? 2 : 1, "*TEXT", getenv("FAKE_SQL") ? "SQL Object Processor Root View" : "SOURCE FILE", 2);
   view_entry(b, getenv("FAKE_LISTING_FIRST") ? 1 : 2, "*LISTING", "LISTING VIEW", 3);
   if (VIEWS > 3) view_entry(b, 3, "*TEXT", "MAIN/PART", 4);
 }
@@ -279,7 +286,7 @@ void QteRetrieveModuleViews(void *b, int *size, char *fmt, char *pgm, char *type
 void QteRegisterDebugView(int *id, int *lines, char *lib, char *ts, char *pgm, char *type, char *module, int *no, void *e) {
   (void) ts; (void) type; (void) module; NEED_DEBUG(e)
   if (memcmp(pgm, "ORDERS    TESTLIB   ", 20) != 0) { fail(e, "CPF9549"); return; }
-  *id = *no == -1 ? 101 : 100 + *no; *lines = *id == 101 ? STATEMENTS : *id == 102 ? LINES : *id == 104 ? PART_LINES : LINES + 1; pad(lib, "TESTLIB", 10);
+  *id = *no == -1 ? 101 : 100 + *no; *lines = *id == 101 ? STATEMENTS : *id == 102 ? LINES : *id == 104 ? PART_LINES : LINES + 1 + SQL_LINES; pad(lib, "TESTLIB", 10);
 }
 static int to_statement(int id, int line) { int s; if (id == 101) return line; if (id == 103) line--; for (s = 1; s <= STATEMENTS; s++) if (LINE_OF[s] == line) return s; return 0; }
 void QteMapViewPosition(void *b, int *size, int *from, int *line, int *col, int *to, void *e) {
@@ -289,10 +296,10 @@ void QteMapViewPosition(void *b, int *size, int *from, int *line, int *col, int 
   if (s) { put_int_at(b, 12, *to == 101 ? s : *to == 102 || *to == 104 ? LINE_OF[s] : LINE_OF[s] + 1); put_int_at(b, 16, 1); }
 }
 void QteRetrieveViewText(void *b, int *size, int *id, int *start, int *count, int *width, void *e) {
-  int i, n = 0, off = *id == 103 ? 0 : 12, max = *id == 102 ? LINES : *id == 104 ? PART_LINES : LINES + 1; NEED_DEBUG(e)
+  int i, n = 0, off = *id == 103 ? 0 : 12, max = *id == 102 ? LINES : *id == 104 ? PART_LINES : LINES + 1 + SQL_LINES; NEED_DEBUG(e)
   if (*count > 5) *count = 5;                 /* return less than requested */
   for (i = *start; i <= max && n < *count && 16 + (n + 1) * *width <= *size; i++, n++) {
-    char *p = (char *) b + 16 + n * *width; const char *t = *id != 103 ? SOURCE_LINE(i - 1) : i == 1 ? "Listing" : SOURCE_LINE(i - 2);
+    char *p = (char *) b + 16 + n * *width; const char *t = *id != 103 ? SOURCE_LINE(i - 1) : i == 1 ? "Listing" : i > LINES + 1 ? SQL_LISTING[i - LINES - 2] : SOURCE_LINE(i - 2);
     memset(p, ' ', *width); memcpy(p + off, t, strlen(t));
   }
   put_int_at(b, 8, n); put_int_at(b, 12, *width);
@@ -317,7 +324,10 @@ void QteAddBreakpoint(int *id, int *line, int *col, int *stmt, void *e) {
   if (!s) { fail(e, "CPF7102"); return; }
   bp[s] = 1; bp_condition[s][0] = 0; *stmt = s;
 }
-void QteRemoveBreakpoint(int *id, int *line, int *col, int *stmt, void *e) { int s; (void) col; NEED_DEBUG(e) s = to_statement(*id, *line); bp[s] = 0; *stmt = s; }
+void QteRemoveBreakpoint(int *id, int *line, int *col, int *stmt, void *e) { int s; (void) col; NEED_DEBUG(e)
+  /* FAKE_REMOVE_ERROR: the first one fails */
+  { static int calls; if (getenv("FAKE_REMOVE_ERROR") && !calls++) { fail(e, "CPF9549"); return; } }
+  s = to_statement(*id, *line); bp[s] = 0; *stmt = s; }
 void QteRemoveAllBreakpoints(int *id, char *type, void *e) { (void) id; if (memcmp(type, "*PGM      ", 10)) { fail(e, "CPF9549"); return; } memset(bp, 0, sizeof(bp)); }
 void QteStep(int *id, int *count, char *type, void *e) { (void) id; NEED_DEBUG(e) if (*count != 1 || (memcmp(type, "*OVER     ", 10) && memcmp(type, "*INTO     ", 10))) { fail(e, "CPF9549"); return; }
   if (current_thread == 2) { thread2_steps = 1; return; }
@@ -404,12 +414,13 @@ void QteDumpModuleVariables(char *b, int *size, char *fmt, char *pgm, char *type
   o = block(b, o, 0, "     ");
   o = variable(b, o, 1, "*ind_id.*INLR", 0); o = variable(b, o, 7, "COUNT", 0); o = variable(b, o, 11, "NAME", 0);
   o = variable(b, o, 7, "DS.A", 0); o = variable(b, o, 11, "DS.SUB.B", 0);
+  if (getenv("FAKE_UTF8")) { o = variable(b, o, 11, "UTF", 0); o = variable(b, o, 25, "UTFV", 0); }
   o = array(b, o, 250, "TAB", 1, "", NULL); o = array(b, o, 3, "LINES", 2, "LINES.QTY", "LINES.ITEM");
   o = block(b, o, 1, "ADD"); o = variable(b, o, 1, "FLAG I", 0); o = variable(b, o, 7, "EXTRA", 0);
   o = block(b, o, 2, "2"); o = variable(b, o, 7, getenv("FAKE_SAME_NAME") ? "NAME" : "INNER", 0);
   o = block(b, o, 3, "ORDERS"); o = variable(b, o, 7, "MAINVAR", 0);
   put_int_at(b, o - 64 + 4, 0);
-  put_int_at(b, 0, o); put_int_at(b, 4, o); put_int_at(b, 8, 15);
+  put_int_at(b, 0, o); put_int_at(b, 4, o); put_int_at(b, 8, getenv("FAKE_UTF8") ? 17 : 15);
 }
 
 void QteRegSrvEntPntStpHdlr(char *pgm, void *e) {
@@ -447,36 +458,82 @@ static int add_class(char *b, int n, int *str, const char *name, const char *val
 static int add_value(char *b, int n, int *str, const char *name, const char *value) { return add_class(b, n, str, name, value, 7); }
 static int add_record(char *b, int n, int type, int a, int c) { put_type(b, 12 + n * 12, type); put_int_at(b, 16 + n * 12, a); put_int_at(b, 20 + n * 12, c); return n + 1; }
 /*
- * FAKE_LONG: NAME has 3000 bytes, and EVAL returns 1024 of them without a length. CUT: a length is an error.
+ * FAKE_LONG: NAME has 3000 bytes, and EVAL returns 1024 of them without a length. HUGE: 65000 bytes.
+ * CUT: a length is an error.
  * VARYING, VARYING4: 1500 bytes belong to the value, or what was assigned. With a length, EVAL returns the
- * storage: the current length in 2 or 4 bytes, the value and old data.
+ * storage: the current length in 2 or 4 bytes, the value and old data. BLANK4: it starts with 1100 blanks.
+ * UCS2, UCS2V: 1500 characters in Unicode, fixed or varying. EVAL returns 513 of them.
  */
 #define LONG_BYTES 3000
 static int long_length = 1500;
+static int is_long(const char *kind) { return !strcmp(getenv("FAKE_LONG"), kind); }
+static int long_bytes(void) { return is_long("HUGE") ? 65000 : LONG_BYTES; }
+static int long_varying(void) { return is_long("VARYING") || is_long("UCS2V") ? 2 : is_long("VARYING4") || is_long("BLANK4") ? 4 : 0; }
 static char *long_value(void) {
-  static char v[LONG_BYTES + 1]; int i;
-  if (!v[0]) { for (i = 0; i < LONG_BYTES; i++) v[i] = (char) ('a' + i % 26); memcpy(v + 2047, "\xC3\xBC", 2); }
+  static char v[65001]; int i;
+  if (!v[0]) {
+    for (i = 0; i < long_bytes(); i++) v[i] = (char) (i < 1100 && is_long("BLANK4") ? ' ' : 'a' + i % 26);
+    memcpy(v + 2047, "\xC3\xBC", 2);
+  }
   return v;
 }
-static int evaluate_long(char *b, int n, int *str, const char *c, void *e) {
-  char filler[LONG_BYTES + 1], *value; const char *kind = getenv("FAKE_LONG"), *name = strncmp(c, "NAME = ", 7) ? "NAME" : c;
-  int length = 1024, varying = strncmp(kind, "VARYING", 7) ? 0 : kind[7] ? 4 : 2, l, with_length;
+static int evaluate_long(char *b, int *size, int n, int *str, const char *c, void *e) {
+  static char filler[65001]; char *value, format = 0, hex[9]; const char *name = strncmp(c, "NAME = ", 7) ? "NAME" : c;
+  int varying = long_varying(), is_unicode = !strncmp(getenv("FAKE_LONG"), "UCS2", 4), length = is_unicode ? 513 : 1024, l;
   if (!strncasecmp(c, "name = '", 8)) {
     /* An empty text is an error, as on a real system */
     l = (int) strlen(c + 8); if (l < 2 || c[8 + l - 1] != '\'') { fail(e, "CPF7E15"); return 0; }
     long_length = l - 1; if (varying) memcpy(long_value(), c + 8, l - 1);
-    else { pad(long_value(), c + 8, LONG_BYTES); if (l <= LONG_BYTES) long_value()[l - 1] = ' '; }
+    else { pad(long_value(), c + 8, long_bytes()); if (l <= long_bytes()) long_value()[l - 1] = ' '; }
   }
-  with_length = sscanf(c + 4, " :C %d", &length) == 1;
-  if (with_length && !strcmp(kind, "CUT")) { fail(e, "CPF7E15"); return 0; }
+  if (sscanf(c + 4, " :%c %d", &format, &length) == 2 && (is_long("CUT") || (is_unicode ? format == 'C' : format != 'C'))) { fail(e, "CPF7E15"); return 0; }
+  if (format == 'X') { sprintf(hex, "%04X0058", long_length); return add_class(b, n, str, name, hex, 100); }
+  l = *str + (int) strlen(name) + length + 100; put_int_at(b, 4, l); if (l > *size) { put_int_at(b, 12, 0); return 0; }
   memset(filler, '.', length); filler[length] = 0; value = b + *str + strlen(name) + 1;
-  n = add_value(b, n, str, name, filler);
+  n = add_class(b, n, str, name, filler, is_unicode ? 31 : 30);
   if (!varying) memcpy(value, long_value(), length);
-  else if (with_length) {
+  else if (format) {
     memset(value, 0, varying); value[varying - 2] = (char) (long_length / 256); value[varying - 1] = (char) (long_length % 256);
     memcpy(value + varying, long_value(), length - varying);
   } else { memset(value, ' ', length); memcpy(value, long_value(), long_length < length ? long_length : length); }
   return n;
+}
+/*
+ * FAKE_UTF8: UTF has CCSID 1208 and 20 bytes, UTFV up to 20 bytes. As on a real system, a literal is padded
+ * with the wrong blanks (0x40), and one in hexadecimal overwrites the length of UTFV. The field B has CCSID 819.
+ */
+static char utf[21] = "Gr\xC3\xBC\xC3\x9F" "e             ", utfv[23] = { 0, 2, '\xC3', '\xBC' };
+static int add_bytes(char *b, int n, int *str, const char *name, const char *bytes, int len, int ccsid) {
+  n = add_class(b, n, str, name, "", 30); memcpy(b + *str - 31, bytes, len);
+  put_int_at(b, 12 + (n - 2) * 12 + 8, len); put_int_at(b, 12 + (n - 1) * 12 + 8, ccsid); return n;
+}
+static int evaluate_utf8(char *b, int n, int *str, const char *c, void *e) {
+  char name[10] = "", literal[64], bytes[64], all[23]; int from = 1, count = 20, len = 0, k, hex = 0, byte, varying, is_part;
+  if (!strcmp(c, "DS.SUB.B")) return add_bytes(b, n, str, c, "\xFC  ", 3, 819);
+  is_part = sscanf(c, "%%SUBSTR(%9[A-Z] %d %d) = %n", name, &from, &count, &k) == 3;
+  if (!is_part && sscanf(c, "%9[A-Za-z]%n", name, &k) != 1) return 0;
+  varying = !strcasecmp(name, "UTFV"); if (!varying && strcasecmp(name, "UTF")) return 0;
+  if (!strncmp(c + k, " = ", 3)) k += 3; else if (!is_part) {
+    if (sscanf(c + k, " :C %d", &count) == 1) return add_bytes(b, n, str, c, varying ? utfv : utf, count < 22 ? count : 22, 1208);
+    memset(all, ' ', 20); if (varying) memcpy(all, utfv + 2, utfv[1]); return add_bytes(b, n, str, c, varying ? all : utf, 20, 1208);
+  }
+  if (c[k] == 'X') { hex = 1; k++; }
+  if (sscanf(c + k, "'%63[^']'", literal) != 1) { fail(e, "CPF7E15"); return 0; }
+  if (hex) for (; sscanf(literal + len * 2, "%2x", &byte) == 1 && literal[len * 2]; len++) bytes[len] = (char) byte;
+  else { len = (int) strlen(literal); memcpy(bytes, literal, len); }
+  if (len > count) len = count;
+  if (is_part) memcpy((varying ? utfv + 2 : utf) + from - 1, bytes, len);
+  else if (varying) { memcpy(utfv + (hex ? 0 : 2), bytes, len); if (!hex) utfv[1] = (char) len; }
+  else { memset(utf, 0x40, 20); memcpy(utf, bytes, len); }
+  return add_bytes(b, n, str, c, bytes, len, 1208);
+}
+/* FAKE_NULL_DS: DS, LINES and TAB are based on a pointer that is not set */
+static int evaluate_null(char *b, int n, int *str, const char *c, void *e) {
+  char name[20]; int i = 1;
+  if (!strcasecmp(c, "ds")) { n = add_value(b, n, str, "DS.A", "**********"); return add_class(b, n, str, "DS.SUB.B", "***", 30); }
+  if (sscanf(c, "LINES(%d)", &i) == 1) { sprintf(name, "LINES.QTY(%d)", i); return add_value(b, n, str, name, "**********"); }
+  if (sscanf(c, "LINES.QTY(%d)", &i) == 1 || sscanf(c, "TAB(%d", &i) == 1 || !strncasecmp(c, "ds.", 3)) fail(e, i > 1 ? "CPF8E1E" : "CPF8E17");
+  return 0;
 }
 /* Attributes of a variable: class, size in bits, bounds, class of the elements */
 static int attributes(char *b, const char *name) {
@@ -484,11 +541,14 @@ static int attributes(char *b, const char *name) {
     { "count", 7, 32, 0, { 0, 0 }, 0 }, { "extra", 7, 32, 0, { 0, 0 }, 0 }, { "item", 10, 128, 0, { 0, 0 }, 0 }, { "*item", 13, 200, 0, { 0, 0 }, 0 },
     { "(*item).code", 14, 80, 1, { 9, 0 }, 1 }, { "(*item).next", 10, 128, 0, { 0, 0 }, 0 }, { "*(*item).next", 13, 200, 0, { 0, 0 }, 0 },
     { "grid", 14, 192, 2, { 1, 2 }, 7 }, { "words", 14, 256, 1, { 1, 0 }, 10 }, { "words[0]", 10, 128, 0, { 0, 0 }, 0 }, { "words[1]", 10, 128, 0, { 0, 0 }, 0 },
-    { "*words[0]", 1, 8, 0, { 0, 0 }, 0 }, { "*words[1]", 1, 8, 0, { 0, 0 }, 0 }, { "parts", 14, 400, 1, { 1, 0 }, 0 }, { "name", 14, 1600, 1, { 199, 0 }, 1 }, { "ds.b", 10, 128, 0, { 0, 0 }, 0 } };
+    { "*words[0]", 1, 8, 0, { 0, 0 }, 0 }, { "*words[1]", 1, 8, 0, { 0, 0 }, 0 }, { "parts", 14, 400, 1, { 1, 0 }, 0 }, { "name", 14, 1600, 1, { 199, 0 }, 1 }, { "ds.b", 10, 128, 0, { 0, 0 }, 0 },
+    { "SQLP_L2.V_NAME.DAT", 14, 160, 1, { 19, 0 }, 1 }, { "SQLP_L2_x", 10, 128, 0, { 0, 0 }, 0 }, { "INNER1_x", 10, 128, 0, { 0, 0 }, 0 }, { "SQLP_L2.COUNT", 7, 32, 0, { 0, 0 }, 0 } };
   int i, d, n = 0;
   if (!getenv("FAKE_C")) {
+    if (!strcasecmp(name, "utf")) return add_record(b, 0, 12, 30, 160);
+    if (!strcasecmp(name, "utfv")) return add_record(b, 0, 12, 42, 176);
     if (!strcasecmp(name, "count") || !strcasecmp(name, "extra")) return add_record(b, 0, 12, 7, 32);
-    if (!strcasecmp(name, "name") && getenv("FAKE_LONG")) return add_record(b, 0, 12, strncmp(getenv("FAKE_LONG"), "VARYING", 7) ? 30 : 99, LONG_BYTES * 8);
+    if (!strcasecmp(name, "name") && getenv("FAKE_LONG")) return add_record(b, 0, 12, long_varying() ? 42 : 30, long_bytes() * 8);
     if (!strcasecmp(name, "name")) return add_record(b, 0, 12, 30, 160);
     if (strcasecmp(name, "tab")) return 0;
     add_record(b, 0, 12, 14, 8000); add_record(b, 1, 14, 1, 0); add_record(b, 2, 15, 1, 250); return add_record(b, 3, 12, 7, 32);
@@ -508,6 +568,21 @@ static int attributes(char *b, const char *name) {
 static int evaluate_c(char *b, int n, int *str, const char *c, int line, void *e) {
   char v[64]; int i, k;
 #define ADDRESS "SPP:C01253FC3C001110"
+  if (getenv("FAKE_SQL")) {
+    static struct { const char *name; int value; } SQL[] = { { "SQLP_L2.COUNT", 0 }, { "SQLP_L2.SQLP_I1", 0 }, { "SQLP_L2.V_NAME.LEN", 4 }, { "SQLP_L2.V_NAME.DAT", -9 },
+      { "SQLP_L2.SQLP_I2", 0 }, { "SQLP_L2.DUP", 7 }, { "SQLP_L2.SQLP_I3", 0 }, { "SQLP_L2_x", -9 }, { "INNER1.DUP", 8 }, { "INNER1.SQLP_I4", -1 }, { "INNER1.AT_END", 0 }, { "INNER1_x", -9 }, { "argc", 1 }, { "SQLCODE", 100 } };
+    int all = !strcmp(c, "%LOCALVARS"), assigned; SQL[0].value = count_value; if (getenv("FAKE_SQL_NULL")) SQL[1].value = -1;
+    if (!strcmp(c, "*SQLP_L2.V_NAME.DAT :s 4")) return add_class(b, n, str, c, "bolt", 16);
+    for (i = k = 0; i < (int) (sizeof(SQL) / sizeof(SQL[0])); i++) {
+      int len = (int) strlen(SQL[i].name);
+      if (!all && strncmp(c, SQL[i].name, len)) continue;
+      if (!all && sscanf(c + len, " = %d", &assigned) == 1) { SQL[i].value = assigned; if (!i) count_value = assigned; } else if (!all && c[len]) continue;
+      sprintf(v, "%d", SQL[i].value); k++;
+      n = SQL[i].value == -9 ? add_class(b, n, str, SQL[i].name, ADDRESS, 10) : add_value(b, n, str, all ? SQL[i].name : c, v);
+    }
+    if (!k) fail(e, "CPF7E12");
+    return n;
+  }
   if (!strcmp(c, "%LOCALVARS")) {
     /* FAKE_NO_LOCALS: they can't be read. If it is a number, only so many times. */
     static int failed; const char *limit = getenv("FAKE_NO_LOCALS");
@@ -551,6 +626,7 @@ static int add_watch(char *b, int *str, const char *c, int line, void *e) {
   bits = get_bits(b); is_array = n > 1; if (is_c && is_array && name[0] != '*') { fail(e, "CPF7E62"); return 0; }
   if (length > 128 || (!length && bits > 1024)) { fail(e, "CPF7E63"); return 0; }
   for (i = 1; i <= 3 && strcasecmp(NAMES[i], name + (name[0] == '*')); i++) ;
+  if (!strcmp(name, "SQLP_L2.COUNT")) i = 1;
   if (i > 3 || (i == 3 && line < 13)) { fail(e, "CPF7E12"); return 0; }
   if (watched[i]) { fail(e, "CPF8E2B"); return 0; }
   watched[i] = 1;
@@ -564,10 +640,12 @@ static int command_position(char *b, int id, int type, int line, void *e) {
   return s;
 }
 void QteSubmitDebugCommand(void *rb, int *size, int *id, char *cmd, int *len, char *compiler, void *e) {
-  char c[9000], v[64], n2[64]; char *b = rb; int line = 0, skip = 0, n = 0, str = 12 + 12 * 12 * 12, from, to, i, s; NEED_DEBUG(e)
+  static char c[70000]; char v[64], n2[64]; char *b = rb; int line = 0, skip = 0, n = 0, str = 12 + 12 * 12 * 12, from, to, i, s; NEED_DEBUG(e)
   if (memcmp(compiler, compiler_id(), 20)) { fail(e, "CPF9549"); return; }
   snprintf(c, sizeof(c), "%.*s", *len, cmd);
   put_int_at(b, 4, *size);
+  /* A text of 8020 characters is still assigned on a real system, but every command after it fails */
+  { static int damaged; if (damaged) { fail(e, "CPF7E2E"); return; } damaged = *len > 8040; }
   if (sscanf(c, "SBREAK %d USER %10s%n", &line, v, &skip) == 2) {
     /* With WHEN, a real system accepts the command, but the job hangs */
     if (c[skip]) { fail(e, "CPF7E15"); return; }
@@ -606,7 +684,9 @@ void QteSubmitDebugCommand(void *rb, int *size, int *id, char *cmd, int *len, ch
   if (current_thread == 2 && line < 13) { fail(e, "CPF8E25"); return; }
   put_type(b, 12, 10); put_int_at(b, 16, line); n = 1;    /* record of QUAL */
   if (getenv("FAKE_C") && !strncmp(c, "EVAL ", 5)) { put_int_at(b, 8, evaluate_c(b, n, &str, c + 5, line, e)); return; }
-  if (getenv("FAKE_LONG") && !strncasecmp(c, "EVAL name", 9)) { put_int_at(b, 8, evaluate_long(b, n, &str, c + 5, e)); return; }
+  if (getenv("FAKE_UTF8") && (i = evaluate_utf8(b, n, &str, c + 5, e)) != 0) { put_int_at(b, 8, i); return; }
+  if (getenv("FAKE_NULL_DS") && ((i = evaluate_null(b, n, &str, c + 5, e)) != 0 || ((ec_t *) e)->available)) { put_int_at(b, 8, i); return; }
+  if (getenv("FAKE_LONG") && !strncasecmp(c, "EVAL name", 9)) { put_int_at(b, 8, evaluate_long(b, size, n, &str, c + 5, e)); return; }
   if (!strncasecmp(c, "EVAL count = ", 13)) count_value = atoi(c + 13);
   else if (!strncasecmp(c, "EVAL name = ", 12)) {
     if (c[12] != '\'') { fail(e, "CPF7E12"); return; }
@@ -616,6 +696,7 @@ void QteSubmitDebugCommand(void *rb, int *size, int *id, char *cmd, int *len, ch
   else if (!strncasecmp(c, "EVAL name", 9)) { sprintf(v, "%-20s", name_value); n = add_value(b, n, &str, strchr(c, '=') ? c + 5 : "NAME", v); }
   else if (!strcasecmp(c, "EVAL ds.a")) n = add_value(b, n, &str, "DS.A", "1");
   else if (!strcasecmp(c, "EVAL ds.sub.b")) n = add_value(b, n, &str, "DS.SUB.B", "x\ty");
+  else if (!strcasecmp(c, "EVAL ds") && getenv("FAKE_UTF8")) { n = add_value(b, n, &str, "DS.A", "1"); n = add_bytes(b, n, &str, "DS.SUB.B", "\xFC  ", 3, 0); }
   else if (!strcasecmp(c, "EVAL ds")) { n = add_value(b, n, &str, "DS.A", "1"); n = add_value(b, n, &str, "DS.SUB.B", "x\ty"); }
   else if (!strcasecmp(c, "EVAL extra")) {
     if (line < 13 || (*id == 103 && line < 14)) { fail(e, "CPF7E12"); return; }

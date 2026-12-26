@@ -1,10 +1,11 @@
 import { HostChannel, HostClient, HostError } from "./HostClient";
-import { check_condition, Condition, debugger_condition, parse_condition } from "../shared/condition";
+import { check_condition, Condition, debugger_condition, is_c, parse_condition } from "../shared/condition";
+import { listing_variables, resolve_sql_names, SqlVariable, sql_variables } from "../shared/sqlRoutine";
 import { job_name, object_name, qualified_name, qualified_names } from "../shared/names";
 import { parse_stop, StopInfo, StopReason } from "../shared/protocol";
-import { best_local_file, file_to_view, match_score, Segment, source_name, view_to_file } from "../shared/sourceMap";
+import { best_local_file, file_to_view, match_score, Segment, source_name, source_reference, view_to_file } from "../shared/sourceMap";
 import { string_list } from "../shared/profiles";
-import { shown_value, whole_value } from "../shared/variables";
+import { PartialValueError, shown_value } from "../shared/variables";
 import { Frame, SessionContext } from "./sessionTypes";
 import { Variables } from "./Variables";
 import { Watches } from "./Watches";
@@ -55,6 +56,8 @@ export interface SessionEnvironment {
 
 interface View {
   index: number;
+  /** Number for VS Code, see source_reference */
+  reference: number;
   program: string;
   library: string;
   /** *PGM or *SRVPGM */
@@ -125,6 +128,7 @@ export class DebugSession {
   private readonly thread_ids: string[] = [];
   private threads: { id: number, name: string }[] = [];
   private readonly variables: Variables;
+  private readonly sql_modules = new Map<string, Promise<SqlVariable[] | undefined>>();
   private readonly watches: Watches;
   private can_invalidate = false;
   /** The user has chosen Pause, and the program has not stopped since then */
@@ -411,7 +415,7 @@ export class DebugSession {
         let stop = await first_stop;
         if (!stop)
           await catcher.request("SEPNEXT");
-        if (stop && entry.condition && !await this.is_met(entry.condition)) {
+        if (stop && entry.condition && !await this.is_met(entry.condition, stop)) {
           this.output(`Job ${this.job} doesn't meet the condition. Waiting for the next call\n`);
           stop = await this.watch_job(stop, entry.condition, entry.condition_text, catcher, next_stop);
         }
@@ -441,7 +445,8 @@ export class DebugSession {
    */
   private async watch_job({ view, line }: StopInfo, condition: Condition, text: string, catcher: HostClient,
       next_stop: () => Promise<StopInfo | undefined>): Promise<StopInfo | undefined> {
-    const has_breakpoint = await this.request("BREAK", [view, line, this.view_condition(view, text)]).then(() => true, error => {
+    const view_text = await this.view_condition(view, text).catch(() => text);
+    const has_breakpoint = await this.request("BREAK", [view, line, view_text]).then(() => true, error => {
       this.output(`Only the first call of job ${this.job} was checked, because IBM i doesn't accept the condition as a breakpoint. ${error instanceof Error ? error.message : error}\n`);
       return false;
     });
@@ -454,7 +459,7 @@ export class DebugSession {
         return undefined;
       // The job can also stop because of an error in the program. That is not what the user waits for.
       const is_call = stop.flags[StopReason.breakpoint] === "1" && stop.view === view && stop.line === line;
-      if (is_call && await this.is_met(condition)) {
+      if (is_call && await this.is_met(condition, stop)) {
         if (has_breakpoint)
           await this.request("CLEAR", [view, line]);
         return stop;
@@ -466,12 +471,51 @@ export class DebugSession {
     return this.views.find(entry => entry.index === view)?.language ?? "";
   }
 
-  private view_condition(view: number, condition: string): string {
-    return debugger_condition(condition, this.language(view));
+  private async view_condition(view: number, condition: string): Promise<string> {
+    const sql = await this.sql_declarations(view);
+    const checked = sql ? resolve_sql_names(condition, sql, ({ label, kind }) => {
+      if (kind !== "number")
+        throw new Error(`${label} is no number. IBM i can't compare it in the condition of a breakpoint in SQL`);
+    }) : condition;
+    return debugger_condition(checked, this.language(view));
   }
 
-  private is_met(condition: Condition): Promise<boolean> {
-    return check_condition(condition, async operand => whole_value(operand, (await this.variables.eval(operand)).data));
+  /** The variables of an SQL routine, also before it runs. Undefined for all other modules. */
+  private sql_declarations(view: number): Promise<SqlVariable[] | undefined> {
+    const views = this.module_views(view);
+    const listing = views.find(({ type }) => type === "*LISTING");
+    if (!listing || !is_c(this.language(view)) || !views.some(({ description }) => /\bSQL\b/i.test(description)))
+      return Promise.resolve(undefined);
+    const key = this.module_key(view);
+    let variables = this.sql_modules.get(key);
+    if (!variables) {
+      variables = this.request("SOURCE", [listing.index]).then(
+        ({ data }) => sql_variables(listing_variables(data.map(([text = ""]) => text).join("\n"))),
+        error => {
+          this.env.log(`Listing of ${listing.module}: ${error}`);
+          return undefined;
+        });
+      this.sql_modules.set(key, variables);
+    }
+    return variables;
+  }
+
+  /** Is the condition met at this stop? */
+  private async is_met(condition: Condition, stop: StopInfo): Promise<boolean> {
+    const frame = is_c(this.language(stop.view)) ? { ...stop, procedure: "" } : undefined;
+    if (frame && await this.variables.is_sql(frame)) {
+      this.output(`The condition can't be checked in SQL, because the parameters have no values yet at the entry. So job ${this.job} is debugged.\n`);
+      return true;
+    }
+    try {
+      return await check_condition(condition, operand => this.variables.operand_value(operand, frame));
+    } catch (error) {
+      if (!(error instanceof PartialValueError))
+        throw error;
+      // Rather debug a job too many than miss the right one
+      this.output(`The condition could not be checked, so job ${this.job} is debugged. ${error.message}\n`);
+      return true;
+    }
   }
 
   /** Let the previous job run on without the debugger and get ready for the next one */
@@ -485,6 +529,7 @@ export class DebugSession {
     this.chosen_views.clear();
     this.segments.clear();
     this.variables.reset();
+    this.sql_modules.clear();
     this.thread_ids.length = 0;
     this.expect_ready();
   }
@@ -593,7 +638,7 @@ export class DebugSession {
       return this.stopped({ ...stop, watch: 0 });
     if (this.is_pause_wanted)
       return this.stopped({ ...stop, watch: 0, flags: "0000001000" });
-    await this.request("SKIP").catch(error => this.env.log(`${watch.expression}: ${error}`));
+    await this.request("SKIP").catch(error => this.env.log(`${watch.label}: ${error}`));
   }
 
   private stopped(stop: StopInfo): void {
@@ -606,14 +651,14 @@ export class DebugSession {
       this.output("The condition of a breakpoint could not be checked.\n");
     const watch = this.watches.find(stop.watch);
     if (watch)
-      this.output(`${watch.expression} has changed\n`);
+      this.output(`${watch.label} has changed\n`);
     this.event("stopped", {
       reason: is(StopReason.exception) ? "exception"
         : watch ? "data breakpoint"
         : is(StopReason.breakpoint) ? "breakpoint"
         : is(StopReason.step) ? "step"
         : is(StopReason.paused) ? "pause" : "breakpoint",
-      description: watch && `${watch.expression} has changed`,
+      description: watch && `${watch.label} has changed`,
       text: message || undefined,
       hitBreakpointIds: watch && [watch.id],
       threadId: this.thread_number(stop.thread),
@@ -625,8 +670,14 @@ export class DebugSession {
 
   private async load_views(): Promise<void> {
     const answer = await this.request("VIEWS");
-    this.views = answer.data.map(([index, program, library, program_type, module, type, description, language = ""]) =>
-      ({ index: Number(index), program, library, program_type, module, type, description, language }));
+    const references = new Set<number>();
+    this.views = answer.data.map(([index, program, library, program_type, module, type, description, language = ""]) => {
+      let reference = source_reference([library, program, program_type, module, type, description]);
+      while (references.has(reference))
+        reference++;
+      references.add(reference);
+      return { index: Number(index), reference, program, library, program_type, module, type, description, language };
+    });
   }
 
   /** All views with a text of the module a view belongs to, the source first. IBM i may return the listing first. */
@@ -741,8 +792,11 @@ export class DebugSession {
 
   /** View and file for a source of VS Code: first by its path, then by the name of the module */
   private async find_view(source: DapSource): Promise<{ view: number, file: string } | undefined> {
-    if (source.sourceReference)
-      return { view: source.sourceReference - 1, file: "" };
+    if (source.sourceReference) {
+      // It can be a source of another program, from an earlier session
+      const view = this.views.find(({ reference }) => reference === source.sourceReference);
+      return view && { view: view.index, file: "" };
+    }
     const path = source.path ?? "";
     let best: { view: number, file: string, score: number } | undefined;
 
@@ -779,12 +833,7 @@ export class DebugSession {
     const lines = wanted.map(breakpoint => breakpoint.line);
     const key = source.sourceReference ? `#${source.sourceReference}` : source.path ?? "";
 
-    const cleared = this.breakpoints.get(key) ?? [];
-    this.breakpoints.delete(key);
-    for (const old of cleared) {
-      await this.request("CLEAR", [old.view, old.line]);
-      await this.restore_breakpoint(old);
-    }
+    const not_cleared = await this.clear_breakpoints(key);
     if (lines.length === 0)
       return { breakpoints: [] };
 
@@ -795,7 +844,7 @@ export class DebugSession {
       this.client_paths.set(`${target.view}|${target.file}`, source.path);
 
     const segments = target.file ? await this.view_segments(target.view) : [];
-    const active: Breakpoint[] = [];
+    let active = not_cleared;
     const breakpoints: unknown[] = [];
     for (const { line, condition } of wanted) {
       const view_line = target.file ? file_to_view(segments, target.file, line) : line;
@@ -804,10 +853,13 @@ export class DebugSession {
         continue;
       }
       try {
-        const checked = condition?.trim() ? this.view_condition(target.view, condition.trim()) : "";
+        const checked = condition?.trim() ? await this.view_condition(target.view, condition.trim()) : "";
         const { fields } = await this.request("BREAK", [target.view, view_line, ...checked ? [checked] : []]);
         const real_line = Number(fields[0]);
-        active.push({ view: target.view, line: real_line, statement: Number(fields[1]), condition: checked });
+        const statement = Number(fields[1]);
+        // It replaces one at the same statement
+        active = active.filter(other => other.view !== target.view || other.statement !== statement);
+        active.push({ view: target.view, line: real_line, statement, condition: checked });
         const position = view_to_file(segments, real_line);
         breakpoints.push({ verified: true, line: position.file === target.file ? position.line : line });
       } catch (error) {
@@ -818,10 +870,33 @@ export class DebugSession {
     return { breakpoints };
   }
 
-  /** The breakpoint of a statement was removed, but another view of the module can have one there, too */
+  /** Remove the breakpoints of a source. Returns those that are still there: they are removed the next time. */
+  private async clear_breakpoints(key: string): Promise<Breakpoint[]> {
+    const old = this.breakpoints.get(key) ?? [];
+    const not_cleared: Breakpoint[] = [];
+    this.breakpoints.delete(key);
+    for (const breakpoint of old) {
+      try {
+        await this.request("CLEAR", [breakpoint.view, breakpoint.line]);
+      } catch (error) {
+        not_cleared.push(breakpoint);
+        this.output(`The breakpoint in line ${breakpoint.line} could not be removed. ${error instanceof Error ? error.message : String(error)}\n`);
+        continue;
+      }
+      await this.restore_breakpoint(breakpoint);
+    }
+    if (not_cleared.length > 0)
+      this.breakpoints.set(key, not_cleared);
+    return not_cleared;
+  }
+
+  /**
+   * The breakpoint of a statement was removed, but another view of the module can have one there, too.
+   * If there are several, the last one counts, as before.
+   */
   private async restore_breakpoint(removed: Breakpoint): Promise<void> {
     const module = this.module_key(removed.view);
-    const other = [...this.breakpoints.values()].flat().find(({ view, statement }) =>
+    const other = [...this.breakpoints.values()].flat().reverse().find(({ view, statement }) =>
       statement > 0 && statement === removed.statement && this.module_key(view) === module);
     if (other)
       await this.request("BREAK", [other.view, other.line, ...other.condition ? [other.condition] : []])
@@ -949,7 +1024,7 @@ export class DebugSession {
       : {
           name: this.view_name(view, frame.program),
           origin: view?.description || view?.type,
-          sourceReference: shown.view + 1,
+          sourceReference: view?.reference,
         };
     return { name, source, line: path ? position.line : shown.line };
   }
@@ -958,7 +1033,10 @@ export class DebugSession {
     const reference = Number((args.source as DapSource | undefined)?.sourceReference || args.sourceReference);
     if (!reference)
       throw new Error("This source is not available");
-    const answer = await this.request("SOURCE", [reference - 1]);
+    const view = this.views.find(entry => entry.reference === reference);
+    if (!view)
+      throw new Error("This source is from another debug session");
+    const answer = await this.request("SOURCE", [view.index]);
     return { content: answer.data.map(([text = ""]) => text).join("\n") };
   }
 
@@ -978,7 +1056,11 @@ export class DebugSession {
       this.vscode_watch.add(expression);
     }
     const frame = args.frameId ? await this.scope_frame(args.frameId) : undefined;
-    const { data } = await this.variables.eval(expression, frame);
+    if (frame && frame.view >= 0 && !expression.includes("=")) {
+      const { value, variablesReference, indexedVariables } = await this.variables.expression_child(expression, expression, frame);
+      return { result: value, variablesReference, indexedVariables };
+    }
+    const data = await this.variables.assign(expression, frame);
     if (args.context === "repl" && expression.includes("=") && this.can_invalidate)
       this.event("invalidated", { areas: ["variables"] });
     const result = data.length === 1 ? shown_value(data[0]) : data.map(entry => `${entry[0]} = ${shown_value(entry)}`).join("\n");

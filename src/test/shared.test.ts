@@ -5,7 +5,8 @@ import { HOST_FILES, HOST_VERSION, host_state, host_state_sql, install_commands 
 import { breakpoint_changes, merge_profiles, read_profiles, saved_configuration } from "../shared/profiles";
 import { check_condition, compare, debugger_condition, is_text, literal_value, parse_condition } from "../shared/condition";
 import { global_names } from "../shared/cSource";
-import { base_name, debug_name, element_name, field_labels, parse_variable, quote, structure_path, tree_level, expression_parts, join_values, whole_value } from "../shared/variables";
+import { find_sql_variable, listing_variables, resolve_sql_names, sql_variables } from "../shared/sqlRoutine";
+import { base_name, debug_name, element_name, encoded_assignments, field_labels, full_path, value_level, value_path, text_assignment, parse_variable, quote, structure_path, tree_level, expression_parts, join_values, whole_value } from "../shared/variables";
 import { test } from "node:test";
 import { find_job_name, host_command, job_name, qualified_name } from "../shared/names";
 import { to_active_jobs } from "../shared/jobs";
@@ -278,4 +279,66 @@ test("long values and expressions", () => {
   assert.equal(parts.join(""), text);
   assert.equal(parts[0].endsWith("😀"), true);
   assert.ok(parts.every(part => Buffer.byteLength(part) <= 2000));
+});
+
+test("values of a data structure as a tree", () => {
+  assert.deepEqual(["OUTER.LIST.CODE(2)", "FIELD OF GROUP OF REC(2)", "OUTER.DEEP OF INNER(1)", "COUNT"].map(value_path),
+    ["OUTER.LIST.CODE(2)", "REC.GROUP.FIELD(2)", "OUTER.INNER.DEEP(1)", "COUNT"]);
+  const names = ["OUTER.ID", "OUTER.INNER.NAME", "OUTER.INNER.DEEP(1)", "OUTER.INNER.DEEP(2)"];
+  const level = (...path: string[]) => value_level(names, "OUTER", false, path).map(({ label, index, elements }) => [label, index, elements]);
+  assert.deepEqual(level(), [["ID", 0, undefined], ["INNER", undefined, undefined]]);
+  assert.deepEqual(level("INNER"), [["NAME", 1, undefined], ["DEEP", undefined, 2]]);
+  assert.deepEqual(level("INNER", "DEEP"), [["(1)", 2, undefined], ["(2)", 3, undefined]]);
+});
+
+test("a name without the data structures around it", () => {
+  const variables = ["REC.LINS", "REC.CUST.CITY", "OTHER.CUST.CITY", "CNT"].map(name => parse_variable(["GLOBAL", "SCALAR", "7", "", name]));
+  assert.deepEqual(["lins", "LINS OF REC", "cnt", "rec.cust", "CUST", "NIX"].map(name => full_path(name, variables)),
+    ["REC.LINS", "REC.LINS", "CNT", "REC.CUST", "CUST", "NIX"]);
+});
+
+test("assignments for text with another CCSID", () => {
+  assert.deepEqual(encoded_assignments("U", "it's", 1208, 6), ["U = 'it''s  '"]);
+  assert.deepEqual(encoded_assignments("U", "ü", 1208, 4), ["U = X'C3BC2020'"]);
+  assert.deepEqual(encoded_assignments("U", "ab", 1208, 0), ["U = 'ab'"]);
+  // In hexadecimal, a varying text would lose its length
+  assert.deepEqual(encoded_assignments("U", "ü", 1208, 0), ["U = 'xx'", "%SUBSTR(U 1 2) = X'C3BC'"]);
+  assert.deepEqual(encoded_assignments("U", "ü", 819, 3), ["U = 'ü  '"]);
+  assert.throws(() => encoded_assignments("U", "üü", 1208, 3), /U has 3 bytes/);
+  const parts = encoded_assignments("U", "", 1208, 5000);
+  assert.deepEqual(parts.map(part => part.slice(0, 24)), ["%SUBSTR(U 1 3500) = '   ", "%SUBSTR(U 3501 1500) = '"]);
+  assert.deepEqual(text_assignment(" DS.A(1) = 'x=''y' "), { name: "DS.A(1)", literal: "'x=''y'" });
+  for (const other of ["A = B", "A = 5", "'A' = 'B'", "A <> 'B'", "A :X 2 = 'B'"])
+    assert.equal(text_assignment(other), undefined, other);
+});
+
+test("names of an SQL routine", () => {
+  const variables = sql_variables(listing_variables(`
+    typedef struct { long OTHER; } NOT_A_BLOCK_T;
+    typedef struct { long P_ID; short SQLP_I1; } PROC_T;
+    typedef struct {
+      long V_COUNT; short SQLP_I2;
+      struct { short int LEN; char DAT[50]; }
+      V_TEXT_T; short SQLP_I3;
+      /***$$$ EXEC SQL } $$$***/
+      char mixedCase[5]; short SQLP_I4;
+      char SQLP_SQLSTATE[5]; unsigned SQLCursorOpen_0 :1;
+    } SQLP_L2_T;
+    typedef struct { long V_COUNT; short SQLP_I5; short AT_END; } F1_T;
+    NOT_A_BLOCK_T NOT_A_BLOCK; PROC_T PROC; PROC_T * PROC_x; SQLP_L2_T SQLP_L2; SQLP_L2_T * SQLP_L2_x; F1_T F1; F1_T * F1_x;`))!;
+  assert.deepEqual(variables.map(({ label, path, kind, size, indicator }) => [label, path, kind, size, indicator]), [
+    ["P_ID", "PROC.P_ID", "number", 0, "PROC.SQLP_I1"],
+    ["SQLP_L2.V_COUNT", "SQLP_L2.V_COUNT", "number", 0, "SQLP_L2.SQLP_I2"],
+    ["V_TEXT_T", "SQLP_L2.V_TEXT_T", "varchar", 50, "SQLP_L2.SQLP_I3"],
+    ["mixedCase", "SQLP_L2.mixedCase", "char", 5, "SQLP_L2.SQLP_I4"],
+    ["SQLSTATE", "SQLP_L2.SQLP_SQLSTATE", "char", 5, undefined],
+    ["F1.V_COUNT", "F1.V_COUNT", "number", 0, "F1.SQLP_I5"]]);
+  assert.equal(resolve_sql_names("p_id = 5 AND f1.v_count <> 'p_id' OR %abs(P_ID) > 1.5e3", variables),
+    "PROC.P_ID = 5 AND F1.V_COUNT <> 'p_id' OR %abs(PROC.P_ID) > 1.5e3");
+  assert.equal(resolve_sql_names("SQLP_L2.V_TEXT_T.LEN + argc", variables), "SQLP_L2.V_TEXT_T.LEN + argc");
+  assert.equal(find_sql_variable('"mixedCase"', variables)?.path, "SQLP_L2.mixedCase");
+  assert.equal(find_sql_variable('"p_id"', variables), undefined);
+  assert.throws(() => resolve_sql_names("V_COUNT = 1", variables), /Use SQLP_L2.V_COUNT or F1.V_COUNT/);
+  // Any other C program
+  assert.equal(sql_variables(listing_variables("typedef struct { long a; } X_T; X_T X; X_T * X_x;")), undefined);
 });

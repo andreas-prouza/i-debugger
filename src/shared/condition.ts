@@ -86,8 +86,8 @@ export function parse_condition(text: string): Condition {
   return { left, operator, right };
 }
 
-/** The value of a variable is only read if the result depends on it */
-export async function check_condition(condition: Condition, value: (operand: string) => Promise<string>): Promise<boolean> {
+/** The value of a variable is only read if the result depends on it. Undefined: NULL, no comparison with it is true */
+export async function check_condition(condition: Condition, value: (operand: string) => Promise<string | undefined>): Promise<boolean> {
   if ("join" in condition) {
     for (const part of condition.parts)
       if (await check_condition(part, value) === (condition.join === "OR"))
@@ -96,7 +96,8 @@ export async function check_condition(condition: Condition, value: (operand: str
   }
   const { left, operator, right } = condition;
   const read = async (operand: string) => literal_value(operand) ?? await value(operand);
-  return compare(await read(left), operator, await read(right), is_text(left) || is_text(right));
+  const values = [await read(left), await read(right)];
+  return values[0] !== undefined && values[1] !== undefined && compare(values[0], operator, values[1], is_text(left) || is_text(right));
 }
 
 /** Value of a literal: 'text', a number, *ON or *OFF. Undefined for the name of a variable. */

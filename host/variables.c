@@ -190,17 +190,25 @@ static int set_scope(int view, int line, error_code_t *ec)
   return result == NULL;
 }
 
+static void send_too_long(int id)
+{
+  char text[80];
+
+  sprintf(text, "The expression is too long, IBM i accepts up to %d characters", MAX_COMMAND);
+  send_error(id, "", text);
+}
+
 /* PART text: the first parts of an expression that is too long for one line. EVAL has the last one. */
 static void cmd_part(int id, char f[][MAX_FIELD])
 {
   int   len = (int) strlen(f[2]);
   char *grown = NULL;
 
-  if (g_expression_len >= 0 && g_expression_len + len <= MAX_VALUE)
+  if (g_expression_len >= 0 && g_expression_len + len <= MAX_COMMAND)
     grown = (char *) realloc(g_expression, (size_t) (g_expression_len + len + 1));
   if (grown == NULL) {
     g_expression_len = -1;          /* the next EVAL must not run without this part */
-    send_error(id, "", "The expression is too long");
+    send_too_long(id);
     return;
   }
   g_expression = grown;
@@ -257,70 +265,183 @@ static int text_length(const char *text, int len)
   return len;
 }
 
+/* EVAL name :format count. Returns the text of the value or NULL. *buffer must be freed in any case. */
+static const char *eval_format(int view, int scope, const char *name, const char *format, int count, int *len, char **buffer)
+{
+  char         command[MAX_EXPRESSION + 64];
+  int          size;
+  int          i;
+  error_code_t ec;
+
+  sprintf(command, "QUAL %d EVAL %s :%s %d", scope, name, format, count);
+  *buffer = submit_command(view, command, &size, &ec);
+  if (*buffer == NULL)
+    return NULL;
+  for (i = 0; i < get_int(*buffer + 8) && 12 + (i + 1) * 12 <= size; i++) {
+    const char *record = *buffer + 12 + i * 12;
+    int         offset = get_int(record + 4);
+
+    *len = get_int(record + 8);
+    if ((unsigned char) record[0] == 8 && offset >= 0 && *len >= 0 && offset + *len <= size)
+      return *buffer + offset;
+  }
+  return NULL;
+}
+
+/* Can a varying variable have this length, and its text start at "data"? Text and len are what EVAL has returned. */
+static int is_length(int current, int max, const char *data, int data_len, const char *text, int len)
+{
+  int compared = current < len ? current : len;
+
+  return current >= text_length(text, len) && current <= max && compared <= data_len
+      && memcmp(data, text, (size_t) compared) == 0;
+}
+
+/*
+ * The storage of a varying variable is the current length in 2 or 4 bytes, the text and then old data.
+ * Returns the state of the value, as read_long_value.
+ */
+static const char *read_varying(const char *storage, int read, int bytes, const char **text, int *len)
+{
+  const unsigned char *b = (const unsigned char *) storage;
+  int                  short_length;
+  int                  long_length;
+  int                  is_short;
+  int                  is_long;
+  int                  prefix;
+  int                  current;
+
+  if (read < 4)
+    return "CUT";
+  short_length = b[0] * 256 + b[1];
+  long_length = b[0] > 0 ? -1 : (b[1] * 256 + b[2]) * 256 + b[3];
+  is_short = is_length(short_length, bytes - 2, storage + 2, read - 2, *text, *len);
+  is_long = is_length(long_length, bytes - 4, storage + 4, read - 4, *text, *len);
+  if (!is_short && !is_long)
+    return "CUT";
+  /* Both are possible if the text starts with many blanks. A short length 0 is not likely then, */
+  /* unless there are blanks as old data behind it.                                              */
+  if (is_short && is_long && short_length != long_length
+      && (short_length != 0 || (storage[2] == ' ' && storage[3] == ' ')))
+    return "CUT";
+  prefix = is_long ? 4 : 2;
+  current = is_long ? long_length : short_length;
+  *text = storage + prefix;
+  *len = current < read - prefix ? current : read - prefix;
+  return *len == current ? "" : "CUT";
+}
+
 /*
  * EVAL returns only the start of a long character variable. Read all of it, in the scope of the
  * last QUAL. Returns the state of the value for the client: "" = text and len are the complete
  * value, CUT = only the start is known. If *buffer is set, it has the text and must be freed.
- *
- * With a length, EVAL returns the storage of the variable. If its length is varying, that is the
- * current length in 2 or 4 bytes, the value and then old data.
  */
-static const char *read_long_value(int view, int scope, char *name, const char **text, int *len, char **buffer)
+static const char *read_long_value(int view, int scope, char *name, int is_unicode, const char **text, int *len,
+                                   char **buffer, attributes_t *attributes)
 {
-  char         command[MAX_EXPRESSION + 64];
-  const char  *storage = NULL;
-  int          size;
-  int          count;
-  int          bytes;
-  int          known = text_length(*text, *len);
-  int          read = 0;
-  int          i;
-  attributes_t attributes;
-  error_code_t ec;
+  const char *storage;
+  int         read = 0;
+  int         length;                           /* in characters, with the current length of a varying one */
 
   *buffer = NULL;
   variable_name(name);
-  if (read_attributes(view, name, &attributes) != 0)
-    return *len < EVAL_LENGTH ? "" : "CUT";
-  bytes = attributes.bits / 8;
-  if (bytes <= *len)
+  if (read_attributes(view, name, attributes) != 0)
+    return *len < (is_unicode ? UNICODE_LENGTH : EVAL_LENGTH) ? "" : "CUT";
+  length = attributes->bits / (is_unicode ? 16 : 8);
+  if (length <= *len)
     return "";
 
-  sprintf(command, "QUAL %d EVAL %s :C %d", scope, name, bytes < MAX_VALUE ? bytes : MAX_VALUE);
-  *buffer = submit_command(view, command, &size, &ec);
-  if (*buffer == NULL)
-    return "CUT";
-  count = get_int(*buffer + 8);
-  for (i = 0; i < count && storage == NULL && 12 + (i + 1) * 12 <= size; i++) {
-    const char *record = *buffer + 12 + i * 12;
-    int         offset = get_int(record + 4);
+  if (is_unicode && attributes->class != CLASS_FIXED) {
+    /* Its length can only be read in hexadecimal, 2 or 4 bytes. Is the value longer than what EVAL returns? */
+    char hex[9];
+    int  known = text_length(*text, *len);
+    int  short_length;
+    int  long_length;
+    int  is_short;
+    int  is_long;
 
-    read = get_int(record + 8);
-    if ((unsigned char) record[0] == 8 && offset >= 0 && read >= *len && offset + read <= size)
-      storage = *buffer + offset;
-  }
-  if (storage == NULL)
-    return "CUT";
-
-  /* It must start with what is already known */
-  if (attributes.class == CLASS_FIXED) {
-    if (memcmp(storage, *text, (size_t) known) != 0)
+    storage = eval_format(view, scope, name, "X", 4, &read, buffer);
+    if (attributes->class != CLASS_VARYING || storage == NULL || read < 8)
       return "CUT";
-    *text = storage;
-    *len = read;
-    return read >= bytes ? "" : "CUT";
+    memcpy(hex, storage, 8);
+    hex[8] = '\0';
+    long_length = (int) strtoul(hex, NULL, 16);
+    hex[4] = '\0';
+    short_length = (int) strtoul(hex, NULL, 16);
+    is_short = short_length >= known && short_length < length;
+    is_long = long_length >= known && long_length < length;
+    if ((!is_short && !is_long) || (is_short && short_length > *len) || (is_long && long_length > *len))
+      return "CUT";
+    return "";
   }
-  for (i = 2; i <= 4; i += 2) {
-    const unsigned char *b = (const unsigned char *) storage;
-    int                  current = i == 2 ? b[0] * 256 + b[1] : b[0] > 0 ? -1 : (b[1] * 256 + b[2]) * 256 + b[3];
 
-    if (current < known || current > bytes - i || memcmp(storage + i, *text, (size_t) known) != 0)
-      continue;
-    *text = storage + i;
-    *len = current < read - i ? current : read - i;
-    return *len == current ? "" : "CUT";
+  storage = eval_format(view, scope, name, is_unicode ? "U" : "C", length < MAX_VALUE ? length : MAX_VALUE, &read, buffer);
+  if (storage == NULL || read < *len)
+    return "CUT";
+  if (attributes->class == CLASS_VARYING)
+    return read_varying(storage, read, length, text, len);
+  /* It must start with what is already known */
+  if (attributes->class != CLASS_FIXED || memcmp(storage, *text, (size_t) text_length(*text, *len)) != 0)
+    return "CUT";
+  *text = storage;
+  *len = read;
+  return read >= length ? "" : "CUT";
+}
+
+/* A text without everything in parentheses: the elements of an array have the same attributes */
+static void without_indexes(char *to, const char *name)
+{
+  int depth = 0;
+
+  for (; *name != '\0'; name++) {
+    if (*name == ')')
+      depth--;
+    if (depth == 0)
+      *to++ = *name;
+    if (*name == '(')
+      depth++;
   }
-  return "CUT";
+  *to = '\0';
+}
+
+/*
+ * EVAL returns the CCSID of a text only if it is the only value, and not for the fields of a data
+ * structure. If a data structure is based on a pointer that is not set, its fields are full of
+ * asterisks, and only a field alone is an error (CPF8E17, or CPF8E1E for the elements of an array
+ * after the first one). So read this field alone.
+ * Returns the CCSID, 0 = that of the job, NOT_SET = the pointer is not set.
+ */
+#define NOT_SET -1
+static int field_ccsid(int view, int scope, const char *name, int has_asterisks)
+{
+  char         command[MAX_EXPRESSION + 32];
+  char        *buffer;
+  int          size;
+  int          result = 0;
+  int          i;
+  error_code_t ec;
+
+  sprintf(command, "QUAL %d EVAL %s", scope, name);
+  buffer = submit_command(view, command, &size, &ec);
+  if (buffer == NULL)
+    return has_asterisks && ec.available > 0 ? NOT_SET : 0;
+  for (i = 0; i < get_int(buffer + 8) && 12 + (i + 1) * 12 <= size; i++) {
+    const char *record = buffer + 12 + i * 12;
+    if (record[0] == 9 && (unsigned char) record[4] == CLASS_FIXED)
+      result = get_int(record + 8);
+  }
+  free(buffer);
+  return result;
+}
+
+static int only_asterisks(const char *text, int len)
+{
+  int i;
+
+  for (i = 0; i < len; i++)
+    if (text[i] != '*')
+      return 0;
+  return len > 0;
 }
 
 /*
@@ -337,14 +458,17 @@ static void cmd_eval(int id, char f[][MAX_FIELD])
   int          size;
   int          count;
   int          with_format;
+  int          values = 0;
+  int          known_ccsid = 0;
   int          i;
   char         name[MAX_EXPRESSION];
+  char         known_name[MAX_EXPRESSION];
   thread_t     thread;
   error_code_t ec;
 
   g_expression_len = 0;             /* also after an error: the parts are only for this command */
-  if (first_len < 0) {
-    send_error(id, "", "The expression is too long");
+  if (first_len < 0 || first_len + (int) strlen(f[2]) > MAX_COMMAND) {
+    send_too_long(id);
     return;
   }
   if (f[3][0] != '\0') {
@@ -380,7 +504,10 @@ static void cmd_eval(int id, char f[][MAX_FIELD])
 
   /* Every value comes as text (7), value (8) and type (9); a structure returns one set per field */
   name[0] = '\0';
+  known_name[0] = '\0';
   count = get_int(buffer + 8);
+  for (i = 0; i < count && 12 + (i + 1) * 12 <= size; i++)
+    values += buffer[12 + i * 12] == 8;
   for (i = 0; i < count && 12 + (i + 1) * 12 <= size; i++) {
     const char *record = buffer + 12 + i * 12;
     int         type = (unsigned char) record[0];     /* an enum of one byte, the next three are not used */
@@ -392,13 +519,49 @@ static void cmd_eval(int id, char f[][MAX_FIELD])
     if (type == 7) {
       from_api(name, buffer + offset, len < (int) sizeof(name) - 1 ? len : (int) sizeof(name) - 1);
     } else if (type == 8) {
-      const char *text = buffer + offset;
-      const char *state = "";
-      char       *long_value = NULL;
+      const char  *text = buffer + offset;
+      const char  *state = "";
+      char        *long_value = NULL;
+      int          has_class = i + 1 < count && 12 + (i + 2) * 12 <= size && record[12] == 9;
+      int          class = has_class ? (unsigned char) record[16] : 0;
+      int          ccsid = class == CLASS_FIXED ? get_int(record + 20) : 0;
+      int          is_unicode = class == CLASS_UNICODE;
+      int          has_asterisks = only_asterisks(text, text_length(text, len));
+      int          is_ascii;
+      attributes_t attributes;
 
-      if (len >= 1000 && !with_format)
-        state = set_scope(view, scope, &ec) == 0 ? read_long_value(view, scope, name, &text, &len, &long_value) : "CUT";
-      send_value(id, name, text, text_length(text, len), state);
+      attributes.class = 0;
+      /* Never evaluate an assignment again */
+      if (!with_format && strchr(name, '=') == NULL && ((values > 1 && class == CLASS_FIXED && ccsid == 0) || has_asterisks)) {
+        char field[MAX_EXPRESSION];
+
+        without_indexes(field, name);
+        if (strcmp(field, known_name) != 0 || has_asterisks)
+          known_ccsid = field_ccsid(view, scope, name, has_asterisks);
+        strcpy(known_name, field);
+        ccsid = known_ccsid;
+      }
+      if (ccsid == NOT_SET) {
+        send_value(id, name, "", 0, "NULL", 0, -1);
+        continue;
+      }
+      if (!use_ccsid(ccsid))
+        ccsid = 0;
+      is_ascii = ccsid != 0 && g_ccsid_ascii;
+      /* A varying one is padded with blanks of EBCDIC in any case, so read its length */
+      if ((len >= (is_unicode ? UNICODE_LENGTH : 1000) || is_ascii) && !with_format)
+        state = set_scope(view, scope, &ec) == 0
+          ? read_long_value(view, scope, name, is_unicode, &text, &len, &long_value, &attributes) : "CUT";
+      if (!is_ascii) {
+        len = text_length(text, len);
+      } else {
+        if (state[0] != '\0')
+          len = text_length(text, len);
+        while (len > 0 && (text[len - 1] == U_BLANK || text[len - 1] == '\0'))
+          len--;
+      }
+      send_value(id, name, text, len, state, ccsid, !is_ascii ? -1 : attributes.class == CLASS_FIXED ? attributes.bits / 8
+        : attributes.class == CLASS_VARYING ? 0 : -1);
       free(long_value);
     }
   }

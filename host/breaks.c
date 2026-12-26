@@ -42,7 +42,7 @@ static char *submit_command(int view, const char *command, int *size, error_code
   int   pass;
   int   len = (int) strlen(command);
 
-  *size = 65536;
+  *size = 65536 + len;              /* after an assignment, the result has the whole command */
   for (pass = 0; pass < 2; pass++) {
     char *grown = (char *) realloc(buffer, (size_t) *size);
     init_error(ec);

@@ -16,6 +16,7 @@ npm run package:vsix
 - `src/shared/`: pure code, no `vscode`, no I/O.
 - `src/extension/DebugSession.ts`: debug adapter (DAP). `Variables.ts` has the *Variables* view, `Watches.ts` the watches; both use the session through `SessionContext`. None of them may import `vscode`; everything outside comes through `SessionEnvironment`.
 - Debug views: `Frame.view` and `Frame.line` are always the position of the host program, also for variables. Only `shown_position` in `DebugSession.ts` converts it to the view the user has chosen.
+- SQL routines are C programs. `src/shared/sqlRoutine.ts` finds the variables of the SQL source and translates their names; the host program knows nothing about it.
 - `src/extension/HostClient.ts`: requests, answers and events of the host program.
 - `src/extension/IBMi.ts`: the only file that uses the Code for IBM i API.
 - `host/idbg.c`: one program, four entry points (main, debug session handler, program-stop handler, service entry point handler), told apart by `argc`. It includes the other files of `host/` (`HOST_FILES` in `src/shared/hostProgram.ts`), so they stay one module. The entry points share static variables, so the program needs its named activation group.

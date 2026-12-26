@@ -5,6 +5,8 @@
 #define U_LF       0x0A
 #define U_CR       0x0D
 #define U_PERCENT  0x25
+#define U_BLANK    0x20
+#define U_AT       0x40
 
 #define MAX_FIELDS     8
 #define MAX_FIELD      2048
@@ -21,15 +23,21 @@
 #define MAX_STOP_LINES 3
 #define WATCH_LENGTH   128      /* IBM i can't watch more bytes */
 #define MAX_EXPRESSION 512
-#define MAX_VALUE      65535    /* longest value that is read, and longest expression */
+#define MAX_VALUE      65535    /* longest value that is read */
+#define MAX_COMMAND    8000     /* longest expression. A little more damages the debugger of IBM i, see docs/protocol.md */
 #define VALUE_PART     2048     /* bytes of a value in one line */
 #define EVAL_LENGTH    1024     /* EVAL returns only this much of a character variable */
+#define UNICODE_LENGTH 512      /* the same for UCS-2, or one more */
 
 /* Classes of variables, as returned by ATTR and EVAL */
 #define CLASS_POINTER  10
 #define CLASS_STRUCT   13
 #define CLASS_ARRAY    14
 #define CLASS_FIXED    30       /* character variable with a fixed length */
+#define CLASS_UNICODE  31       /* UCS-2, only in the result of EVAL */
+#define CCSID_HEX      65535    /* never converted */
+#define CCSID_UTF8     1208
+#define CLASS_VARYING  42       /* character variable with a varying length, only in the result of ATTR */
 
 /* Statement types of a statement view */
 #define STMT_PROC_ENTRY 2
@@ -191,6 +199,9 @@ static int       g_caught = 0;            /* a job was caught, let all others ru
 
 static iconv_t   g_to_utf8;
 static iconv_t   g_from_utf8;
+static iconv_t   g_from_ccsid;      /* from the CCSID of the last variable that had an own one to UTF-8 */
+static int       g_ccsid = 0;       /* this CCSID, 0 = none */
+static int       g_ccsid_ascii;     /* is a blank 0x20 in it? */
 
 /* First parts of a long expression, for the next EVAL. Length -1 = one of them is missing */
 static char     *g_expression = NULL;

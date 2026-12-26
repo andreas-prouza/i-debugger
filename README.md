@@ -8,7 +8,7 @@ It uses the SSH connection of [Code for IBM i](https://marketplace.visualstudio.
 
 ![A program stopped at a breakpoint, with its variables, watched values and the call stack](images/screenshots/debug.png)
 
-> **Status: preview.** Tried on IBM i 7.5 with ILE programs in RPG, CL, COBOL, C and C++. Not tried yet: other releases and programs with embedded SQL. Use it on a development system, not in production. Please report what doesn't work as an [issue](https://github.com/andreas-prouza/i-debugger/issues).
+> **Status: preview.** Tried on IBM i 7.5 with ILE programs in RPG, CL, COBOL, C and C++, also with embedded SQL in RPG, and with SQL procedures, functions and triggers. Not tried yet: other releases. Use it on a development system, not in production. Please report what doesn't work as an [issue](https://github.com/andreas-prouza/i-debugger/issues).
 
 ## Set up
 
@@ -70,10 +70,11 @@ Or use `launch.json`:
 - Set breakpoints in the source member, in the IFS file or in a local copy of the source. The debugger finds the debug view by path, then by module name.
 - If the program stops in a source without breakpoints, the debugger looks for the file in the open folders: an IFS file by its name, a member by its name and source file (`qrpglesrc/orders.rpgle`). Folders that start with a dot are skipped. If no file or several files match equally well, it shows the source of IBM i.
 - The local file must be the version that was compiled, otherwise the lines don't match.
-- The *Variables* view shows the variables of the procedure and the global ones. Double-click a value to change it. Data structures and arrays can be expanded.
+- The *Variables* view shows the variables of the procedure and the global ones. Double-click a value to change it. Data structures and arrays can be expanded, also in *Watch* and in the *Debug Console*.
 - To stop when a variable changes, right-click it in the *Variables* view and choose *Break on Value Change*. See [Watches](#watches).
 - Hover over a variable, add it to *Watch*, or type it in the *Debug Console*. `COUNT = 5` in the console changes the value.
 - Character variables are shown with up to 65535 characters. If a value is longer or can't be read completely, it is marked and can't be edited in the *Variables* view. Change a part of it in the *Debug Console*, for example `%SUBSTR(NAME 1 3) = 'ABC'`.
+- IBM i accepts up to 8000 characters for an assignment, including the name of the variable. A longer one is refused with a message.
 - Click an entry of the *Call Stack* to see the variables of that caller. Grey entries have no debug data.
 - *Step Out* runs until the caller continues. It also stops there at a breakpoint whose condition is not met. If no caller has debug data, it shows an error: use *Continue*.
 - Breakpoints can have a condition, for example `COUNT = 5 AND NAME = 'ABC'` (right-click the breakpoint). In C and C++, `=`, `<>`, `AND` and `OR` work like `==`, `!=`, `&&` and `||`.
@@ -107,6 +108,24 @@ To see another one, run *i-debugger: Switch Debug View* while the program is sto
 
 - *Globals* has the variables that are defined in the source of the module, not those from its headers. You can use all others in *Watch* and the *Debug Console*.
 - Pointers can be expanded to see what they point to. A `char` array or pointer is shown as text.
+
+### Pointers
+
+- A pointer is shown with its address, or with `NULL` if it is not set.
+- In RPG, a variable that is `BASED` on a pointer shows what the pointer points to. If the pointer is not set, its value is `NULL`, too. `P = %ADDR(NAME)` in the *Debug Console* changes a pointer.
+
+### SQL
+
+**Embedded SQL in RPG:** compile with `CRTSQLRPGI ... DBGVIEW(*SOURCE)`. A `SQLTYPE(CLOB:n)` variable is a data structure with the fields `_LEN` and `_DATA`.
+
+**SQL procedures, functions and triggers:** create them with `SET OPTION DBGVIEW = *SOURCE`, and debug the program or service program that IBM i creates.
+
+- *Locals* has the parameters and variables of the SQL source. Everything else in the generated C program is under *SQL Internals*.
+- Use the names of the SQL source in *Watch*, in the *Debug Console* and in conditions, for example `V_COUNT = 5`. If several blocks have a variable with the same name, put the name of the block in front of it: `INNER1.V_COUNT`. *Locals* shows these names.
+- Numbers can be changed. Enter `NULL` to set a variable to `NULL`. Texts can't be changed.
+- The condition of a breakpoint can only compare numbers. A watch can compare texts, too.
+- The condition of a service entry point isn't checked, because the parameters have no values yet at the first line.
+- A LOB locator, also a `CLOB` variable, only shows a number, not the text.
 
 ### Threads
 

@@ -20,7 +20,7 @@ The extension starts `system -bs "CALL PGM(IDEBUGGER/IDBG) PARM('IDEBUGGER')"` o
 | `MAP` | view, line, other view of the same module | line of the other view, 0 = it doesn't show this position |
 | `BREAK` | view, line, condition (optional, for example `COUNT = 5`) | line the breakpoint really is on, its line in the statement view |
 | `CLEAR` | view, line | line, line in the statement view |
-| `EVAL` | expression, view and line (optional: the scope, for example a caller), thread (optional) | data lines: name, value, state, see [Long values](#long-values) |
+| `EVAL` | expression, view and line (optional: the scope, for example a caller), thread (optional) | data lines: name, value, state, CCSID, size, see [Long values](#long-values) and [CCSID of a text](#ccsid-of-a-text) |
 | `PART` | first part of an expression that is too long for one field. The next `EVAL` puts all parts in front of its own expression | |
 | `WATCH` | variable, view and line (the scope), thread (empty for a global variable), local variable (0/1) | number of the watch, watched bytes, size of the variable |
 | `UNWATCH` | number of the watch. After an error, `IDBG` ignores this watch | |
@@ -127,19 +127,52 @@ A long value has several data lines with the same name. The state is `MORE` in a
 | State | |
 |---|---|
 | empty | The value is complete |
+| `NULL` | There is no value, because it is behind a pointer that is not set |
 | `CUT` | Only the start of the value is known. The extension doesn't assign it to the variable and doesn't compare it in a condition |
+
+An expression can have up to 8000 bytes, all parts together. `IDBG` refuses longer ones, because they damage the debugger of IBM i: a text of 8010 characters works. With 8015 to 8030, the value is assigned, but every `EVAL` after it fails with CPF7E2E until the end of the session. From 8040 on, the assignment fails, too. This is the same in RPG, COBOL and CL. Only the text counts, not blanks in the command.
 
 What the system does (seen on 7.5, partly documented):
 
-- `EVAL` returns at most 1024 characters of a character variable. `IDBG` then asks `ATTR` for its size (in bits) and reads it again with `EVAL name :C size`.
+- `EVAL` returns at most 1024 characters of a character variable, and 513 of a `UCS2` variable. `IDBG` then asks `ATTR` for its size (in bits) and reads it again, with `EVAL name :C size` or, for `UCS2`, with `EVAL name :U size`.
 - More than 65535 is an error (CPF7E5B). A length that is too large returns what is behind the variable in storage.
 - `:C` returns the storage. If the length is varying, that is the current length in 2 or 4 binary bytes, the value, and then old data.
 - Without `:C`, a value with a varying length is padded to its size or to 1024 characters.
-- `ATTR` has the class 30 for a fixed length.
+- `ATTR` has the class 30 for a fixed length and 42 for a varying one. The size of a varying one includes the bytes of its length.
+- Nothing tells whether the length has 2 or 4 bytes. `IDBG` takes the one that fits to the text of the first `EVAL`. If both fit, the state is `CUT`.
+- The type record of `EVAL` has the class 31 for `UCS2`. For a varying length, `IDBG` reads its length with `:X 4`. If the value is longer than what `EVAL` has returned, the state is `CUT`.
 - An empty text, `NAME = ''`, is an error (CPF7E15).
 - After an assignment, the name in the result is the whole expression, `NAME = 'ABC'`.
 
 `IDBG` only uses the second value if it starts with the first one.
+
+## CCSID of a text
+
+`IDBG` converts every text to UTF-8. If a variable has an own CCSID in which a blank is 0x20, its last data line also has this CCSID and the size of the variable in bytes, 0 = varying length. The extension needs both to assign a value.
+
+What the system does (seen on 7.5, not documented):
+
+- `EVAL` returns the bytes of the variable. The type record has their CCSID, 0 = that of the job, 65535 = `CCSID(*HEX)`.
+- For the fields of a data structure and a whole array, the CCSID is always 0. `IDBG` reads such a field alone to get it.
+- A varying length is filled with 0x40 up to the size of the variable, in every CCSID.
+- `NAME = 'abc'` converts the text, but fills the rest of a fixed length with 0x40. That is an `@` in UTF-8, so the extension assigns all bytes of the variable.
+- `NAME = X'C3BC'` assigns bytes. If the length is varying, they overwrite the length, too. So the extension assigns a text with the right length first, and then `%SUBSTR(NAME 1 2) = X'C3BC'`.
+
+## Pointers that are not set
+
+What the system does (seen on 7.5, not documented):
+
+- A single variable that is based on such a pointer is an error: CPF8E17, or CPF8E1E for the elements of an array after the first one.
+- A whole data structure or array is no error, but all values are full of `*`. If a value only has asterisks, `IDBG` reads it alone to find out.
+
+## Variables of SQL routines
+
+IBM i makes a C program from the source of a procedure, function or trigger. The host program doesn't know about that; the extension does it all ([sqlRoutine.ts](../src/shared/sqlRoutine.ts)).
+
+- Every block is a structure with a pointer: `SQLP_L2` and `SQLP_L2_x` for the first `BEGIN`, the label of a block, the name of a `FOR` loop, or the name of the routine for its parameters.
+- The next member after a variable is its indicator, `SQLP_I5`. A negative number means `NULL`.
+- A text with a varying length has the members `LEN` and `DAT`.
+- `VARS` only works while the program is stopped. The conditions of breakpoints are needed before, so the extension takes the declarations from the listing view, which always exists.
 
 ## Variables of C and C++
 
