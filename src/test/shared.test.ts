@@ -5,7 +5,7 @@ import { HOST_FILES, HOST_VERSION, host_state, host_state_sql, install_commands 
 import { breakpoint_changes, merge_profiles, read_profiles, saved_configuration } from "../shared/profiles";
 import { check_condition, compare, debugger_condition, is_text, literal_value, parse_condition } from "../shared/condition";
 import { global_names } from "../shared/cSource";
-import { base_name, debug_name, element_name, field_labels, parse_variable, quote, structure_path, tree_level } from "../shared/variables";
+import { base_name, debug_name, element_name, field_labels, parse_variable, quote, structure_path, tree_level, expression_parts, join_values, whole_value } from "../shared/variables";
 import { test } from "node:test";
 import { find_job_name, host_command, job_name, qualified_name } from "../shared/names";
 import { to_active_jobs } from "../shared/jobs";
@@ -262,4 +262,20 @@ test("debug profiles", () => {
   assert.equal(merge_profiles(undefined, undefined).size, 0);
   assert.deepEqual(saved_configuration({ type: "i-debugger", name: "n", request: "attach", job: "123456/A/B", program: "L/P", __sessionId: "x", watch: [], profile: "p" }),
     { request: "attach", job: "${command:pickJob}", program: "L/P" });
+});
+
+test("long values and expressions", () => {
+  assert.deepEqual(join_values([["A", "1"], ["B", "x", "MORE"], ["B", "y", "MORE"], ["B", "z", "CUT"], ["C"]]),
+    [["A", "1", ""], ["B", "xyz", "CUT"], ["C", "", ""]]);
+  assert.equal(whole_value("A", [["A", "1", ""]]), "1");
+  assert.throws(() => whole_value("B", [["B", "xyz", "CUT"]]), /B is too long/);
+  assert.throws(() => whole_value("DS", [["A", "1"], ["B", "2"]]), /more than one value/);
+
+  assert.deepEqual(expression_parts("COUNT"), ["COUNT"]);
+  assert.deepEqual(expression_parts(""), [""]);
+  const text = `${"x".repeat(499)}😀\n${"€".repeat(700)}`;
+  const parts = expression_parts(text);
+  assert.equal(parts.join(""), text);
+  assert.equal(parts[0].endsWith("😀"), true);
+  assert.ok(parts.every(part => Buffer.byteLength(part) <= 2000));
 });

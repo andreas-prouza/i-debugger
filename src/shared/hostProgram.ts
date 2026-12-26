@@ -3,7 +3,7 @@
 import { object_name, sh_quote } from "./names";
 
 /** Must be the HOST_VERSION of host/idbg.c */
-export const HOST_VERSION = "0.3.0";
+export const HOST_VERSION = "0.4.0";
 
 /** What is needed to build it. idbg.c includes the other sources. */
 export const HOST_FILES = ["idbg.c", "state.h", "text.c", "views.c", "breaks.c", "session.c", "commands.c", "variables.c", "run.c", "entries.c", "build.sh"];

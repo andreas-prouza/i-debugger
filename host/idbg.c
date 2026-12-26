@@ -34,7 +34,7 @@
 #include <qtedmpv.h>
 
 /* The extension installs the host program again if the version is not the one it needs */
-#define HOST_VERSION   "0.3.0"
+#define HOST_VERSION   "0.4.0"
 #define PROGRAM_NAME   "IDBG"
 
 /* The parts are included, so that they stay one module: they share static variables */
@@ -73,6 +73,7 @@ static void process_line(const char *utf8, int len)
   char  raw[MAX_FIELD];
   int   field = 0;
   int   n = 0;
+  int   too_long = len >= MAX_LINE;
   int   i;
   int   id;
 
@@ -83,7 +84,9 @@ static void process_line(const char *utf8, int len)
       f[field][written] = '\0';
       field++;
       n = 0;
-    } else if (n < MAX_FIELD) {
+    } else if (n >= MAX_FIELD - 1) {
+      too_long = 1;
+    } else {
       int c = (unsigned char) utf8[i];
       if (c == U_PERCENT && i + 2 < len) {
         int high = utf8[i + 1];
@@ -100,7 +103,13 @@ static void process_line(const char *utf8, int len)
     return;
 
   id = atoi(f[0]);
-  if (strcmp(f[1], "HELLO") == 0)
+  if (too_long) {                   /* never run a command that is cut off */
+    if (strcmp(f[1], "PART") == 0)
+      g_expression_len = -1;
+    else if (strcmp(f[1], "EVAL") == 0)
+      g_expression_len = 0;
+    send_error(id, "", "The command is too long");
+  } else if (strcmp(f[1], "HELLO") == 0)
     cmd_hello(id);
   else if (strcmp(f[1], "ATTACH") == 0)
     cmd_attach(id, f);
@@ -110,10 +119,14 @@ static void process_line(const char *utf8, int len)
     cmd_files(id, f);
   else if (strcmp(f[1], "SOURCE") == 0)
     cmd_source(id, f);
+  else if (strcmp(f[1], "MAP") == 0)
+    cmd_map(id, f);
   else if (strcmp(f[1], "BREAK") == 0)
     cmd_breakpoint(id, f, 1);
   else if (strcmp(f[1], "CLEAR") == 0)
     cmd_breakpoint(id, f, 0);
+  else if (strcmp(f[1], "PART") == 0)
+    cmd_part(id, f);
   else if (strcmp(f[1], "EVAL") == 0)
     cmd_eval(id, f);
   else if (strcmp(f[1], "STEP") == 0)

@@ -1,5 +1,5 @@
 import { check_condition, Condition, parse_condition } from "../shared/condition";
-import { base_name } from "../shared/variables";
+import { base_name, whole_value } from "../shared/variables";
 import { Frame, SessionContext } from "./sessionTypes";
 import { Variables } from "./Variables";
 
@@ -110,9 +110,7 @@ export class Watches {
     try {
       return await check_condition(watch.condition, async operand => {
         const { data } = await this.variables.eval(operand, frame).catch(() => this.variables.eval(operand));
-        if (data.length !== 1)
-          throw new Error(`${operand} has more than one value`);
-        return data[0][1] ?? "";
+        return whole_value(operand, data);
       });
     } catch (error) {
       // Rather stop once too often

@@ -45,6 +45,7 @@ static const char *C_SOURCE[] = {
 };
 #define SOURCE_LINE(i) (getenv("FAKE_C") ? C_SOURCE[i] : SOURCE[i])
 #define LINES 16
+#define PART_LINES 12
 #define STATEMENTS 8
 #define MAIN_STATEMENTS 6
 static const int LINE_OF[STATEMENTS + 1] = { 0, 6, 7, 9, 10, 11, 12, 15, 16 };
@@ -259,34 +260,39 @@ static void view_entry(char *b, int i, const char *type, const char *desc, int n
   pad(p, "ORDERS", 10); pad(p + 10, type, 10); memcpy(p + 20, compiler_id(), 20); pad(p + 40, "*MAIN", 10);
   pad(p + 50, "1261224120000", 13); pad(p + 63, desc, 50); memset(p + 113, 0, 3); put_int_at(p, 116, no); put_int_at(p, 120, 3);
 }
+/* FAKE_VIEWS: one more source view */
+#define VIEWS (getenv("FAKE_VIEWS") ? 4 : 3)
 void QteRetrieveModuleViews(void *b, int *size, char *fmt, char *pgm, char *type, char *module, char *lib, void *e) {
   (void) module; NEED_DEBUG(e)
   if (memcmp(type, "*PGM      ", 10)) { fail(e, "CPF9549"); return; }
   if (memcmp(fmt, "VEWL0100", 8) != 0 || memcmp(pgm, "ORDERS    TESTLIB   ", 20) != 0) { fail(e, "CPF9549"); return; }
-  put_int_at(b, 4, 12 + 3 * 124); pad(lib, "TESTLIB", 10);
-  if (*size < 12 + 3 * 124) return;
-  put_int_at(b, 0, *size); put_int_at(b, 8, 3);
+  put_int_at(b, 4, 12 + VIEWS * 124); pad(lib, "TESTLIB", 10);
+  if (*size < 12 + VIEWS * 124) return;
+  put_int_at(b, 0, *size); put_int_at(b, 8, VIEWS);
   view_entry(b, 0, "*STATEMENT", "Statement view", 1);
-  view_entry(b, 1, "*TEXT", "SOURCE FILE", 2);
-  view_entry(b, 2, "*LISTING", "LISTING VIEW", 3);
+  /* FAKE_LISTING_FIRST: as RPG on a real system */
+  view_entry(b, getenv("FAKE_LISTING_FIRST") ? 2 : 1, "*TEXT", "SOURCE FILE", 2);
+  view_entry(b, getenv("FAKE_LISTING_FIRST") ? 1 : 2, "*LISTING", "LISTING VIEW", 3);
+  if (VIEWS > 3) view_entry(b, 3, "*TEXT", "MAIN/PART", 4);
 }
-/* View IDs: 101 statement, 102 text, 103 listing (one line more at the top) */
+/* View IDs: 101 statement, 102 text, 103 listing (one line more at the top), 104 text without the procedure ADD */
 void QteRegisterDebugView(int *id, int *lines, char *lib, char *ts, char *pgm, char *type, char *module, int *no, void *e) {
   (void) ts; (void) type; (void) module; NEED_DEBUG(e)
   if (memcmp(pgm, "ORDERS    TESTLIB   ", 20) != 0) { fail(e, "CPF9549"); return; }
-  *id = *no == -1 ? 101 : 100 + *no; *lines = *id == 101 ? STATEMENTS : *id == 102 ? LINES : LINES + 1; pad(lib, "TESTLIB", 10);
+  *id = *no == -1 ? 101 : 100 + *no; *lines = *id == 101 ? STATEMENTS : *id == 102 ? LINES : *id == 104 ? PART_LINES : LINES + 1; pad(lib, "TESTLIB", 10);
 }
 static int to_statement(int id, int line) { int s; if (id == 101) return line; if (id == 103) line--; for (s = 1; s <= STATEMENTS; s++) if (LINE_OF[s] == line) return s; return 0; }
 void QteMapViewPosition(void *b, int *size, int *from, int *line, int *col, int *to, void *e) {
   int s = to_statement(*from, *line); (void) size; (void) col; NEED_DEBUG(e)
+  if (*to == 104 && s > MAIN_STATEMENTS) s = 0;
   put_int_at(b, 8, s ? 1 : 0);
-  if (s) { put_int_at(b, 12, *to == 101 ? s : *to == 102 ? LINE_OF[s] : LINE_OF[s] + 1); put_int_at(b, 16, 1); }
+  if (s) { put_int_at(b, 12, *to == 101 ? s : *to == 102 || *to == 104 ? LINE_OF[s] : LINE_OF[s] + 1); put_int_at(b, 16, 1); }
 }
 void QteRetrieveViewText(void *b, int *size, int *id, int *start, int *count, int *width, void *e) {
-  int i, n = 0, off = *id == 102 ? 12 : 0, max = *id == 102 ? LINES : LINES + 1; NEED_DEBUG(e)
+  int i, n = 0, off = *id == 103 ? 0 : 12, max = *id == 102 ? LINES : *id == 104 ? PART_LINES : LINES + 1; NEED_DEBUG(e)
   if (*count > 5) *count = 5;                 /* return less than requested */
   for (i = *start; i <= max && n < *count && 16 + (n + 1) * *width <= *size; i++, n++) {
-    char *p = (char *) b + 16 + n * *width; const char *t = *id == 102 ? SOURCE_LINE(i - 1) : i == 1 ? "Listing" : SOURCE_LINE(i - 2);
+    char *p = (char *) b + 16 + n * *width; const char *t = *id != 103 ? SOURCE_LINE(i - 1) : i == 1 ? "Listing" : SOURCE_LINE(i - 2);
     memset(p, ' ', *width); memcpy(p + off, t, strlen(t));
   }
   put_int_at(b, 8, n); put_int_at(b, 12, *width);
@@ -295,7 +301,7 @@ void QteRetrieveViewText(void *b, int *size, int *id, int *start, int *count, in
 void QteRetrieveViewFile(void *t, int *tsize, void *f, int *fsize, char *fmt, int *id, void *e) {
   static const int seg[3][3] = { { 0, 1, 3 }, { 1, 1, 2 }, { 0, 4, 11 } };
   const char *ifs = "/home/dev/orders/includes/consts.rpgleinc"; int i, nl = (int) strlen(ifs); (void) fmt; NEED_DEBUG(e)
-  if (*id != 102) { fail(e, "CPF9542"); return; }
+  if (*id != 102 && *id != 104) { fail(e, "CPF9542"); return; }
   put_int_at(t, 4, 12 + 36); put_int_at(f, 4, 12 + 64 + 30 + nl);
   if (*tsize < 48 || *fsize < 106 + nl) return;
   put_int_at(t, 8, 3); for (i = 0; i < 3; i++) { put_int_at(t, 12 + i * 12, seg[i][0]); put_int_at(t, 16 + i * 12, seg[i][1]); put_int_at(t, 20 + i * 12, seg[i][2]); }
@@ -434,12 +440,44 @@ static int add_class(char *b, int n, int *str, const char *name, const char *val
   int r = 12 + n * 12;
   put_type(b, r, 6); put_int_at(b, r + 4, 4);
   put_type(b, r + 12, 7); put_int_at(b, r + 16, *str); put_int_at(b, r + 20, (int) strlen(name)); strcpy(b + *str, name); *str += (int) strlen(name) + 1;
-  put_type(b, r + 24, 8); put_int_at(b, r + 28, *str); put_int_at(b, r + 32, 30); snprintf(b + *str, 31, "%-30s", value); *str += 31;
+  put_type(b, r + 24, 8); put_int_at(b, r + 28, *str); put_int_at(b, r + 32, strlen(value) > 30 ? (int) strlen(value) : 30); sprintf(b + *str, "%-30s", value); *str += (strlen(value) > 30 ? (int) strlen(value) : 30) + 1;
   put_type(b, r + 36, 9); put_int_at(b, r + 40, 0); b[r + 40] = (char) class;
   return n + 4;
 }
 static int add_value(char *b, int n, int *str, const char *name, const char *value) { return add_class(b, n, str, name, value, 7); }
 static int add_record(char *b, int n, int type, int a, int c) { put_type(b, 12 + n * 12, type); put_int_at(b, 16 + n * 12, a); put_int_at(b, 20 + n * 12, c); return n + 1; }
+/*
+ * FAKE_LONG: NAME has 3000 bytes, and EVAL returns 1024 of them without a length. CUT: a length is an error.
+ * VARYING, VARYING4: 1500 bytes belong to the value, or what was assigned. With a length, EVAL returns the
+ * storage: the current length in 2 or 4 bytes, the value and old data.
+ */
+#define LONG_BYTES 3000
+static int long_length = 1500;
+static char *long_value(void) {
+  static char v[LONG_BYTES + 1]; int i;
+  if (!v[0]) { for (i = 0; i < LONG_BYTES; i++) v[i] = (char) ('a' + i % 26); memcpy(v + 2047, "\xC3\xBC", 2); }
+  return v;
+}
+static int evaluate_long(char *b, int n, int *str, const char *c, void *e) {
+  char filler[LONG_BYTES + 1], *value; const char *kind = getenv("FAKE_LONG"), *name = strncmp(c, "NAME = ", 7) ? "NAME" : c;
+  int length = 1024, varying = strncmp(kind, "VARYING", 7) ? 0 : kind[7] ? 4 : 2, l, with_length;
+  if (!strncasecmp(c, "name = '", 8)) {
+    /* An empty text is an error, as on a real system */
+    l = (int) strlen(c + 8); if (l < 2 || c[8 + l - 1] != '\'') { fail(e, "CPF7E15"); return 0; }
+    long_length = l - 1; if (varying) memcpy(long_value(), c + 8, l - 1);
+    else { pad(long_value(), c + 8, LONG_BYTES); if (l <= LONG_BYTES) long_value()[l - 1] = ' '; }
+  }
+  with_length = sscanf(c + 4, " :C %d", &length) == 1;
+  if (with_length && !strcmp(kind, "CUT")) { fail(e, "CPF7E15"); return 0; }
+  memset(filler, '.', length); filler[length] = 0; value = b + *str + strlen(name) + 1;
+  n = add_value(b, n, str, name, filler);
+  if (!varying) memcpy(value, long_value(), length);
+  else if (with_length) {
+    memset(value, 0, varying); value[varying - 2] = (char) (long_length / 256); value[varying - 1] = (char) (long_length % 256);
+    memcpy(value + varying, long_value(), length - varying);
+  } else { memset(value, ' ', length); memcpy(value, long_value(), long_length < length ? long_length : length); }
+  return n;
+}
 /* Attributes of a variable: class, size in bits, bounds, class of the elements */
 static int attributes(char *b, const char *name) {
   static const struct { const char *name; int class, bits, dimensions, high[2], element; } LIST[] = {
@@ -450,6 +488,7 @@ static int attributes(char *b, const char *name) {
   int i, d, n = 0;
   if (!getenv("FAKE_C")) {
     if (!strcasecmp(name, "count") || !strcasecmp(name, "extra")) return add_record(b, 0, 12, 7, 32);
+    if (!strcasecmp(name, "name") && getenv("FAKE_LONG")) return add_record(b, 0, 12, strncmp(getenv("FAKE_LONG"), "VARYING", 7) ? 30 : 99, LONG_BYTES * 8);
     if (!strcasecmp(name, "name")) return add_record(b, 0, 12, 30, 160);
     if (strcasecmp(name, "tab")) return 0;
     add_record(b, 0, 12, 14, 8000); add_record(b, 1, 14, 1, 0); add_record(b, 2, 15, 1, 250); return add_record(b, 3, 12, 7, 32);
@@ -459,7 +498,7 @@ static int attributes(char *b, const char *name) {
     n = add_record(b, n, 12, LIST[i].class, LIST[i].bits);
     if (LIST[i].dimensions) {
       n = add_record(b, n, 14, LIST[i].dimensions, 0);
-      for (d = 0; d < LIST[i].dimensions; d++) n = add_record(b, n, 15, 0, LIST[i].high[d]);
+      for (d = 0; d < LIST[i].dimensions; d++) n = add_record(b, n, 15, 0, !strcmp(name, "name") && getenv("FAKE_LONG") ? LONG_BYTES - 1 : LIST[i].high[d]);
       n = add_record(b, n, 12, LIST[i].element, 0);
     }
   }
@@ -483,6 +522,11 @@ static int evaluate_c(char *b, int n, int *str, const char *c, int line, void *e
   if (!strcmp(c, "count")) { sprintf(v, "%d", count_value); return add_value(b, n, str, "count", v); }
   if (!strcmp(c, "ds")) { n = add_value(b, n, str, "ds.a", "1"); return add_class(b, n, str, "ds.b", ADDRESS, 10); }
   if (!strcmp(c, "name")) return add_class(b, n, str, "name", ADDRESS, 10);
+  if (!strncmp(c, "*name :s ", 9) && getenv("FAKE_LONG")) {
+    static char text[LONG_BYTES + 1]; i = atoi(c + 9);
+    if (i > 1024 && !strcmp(getenv("FAKE_LONG"), "CUT")) { fail(e, "CPF7E15"); return 0; }
+    sprintf(text, "%.*s", i, long_value()); return add_class(b, n, str, c, text, 16);
+  }
   if (!strncmp(c, "*name :s ", 9)) return add_class(b, n, str, c, name_value, 16);
   if (line >= 13) {
     if (!strcmp(c, "extra")) return add_value(b, n, str, "extra", "1");
@@ -520,7 +564,7 @@ static int command_position(char *b, int id, int type, int line, void *e) {
   return s;
 }
 void QteSubmitDebugCommand(void *rb, int *size, int *id, char *cmd, int *len, char *compiler, void *e) {
-  char c[3000], v[64], n2[64]; char *b = rb; int line = 0, skip = 0, n = 0, str = 12 + 12 * 12 * 12, from, to, i, s; NEED_DEBUG(e)
+  char c[9000], v[64], n2[64]; char *b = rb; int line = 0, skip = 0, n = 0, str = 12 + 12 * 12 * 12, from, to, i, s; NEED_DEBUG(e)
   if (memcmp(compiler, compiler_id(), 20)) { fail(e, "CPF9549"); return; }
   snprintf(c, sizeof(c), "%.*s", *len, cmd);
   put_int_at(b, 4, *size);
@@ -562,13 +606,14 @@ void QteSubmitDebugCommand(void *rb, int *size, int *id, char *cmd, int *len, ch
   if (current_thread == 2 && line < 13) { fail(e, "CPF8E25"); return; }
   put_type(b, 12, 10); put_int_at(b, 16, line); n = 1;    /* record of QUAL */
   if (getenv("FAKE_C") && !strncmp(c, "EVAL ", 5)) { put_int_at(b, 8, evaluate_c(b, n, &str, c + 5, line, e)); return; }
+  if (getenv("FAKE_LONG") && !strncasecmp(c, "EVAL name", 9)) { put_int_at(b, 8, evaluate_long(b, n, &str, c + 5, e)); return; }
   if (!strncasecmp(c, "EVAL count = ", 13)) count_value = atoi(c + 13);
   else if (!strncasecmp(c, "EVAL name = ", 12)) {
     if (c[12] != '\'') { fail(e, "CPF7E12"); return; }
     snprintf(name_value, 21, "%s", c + 13); name_value[strcspn(name_value, "'")] = 0;
   }
-  if (!strncasecmp(c, "EVAL count", 10)) { sprintf(v, "%d", count_value); n = add_value(b, n, &str, "COUNT", v); }
-  else if (!strncasecmp(c, "EVAL name", 9)) { sprintf(v, "%-20s", name_value); n = add_value(b, n, &str, "NAME", v); }
+  if (!strncasecmp(c, "EVAL count", 10)) { sprintf(v, "%d", count_value); n = add_value(b, n, &str, strchr(c, '=') ? c + 5 : "COUNT", v); }
+  else if (!strncasecmp(c, "EVAL name", 9)) { sprintf(v, "%-20s", name_value); n = add_value(b, n, &str, strchr(c, '=') ? c + 5 : "NAME", v); }
   else if (!strcasecmp(c, "EVAL ds.a")) n = add_value(b, n, &str, "DS.A", "1");
   else if (!strcasecmp(c, "EVAL ds.sub.b")) n = add_value(b, n, &str, "DS.SUB.B", "x\ty");
   else if (!strcasecmp(c, "EVAL ds")) { n = add_value(b, n, &str, "DS.A", "1"); n = add_value(b, n, &str, "DS.SUB.B", "x\ty"); }

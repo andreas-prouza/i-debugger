@@ -3,6 +3,7 @@ import { DapMessage, DebugSession } from "./extension/DebugSession";
 import { get_current_user, IBMiEnvironment, list_active_jobs } from "./extension/IBMi";
 import { ensure_host } from "./extension/installHost";
 import { pick_job } from "./extension/pickJob";
+import { switch_debug_view } from "./extension/pickView";
 import { all_profiles, delete_profile, pick_profile, profile_configuration, ProfileView, restore_breakpoints, save_profile } from "./extension/profiles";
 import { object_name, qualified_name } from "./shared/names";
 
@@ -152,6 +153,7 @@ export function activate(context: vscode.ExtensionContext): void {
     vscode.commands.registerCommand("i-debugger.saveProfile", () => save_profile(context, last_configuration, last_session?.watched_expressions ?? [])),
     vscode.commands.registerCommand("i-debugger.deleteProfile", (element: unknown) => delete_profile(selected_name(element))),
     vscode.commands.registerCommand("i-debugger.installHost", () => ensure_host(context, output, true)),
+    vscode.commands.registerCommand("i-debugger.switchView", () => switch_debug_view(DEBUG_TYPE)),
     // For launch.json: "job": "${command:pickJob}"
     vscode.commands.registerCommand("i-debugger.pickJob", () => pick_job(list_active_jobs)),
   );

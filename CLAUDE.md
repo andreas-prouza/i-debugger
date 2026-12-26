@@ -15,6 +15,7 @@ npm run package:vsix
 
 - `src/shared/`: pure code, no `vscode`, no I/O.
 - `src/extension/DebugSession.ts`: debug adapter (DAP). `Variables.ts` has the *Variables* view, `Watches.ts` the watches; both use the session through `SessionContext`. None of them may import `vscode`; everything outside comes through `SessionEnvironment`.
+- Debug views: `Frame.view` and `Frame.line` are always the position of the host program, also for variables. Only `shown_position` in `DebugSession.ts` converts it to the view the user has chosen.
 - `src/extension/HostClient.ts`: requests, answers and events of the host program.
 - `src/extension/IBMi.ts`: the only file that uses the Code for IBM i API.
 - `host/idbg.c`: one program, four entry points (main, debug session handler, program-stop handler, service entry point handler), told apart by `argc`. It includes the other files of `host/` (`HOST_FILES` in `src/shared/hostProgram.ts`), so they stay one module. The entry points share static variables, so the program needs its named activation group.
@@ -31,3 +32,10 @@ npm run package:vsix
 - Names that go into CL or shell commands pass the checks in `src/shared/names.ts`.
 - No runtime npm packages.
 - User-visible changes go into [CHANGELOG.md](CHANGELOG.md) under `[Unreleased]`.
+
+
+## Documentation
+
+- Update, delete, create or restructure documentation
+- Possible new features put into `docs/possible-features.md`
+- Possible or founded bugs document in `docs/open-bugs`. Remove them from there when they got fixed

@@ -17,9 +17,11 @@ The extension starts `system -bs "CALL PGM(IDEBUGGER/IDBG) PARM('IDEBUGGER')"` o
 | `VIEWS` | | one data line per view: index, program, library, type, module, view type, description, language as a file extension (`rpgle`, `clle`, ..., empty = unknown) |
 | `FILES` | view | one data line per segment: file index, file, first line, number of lines |
 | `SOURCE` | view | one data line per source line |
-| `BREAK` | view, line, condition (optional, for example `COUNT = 5`) | line the breakpoint really is on |
-| `CLEAR` | view, line | line |
-| `EVAL` | expression, view and line (optional: the scope, for example a caller), thread (optional) | one data line per value: name, value |
+| `MAP` | view, line, other view of the same module | line of the other view, 0 = it doesn't show this position |
+| `BREAK` | view, line, condition (optional, for example `COUNT = 5`) | line the breakpoint really is on, its line in the statement view |
+| `CLEAR` | view, line | line, line in the statement view |
+| `EVAL` | expression, view and line (optional: the scope, for example a caller), thread (optional) | data lines: name, value, state, see [Long values](#long-values) |
+| `PART` | first part of an expression that is too long for one field. The next `EVAL` puts all parts in front of its own expression | |
 | `WATCH` | variable, view and line (the scope), thread (empty for a global variable), local variable (0/1) | number of the watch, watched bytes, size of the variable |
 | `UNWATCH` | number of the watch. After an error, `IDBG` ignores this watch | |
 | `THREADS` | | one data line per thread: thread, initial thread (0/1), state (0 = runs, 1 = stopped, 2 = waits for the stopped one) |
@@ -37,6 +39,8 @@ The extension starts `system -bs "CALL PGM(IDEBUGGER/IDBG) PARM('IDEBUGGER')"` o
 | `SEPNEXT` | | catch one more job |
 
 A view is given by its index. `*TEXT` is the first source view.
+
+IBM i has one breakpoint per statement, not per view. If two views have a breakpoint at the same statement, `CLEAR` in one of them removes both, so the extension sets the other one again.
 
 A thread is given by its ID, 16 hex digits. Without it, the command uses the thread that has stopped.
 
@@ -113,6 +117,29 @@ What the system does (seen on 7.5, partly documented):
 - There are no conditions. The extension checks them after `STOP` and sends `SKIP` if they are not met.
 - A new call of the procedure often gets the same storage. Then the watch stays, but the first value that is set before the first line of the procedure is no stop.
 - The stop handler gets the position in another format than for a breakpoint, and the number of lines isn't set.
+
+## Long values
+
+A field of a command has up to 2047 bytes, a line up to 4095. `IDBG` refuses everything longer, it never runs a command that is cut off. A long expression, for example `NAME = '...'`, is sent as `PART`, `PART`, ..., `EVAL`.
+
+A long value has several data lines with the same name. The state is `MORE` in all but the last one. The state of the last one:
+
+| State | |
+|---|---|
+| empty | The value is complete |
+| `CUT` | Only the start of the value is known. The extension doesn't assign it to the variable and doesn't compare it in a condition |
+
+What the system does (seen on 7.5, partly documented):
+
+- `EVAL` returns at most 1024 characters of a character variable. `IDBG` then asks `ATTR` for its size (in bits) and reads it again with `EVAL name :C size`.
+- More than 65535 is an error (CPF7E5B). A length that is too large returns what is behind the variable in storage.
+- `:C` returns the storage. If the length is varying, that is the current length in 2 or 4 binary bytes, the value, and then old data.
+- Without `:C`, a value with a varying length is padded to its size or to 1024 characters.
+- `ATTR` has the class 30 for a fixed length.
+- An empty text, `NAME = ''`, is an error (CPF7E15).
+- After an assignment, the name in the result is the whole expression, `NAME = 'ABC'`.
+
+`IDBG` only uses the second value if it starts with the first one.
 
 ## Variables of C and C++
 

@@ -1,6 +1,7 @@
 import { is_c } from "../shared/condition";
 import { global_names } from "../shared/cSource";
-import { C_CHARACTER, debug_name, element_name, field_labels, is_character, parse_variable, POINTER_TYPE, quote, structure_path, tree_level, Variable } from "../shared/variables";
+import { C_CHARACTER, debug_name, element_name, expression_parts, field_labels, is_character, is_partial, join_values, parse_variable, POINTER_TYPE, quote,
+  shown_value, structure_path, tree_level, Variable } from "../shared/variables";
 import { HostAnswer, HostError } from "./HostClient";
 import { Frame, SessionContext } from "./sessionTypes";
 
@@ -24,10 +25,21 @@ interface Child {
   variablesReference: number;
   evaluateName?: string;
   indexedVariables?: number;
+  presentationHint?: { attributes: string[] };
 }
 
-/** Bytes of a text in C that are shown */
+/** What can be changed. Partial: the value that is shown is not the one of the variable, so it can't be assigned. */
+interface Target {
+  expression: string;
+  type: number;
+  is_partial: boolean;
+}
+
+/** Bytes of the text a pointer in C points to that are shown. The length of an array is known. */
 const TEXT_LENGTH = 256;
+const MAX_TEXT_LENGTH = 65535;
+/** The debugger may return only this much of a text */
+const EVAL_LENGTH = 1024;
 /** Length of the expressions in one request. The host program reads up to 2047 bytes per field. */
 const EXPRESSIONS_LENGTH = 1500;
 /** Load something once. After an error, the next one who needs it tries again. */
@@ -46,7 +58,7 @@ export class Variables {
   /** Watched variables of the debug configuration */
   watched: string[] = [];
   /** Settable: what can be changed. Names: expressions of all entries, for a watch */
-  private readonly containers = new Map<number, Container & { settable: Map<string, { expression: string, type: number }>, names: Map<string, string> }>();
+  private readonly containers = new Map<number, Container & { settable: Map<string, Target>, names: Map<string, string> }>();
   private next_container = 1;
   private readonly variable_names = new Map<string, Promise<Variable[]>>();
   private readonly global_names = new Map<number, Promise<string[]>>();
@@ -149,7 +161,7 @@ export class Variables {
     return children;
   }
 
-  private async children(container: Container & { settable: Map<string, { expression: string, type: number }> }, args: Record<string, unknown>): Promise<Child[]> {
+  private async children(container: Container & { settable: Map<string, Target> }, args: Record<string, unknown>): Promise<Child[]> {
     const { frame, settable } = container;
     const language = this.context.language(frame.view);
 
@@ -165,8 +177,7 @@ export class Variables {
         if (data.length !== 1)
           return { name: expression, value: "", evaluateName: expression,
             variablesReference: this.add_container({ kind: "element", expression, array: expression, is_watched: true, frame }) };
-        settable.set(expression, { expression, type: 0 });
-        return { name: expression, value: data[0][1] ?? "", evaluateName: expression, variablesReference: 0 };
+        return this.value_child(expression, { expression, type: 0 }, data[0], settable);
       }));
 
     if (container.kind === "globals")
@@ -197,11 +208,7 @@ export class Variables {
     if (container.kind === "element") {
       const { data } = await this.eval(container.expression, frame);
       const labels = field_labels(data.map(([name]) => name), container.array, !container.is_watched);
-      return data.map(([name, value = ""], index) => {
-        const label = labels[index];
-        settable.set(label, { expression: name, type: 0 });
-        return { name: label, value, evaluateName: name, variablesReference: 0 };
-      });
+      return data.map((entry, index) => this.value_child(labels[index], { expression: entry[0], type: 0 }, entry, settable));
     }
 
     const { variable, indexes } = container;
@@ -227,31 +234,41 @@ export class Variables {
         pointers.find(pointer => pointer.name === element(index)) ?? { ...variable, kind: "SCALAR", name: element(index) }, frame, settable)));
     }
 
-    numbers.forEach(index => settable.set(label(index), { expression: element(index), type: variable.type }));
     const range = !in_c && indexes.length === 0 && numbers.length > 1
       ? await this.eval(`${name}(${first}..${last})`, frame).then(answer => answer.data, () => []) : [];
-    return Promise.all(numbers.map(async (index, position) => ({
-      name: label(index),
-      value: range.length === numbers.length ? range[position][1] ?? "" : await this.value_of(element(index), frame),
-      evaluateName: element(index),
-      variablesReference: 0,
-    })));
+    return Promise.all(numbers.map(async (index, position) =>
+      this.value_child(label(index), { expression: element(index), type: variable.type },
+        range.length === numbers.length ? range[position] : await this.read_value(element(index), frame), settable)));
+  }
+
+  /** Entry for a value that can be changed, if it is complete */
+  private value_child(label: string, target: { expression: string, type: number }, entry: string[], settable: Map<string, Target>): Child {
+    settable.set(label, { ...target, is_partial: is_partial(entry) });
+    return { name: label, value: shown_value(entry), evaluateName: target.expression, variablesReference: 0,
+      ...is_partial(entry) && { presentationHint: { attributes: ["readOnly"] } } };
   }
 
   /** Entry for a variable. Its label doesn't have the names of the data structures around it. */
   private async variable_child(label: string, variable: Variable, frame: Frame,
-      settable: Map<string, { expression: string, type: number }>): Promise<Child> {
+      settable: Map<string, Target>): Promise<Child> {
     const language = this.context.language(frame.view);
     const evaluateName = debug_name(variable.name, language);
     /** The text that starts at an address. A pointer can point to anything, so an error is no surprise. */
-    const c_text = async (length: number) => {
+    const c_text = async (length: number, size = Infinity) => {
       const { data } = await this.eval(`*${variable.name} :s ${length}`, frame).catch(() => ({ data: [] as string[][] }));
-      return data.length === 1 ? `"${data[0][1] ?? ""}"` : undefined;
+      if (data.length !== 1)
+        return undefined;
+      const text = data[0][1] ?? "";
+      const is_cut = is_partial(data[0]) || text.length < size && (text.length >= length || text.length === EVAL_LENGTH);
+      return `"${text}"${is_cut ? " … (cut off)" : ""}`;
     };
     if (variable.kind === "ARRAY" || variable.kind === "STRUCTS") {
       const child = this.array_child(label, { kind: "array", variable, indexes: [], frame }, evaluateName);
-      if (is_c(language) && variable.type === C_CHARACTER && variable.dimensions.length === 1)
-        child.value = await c_text(Math.min(TEXT_LENGTH, variable.dimensions[0][1] + 1)) ?? child.value;
+      if (is_c(language) && variable.type === C_CHARACTER && variable.dimensions.length === 1) {
+        const size = variable.dimensions[0][1] + 1;
+        child.value = await c_text(Math.min(MAX_TEXT_LENGTH, size), size)
+          ?? (size > TEXT_LENGTH ? await c_text(TEXT_LENGTH, size) : undefined) ?? child.value;
+      }
       return child;
     }
     if (variable.kind === "POINTER") {
@@ -259,8 +276,7 @@ export class Variables {
       return { name: label, value: text ?? await this.value_of(evaluateName, frame), evaluateName,
         variablesReference: this.add_container({ kind: "target", expression: `*${variable.name}`, frame }) };
     }
-    settable.set(label, { expression: evaluateName, type: variable.type });
-    return { name: label, value: await this.value_of(evaluateName, frame), evaluateName, variablesReference: 0 };
+    return this.value_child(label, { expression: evaluateName, type: variable.type }, await this.read_value(evaluateName, frame), settable);
   }
 
   private array_child(name: string, container: Container & { kind: "array" }, evaluateName?: string): Child {
@@ -276,17 +292,28 @@ export class Variables {
     };
   }
 
-  eval(expression: string, frame?: Frame): Promise<HostAnswer> {
-    return this.context.request("EVAL", frame ? [expression, frame.view, frame.line, frame.thread] : [expression]);
+  /** Name, value and state of everything that the expression returns, see join_values */
+  async eval(expression: string, frame?: Frame): Promise<HostAnswer> {
+    const parts = expression_parts(expression);
+    const last = parts.pop() ?? "";
+    // All at once, so that no other EVAL comes in between. If a part fails, EVAL fails, too.
+    for (const part of parts)
+      this.context.request("PART", [part]).catch(error => this.context.log(`Expression: ${error}`));
+    const answer = await this.context.request("EVAL", frame ? [last, frame.view, frame.line, frame.thread] : [last]);
+    return { ...answer, data: join_values(answer.data) };
   }
 
   /** A variable that can't be read must not hide the others */
-  private async value_of(expression: string, frame: Frame): Promise<string> {
+  private async read_value(expression: string, frame: Frame): Promise<string[]> {
     try {
-      return (await this.eval(expression, frame)).data[0]?.[1] ?? "";
+      return (await this.eval(expression, frame)).data[0] ?? [expression, ""];
     } catch (error) {
-      return `(${error instanceof Error ? error.message : String(error)})`;
+      return [expression, `(${error instanceof Error ? error.message : String(error)})`];
     }
+  }
+
+  private async value_of(expression: string, frame: Frame): Promise<string> {
+    return shown_value(await this.read_value(expression, frame));
   }
 
   async set_variable(args: Record<string, unknown>): Promise<unknown> {
@@ -294,10 +321,14 @@ export class Variables {
     const target = container?.settable.get(String(args.name));
     if (!container || !target)
       throw new Error("This entry can't be changed");
+    if (target.is_partial) {
+      const example = is_c(this.context.language(container.frame.view)) ? "" : `, for example %SUBSTR(${target.expression} 1 3) = 'ABC'`;
+      throw new Error(`The value of ${target.expression} is not shown completely, so the rest would be lost. Change a part of it in the Debug Console${example}`);
+    }
     const value = String(args.value ?? "");
     const assign = async (text: string) => {
       const { data } = await this.eval(`${target.expression} = ${text}`, container.frame);
-      return { value: data[0]?.[1] ?? "" };
+      return { value: data[0] ? shown_value(data[0]) : "" };
     };
     if (is_character(target.type))
       return assign(quote(value));

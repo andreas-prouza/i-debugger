@@ -343,6 +343,35 @@ static void cmd_source(int id, char f[][MAX_FIELD])
   send_ok(id);
 }
 
+/* MAP view line view: the same position in another view of the module. Line 0 = it isn't shown there */
+static void cmd_map(int id, char f[][MAX_FIELD])
+{
+  int          from;
+  int          to;
+  int          statement = -1;
+  int          statement_line;
+  error_code_t ec;
+  line_t       line;
+
+  if (!valid_view(id, f[2], &from) || !valid_view(id, f[4], &to))
+    return;
+  if (!same_module(&g_views[from], &g_views[to])) {
+    send_error(id, "", "The views belong to different modules");
+    return;
+  }
+  if (register_view(from, &ec) == 0 && register_view(to, &ec) == 0)
+    statement = statement_view(from, &ec);
+  if (statement < 0) {
+    send_api_error(id, &ec);
+    return;
+  }
+  statement_line = map_line(from, atoi(f[3]), statement);
+  begin(&line, "R", id);
+  put(&line, "OK");
+  put_int(&line, statement_line > 0 ? map_line(statement, statement_line, to) : 0);
+  send_line(&line);
+}
+
 /* The same for a command of the client: an error is reported */
 static char *debug_command(int id, int view, const char *command, int *size)
 {
@@ -376,7 +405,8 @@ static int line_with_code(int view, int line, int statement)
 
 /*
  * BREAK view line condition / CLEAR view line
- * The answer has the line the breakpoint really is on.
+ * The answer has the line the breakpoint really is on, and its line in the statement view:
+ * breakpoints in several views can be the same one.
  */
 static void cmd_breakpoint(int id, char f[][MAX_FIELD], int add)
 {
@@ -440,5 +470,6 @@ static void cmd_breakpoint(int id, char f[][MAX_FIELD], int add)
   begin(&line, "R", id);
   put(&line, "OK");
   put_int(&line, real_line > 0 ? real_line : line_number);
+  put_int(&line, statement_line);
   send_line(&line);
 }

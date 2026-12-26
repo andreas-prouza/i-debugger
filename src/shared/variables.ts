@@ -110,6 +110,48 @@ export function base_name(expression: string, language: string): string | undefi
   return (expression.split(/\s+OF\s+/i).pop() ?? "").trim().split(/[.(]/)[0].toUpperCase();
 }
 
+/**
+ * A long value comes in several lines with the state MORE. The state of the result is empty,
+ * or CUT if only the start of the value is known.
+ */
+export function join_values(data: string[][]): string[][] {
+  const values: string[][] = [];
+  let is_open = false;
+  for (const [name, text = "", state = ""] of data) {
+    if (is_open)
+      values[values.length - 1][1] += text;
+    else
+      values.push([name, text, ""]);
+    is_open = state === "MORE";
+    if (!is_open)
+      values[values.length - 1][2] = state;
+  }
+  return values;
+}
+
+/** Is a part of the value missing? Then it must not be assigned to the variable. */
+export function is_partial([, , state]: string[]): boolean {
+  return state !== undefined && state !== "";
+}
+
+export function shown_value(entry: string[]): string {
+  return `${entry[1] ?? ""}${is_partial(entry) ? " … (cut off)" : ""}`;
+}
+
+/** The value of an operand of a condition */
+export function whole_value(operand: string, data: string[][]): string {
+  if (data.length !== 1)
+    throw new Error(`${operand} has more than one value and can't be used in the condition`);
+  if (is_partial(data[0]))
+    throw new Error(`${operand} is too long to be used in the condition`);
+  return data[0][1] ?? "";
+}
+
+/** Parts of an expression that fit into a line of the protocol: up to 2000 bytes each, never inside of a character */
+export function expression_parts(expression: string): string[] {
+  return expression.match(/[\s\S]{1,500}/gu) ?? [""];
+}
+
 const CHARACTER_TYPES = [1, 11, 25];
 
 export function is_character(type: number): boolean {

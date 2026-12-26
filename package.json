@@ -1,7 +1,7 @@
 {
   "name": "i-debugger",
   "displayName": "i-debugger: Debugger for IBM i",
-  "description": "Debug batch and interactive jobs on IBM i over your SSH connection, without the IBM i Debug Service",
+  "description": "Debug batch and interactive jobs on IBM i over your SSH connection",
   "publisher": "andreas-prouza",
   "version": "0.3.0",
   "preview": true,
@@ -91,6 +91,13 @@
         "title": "Install Host Program on IBM i",
         "category": "i-debugger",
         "icon": "$(cloud-upload)"
+      },
+      {
+        "command": "i-debugger.switchView",
+        "title": "Switch Debug View",
+        "category": "i-debugger",
+        "icon": "$(versions)",
+        "enablement": "debugType == 'i-debugger' && debugState == 'stopped'"
       }
     ],
     "viewsContainers": {
@@ -118,6 +125,13 @@
       }
     ],
     "menus": {
+      "debug/toolBar": [
+        {
+          "command": "i-debugger.switchView",
+          "when": "debugType == 'i-debugger'",
+          "group": "navigation@100"
+        }
+      ],
       "view/title": [
         {
           "command": "i-debugger.debugBatch",

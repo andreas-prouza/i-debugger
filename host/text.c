@@ -9,7 +9,7 @@ static void from_api(char *to, const char *from, int len)
 {
   while (len > 0 && (from[len - 1] == ' ' || from[len - 1] == '\0'))
     len--;
-  memcpy(to, from, (size_t) len);
+  memmove(to, from, (size_t) len);
   to[len] = '\0';
 }
 
@@ -114,20 +114,16 @@ static void write_all(const char *b, int n)
   g_output = interrupted;
 }
 
-static void put_n(line_t *line, const char *text, int len)
+/* Append a field that is already UTF-8 */
+static void put_utf8(line_t *line, const char *utf8, int n)
 {
   static const char hex[] = { 0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37,
                               0x38, 0x39, 0x41, 0x42, 0x43, 0x44, 0x45, 0x46 };
-  char utf8[MAX_FIELD * 3];
-  int  i;
-  int  n;
+  int i;
 
-  if (len > MAX_FIELD)
-    len = MAX_FIELD;
   if (line->n > 0 && line->n < MAX_OUT - 1)
     line->b[line->n++] = U_TAB;
 
-  n = convert(g_to_utf8, text, len, utf8, (int) sizeof(utf8));
   for (i = 0; i < n && line->n < MAX_OUT - 4; i++) {
     unsigned char c = (unsigned char) utf8[i];
     if (c < 0x20 || c == 0x7F || c == U_PERCENT) {
@@ -138,6 +134,15 @@ static void put_n(line_t *line, const char *text, int len)
       line->b[line->n++] = (char) c;
     }
   }
+}
+
+static void put_n(line_t *line, const char *text, int len)
+{
+  char utf8[MAX_FIELD * 3];
+
+  if (len > MAX_FIELD)
+    len = MAX_FIELD;
+  put_utf8(line, utf8, convert(g_to_utf8, text, len, utf8, (int) sizeof(utf8)));
 }
 
 static void put(line_t *line, const char *text)
@@ -171,6 +176,49 @@ static void event(line_t *line, const char *name)
   line->n = 0;
   put(line, "E");
   put(line, name);
+}
+
+/*
+ * Send a value of any length: name, text and state. All lines but the last one have the state MORE.
+ * The state of the last one is the given one, or CUT if a part of the text can't be converted.
+ */
+static void send_value(int id, const char *name, const char *text, int len, const char *state)
+{
+  size_t  size = (size_t) len * 3 + 16;
+  char   *utf8 = (char *) malloc(size);
+  char   *in = (char *) text;
+  char   *out = utf8;
+  size_t  in_left = (size_t) len;
+  size_t  out_left = size;
+  int     n = 0;
+  int     from = 0;
+  int     part;
+  line_t  line;
+
+  if (utf8 != NULL) {
+    iconv(g_to_utf8, &in, &in_left, &out, &out_left);
+    n = (int) (size - out_left);
+  }
+  if (in_left > 0)
+    state = "CUT";
+  do {
+    part = n - from;
+    if (part > VALUE_PART) {
+      part = VALUE_PART;
+      while (part > 1 && ((unsigned char) utf8[from + part] & 0xC0) == 0x80)    /* inside of a character */
+        part--;
+    }
+    begin(&line, "D", id);
+    put(&line, name);
+    put_utf8(&line, utf8 + from, part);
+    from += part;
+    if (from < n)
+      put(&line, "MORE");
+    else if (state[0] != '\0')
+      put(&line, state);
+    send_line(&line);
+  } while (from < n);
+  free(utf8);
 }
 
 static void send_ok(int id)

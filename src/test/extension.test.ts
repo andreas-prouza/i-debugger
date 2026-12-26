@@ -244,6 +244,30 @@ test("the extension runs a session over the connection of Code for IBM i", async
   adapter.handleMessage({ seq: 1, type: "request", command: "launch", arguments: { program: "TESTLIB/ORDERS" } });
   const response = await wait(message => message.request_seq === 1);
   assert.ok(response.success, response.message);
+
+  // Switch the debug view: without a session, with one view, with several
+  const switch_view = handlers.get("i-debugger.switchView")!;
+  const custom: unknown[] = [];
+  let debug_views: object[] = [{ view: 1, module: "ORDERS", description: "SOURCE", is_current: true }];
+  await switch_view();
+  assert.match(dialogs.at(-1)!, /no active debug session/);
+  const active = { id: "1", type: "i-debugger", customRequest: async (name: string, args: object) => {
+    custom.push([name, args]);
+    return { views: debug_views };
+  } };
+  Object.assign(vscode.debug, { activeDebugSession: active, activeStackItem: { session: active, threadId: 1, frameId: 2 } });
+  await switch_view();
+  assert.match(dialogs.at(-1)!, /ORDERS has only one debug view/);
+  debug_views = [...debug_views, { view: 2, module: "ORDERS", description: "LISTING", is_current: false }];
+  choose = items => { shown = items; return items[1]; };
+  custom.length = 0;
+  await switch_view();
+  assert.deepEqual(shown.map(({ label, description }) => [label, description]), [["SOURCE", "current"], ["LISTING", undefined]]);
+  assert.deepEqual(custom, [["debugViews", { frameId: 2 }], ["selectDebugView", { frameId: 2, view: 2 }]]);
+  active.customRequest = async () => { throw new Error("The program must be stopped"); };
+  await switch_view();
+  assert.match(dialogs.at(-1)!, /must be stopped/);
+
   adapter.handleMessage({ seq: 2, type: "request", command: "configurationDone" });
   await wait(message => message.event === "terminated");
   adapter.dispose();

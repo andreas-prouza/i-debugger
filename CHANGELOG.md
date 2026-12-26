@@ -1,5 +1,14 @@
 # Changelog
 
+## [Unreleased]
+
+The host program on IBM i needs an update; the extension offers it.
+
+- Debug views: *Switch Debug View* shows the stopped module in another view, for example the listing instead of the source. Breakpoints work in all of them
+- Long character variables, for example `CHAR(3000)`, are shown completely and can be changed. Before, the end was missing without a message
+- A value that can't be read completely is marked and can't be edited in the *Variables* view, because the rest would be lost
+- C and C++: a `char` array is shown with up to 65535 characters instead of 256
+
 ## [0.3.0]
 
 The host program on IBM i needs an update; the extension offers it.

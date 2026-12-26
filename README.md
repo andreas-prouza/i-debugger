@@ -20,7 +20,7 @@ You need:
 - the ILE C compiler (5770WDS) and QSYSINC (5770SS1 option 13), only to install the program `IDBG`
 - authority to create the library `IDEBUGGER`, or an own library for this program
 - `*USE` authority to the user profile of the job you debug, or a profile that may use `STRSRVJOB` anyway
-- programs compiled with `DBGVIEW(*SOURCE)`
+- programs compiled with `DBGVIEW(*SOURCE)`, or `DBGVIEW(*ALL)` to have [several debug views](#debug-views)
 
 ## Use
 
@@ -73,6 +73,7 @@ Or use `launch.json`:
 - The *Variables* view shows the variables of the procedure and the global ones. Double-click a value to change it. Data structures and arrays can be expanded.
 - To stop when a variable changes, right-click it in the *Variables* view and choose *Break on Value Change*. See [Watches](#watches).
 - Hover over a variable, add it to *Watch*, or type it in the *Debug Console*. `COUNT = 5` in the console changes the value.
+- Character variables are shown with up to 65535 characters. If a value is longer or can't be read completely, it is marked and can't be edited in the *Variables* view. Change a part of it in the *Debug Console*, for example `%SUBSTR(NAME 1 3) = 'ABC'`.
 - Click an entry of the *Call Stack* to see the variables of that caller. Grey entries have no debug data.
 - *Step Out* runs until the caller continues. It also stops there at a breakpoint whose condition is not met. If no caller has debug data, it shows an error: use *Continue*.
 - Breakpoints can have a condition, for example `COUNT = 5 AND NAME = 'ABC'` (right-click the breakpoint). In C and C++, `=`, `<>`, `AND` and `OR` work like `==`, `!=`, `&&` and `||`.
@@ -80,6 +81,17 @@ Or use `launch.json`:
 - Stopping a batch session ends the job. Stopping an attached session leaves the job running.
 
 Details of every session are in the output channel *i-debugger* (log level *Debug*).
+
+### Debug views
+
+A module can have several debug views, for example the source, the source with its copybooks and the compiler listing. `DBGVIEW(*ALL)` compiles all of them into the program.
+
+To see another one, run *i-debugger: Switch Debug View* while the program is stopped, or click its button in the debug toolbar. It is like F15 in `STRDBG`.
+
+- The choice is for the module of the selected call stack entry, until the session ends. Other modules keep their view.
+- A listing always comes from IBM i. For a source view, the local file is shown if there is one.
+- If the chosen view doesn't have the current position, another view is shown there.
+- Breakpoints work in every view. IBM i has one breakpoint per statement: if two views have one at the same statement with different conditions, the one that was set last counts.
 
 ### Watches
 

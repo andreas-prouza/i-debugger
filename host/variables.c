@@ -1,70 +1,5 @@
 /* Part of idbg.c: commands for values and names of variables */
 
-/*
- * EVAL expression [view line [thread]], for example  COUNT  or  COUNT = 5
- * View and line set the scope, for example to a caller. Default: the stop position.
- */
-static void cmd_eval(int id, char f[][MAX_FIELD])
-{
-  char         command[MAX_FIELD + 32];
-  char        *buffer;
-  int          view = g_stop_view;
-  int          scope = g_stop_line;
-  int          size;
-  int          count;
-  int          i;
-  char         name[MAX_EXPRESSION];
-  thread_t     thread;
-  error_code_t ec;
-  line_t       line;
-
-  if (f[3][0] != '\0') {
-    if (!valid_view(id, f[3], &view))
-      return;
-    scope = atoi(f[4]);
-  }
-  if (g_state != ST_STOPPED || view < 0) {
-    send_error(id, "", "The program is not stopped at a source line");
-    return;
-  }
-  if (register_view(view, &ec) != 0) {
-    send_api_error(id, &ec);
-    return;
-  }
-  if (!valid_thread(id, f[5], &thread))
-    return;
-  /* QUAL sets the scope, otherwise local variables are not found */
-  sprintf(command, "QUAL %d EVAL %s", scope, f[2]);
-  buffer = debug_command(id, view, command, &size);
-  if (buffer == NULL)
-    return;
-
-  /* Every value comes as text (7), value (8) and type (9); a structure returns one set per field */
-  name[0] = '\0';
-  count = get_int(buffer + 8);
-  for (i = 0; i < count && 12 + (i + 1) * 12 <= size; i++) {
-    const char *record = buffer + 12 + i * 12;
-    int         type = (unsigned char) record[0];     /* an enum of one byte, the next three are not used */
-    int         offset = get_int(record + 4);
-    int         len = get_int(record + 8);
-
-    if ((type == 7 || type == 8) && (offset < 0 || len < 0 || offset + len > size))
-      continue;
-    if (type == 7) {
-      from_api(name, buffer + offset, len < (int) sizeof(name) - 1 ? len : (int) sizeof(name) - 1);
-    } else if (type == 8) {
-      while (len > 0 && (buffer[offset + len - 1] == ' ' || buffer[offset + len - 1] == '\0'))
-        len--;
-      begin(&line, "D", id);
-      put(&line, name);
-      put_n(&line, buffer + offset, len);
-      send_line(&line);
-    }
-  }
-  free(buffer);
-  send_ok(id);
-}
-
 /* Is this the name of a procedure of the module? */
 static int is_procedure(int statements, const char *name)
 {
@@ -253,6 +188,222 @@ static int set_scope(int view, int line, error_code_t *ec)
   result = submit_command(view, command, &size, ec);
   free(result);
   return result == NULL;
+}
+
+/* PART text: the first parts of an expression that is too long for one line. EVAL has the last one. */
+static void cmd_part(int id, char f[][MAX_FIELD])
+{
+  int   len = (int) strlen(f[2]);
+  char *grown = NULL;
+
+  if (g_expression_len >= 0 && g_expression_len + len <= MAX_VALUE)
+    grown = (char *) realloc(g_expression, (size_t) (g_expression_len + len + 1));
+  if (grown == NULL) {
+    g_expression_len = -1;          /* the next EVAL must not run without this part */
+    send_error(id, "", "The expression is too long");
+    return;
+  }
+  g_expression = grown;
+  strcpy(g_expression + g_expression_len, f[2]);
+  g_expression_len += len;
+  send_ok(id);
+}
+
+/* Has the expression a format, for example  NAME :C 2000 ? Not in a text, and not the :: of C++ */
+static int has_format(const char *expression)
+{
+  const char *p;
+  char        quote = '\0';
+
+  for (p = expression; *p != '\0'; p++) {
+    if (quote != '\0') {
+      if (*p == quote)
+        quote = '\0';
+    } else if (*p == '\'' || *p == '"') {
+      quote = *p;
+    } else if (*p == ':' && p[1] == ':') {
+      p++;
+    } else if (*p == ':') {
+      return 1;
+    }
+  }
+  return 0;
+}
+
+/* The variable of an expression: EVAL returns  NAME = 'ABC'  as the name after an assignment */
+static void variable_name(char *name)
+{
+  char *p;
+  char  quote = '\0';
+
+  for (p = name; *p != '\0'; p++) {
+    if (quote != '\0') {
+      if (*p == quote)
+        quote = '\0';
+    } else if (*p == '\'' || *p == '"') {
+      quote = *p;
+    } else if (*p == '=') {
+      from_api(name, name, (int) (p - name));
+      return;
+    }
+  }
+}
+
+/* Length of a text without the blanks and zero bytes at its end */
+static int text_length(const char *text, int len)
+{
+  while (len > 0 && (text[len - 1] == ' ' || text[len - 1] == '\0'))
+    len--;
+  return len;
+}
+
+/*
+ * EVAL returns only the start of a long character variable. Read all of it, in the scope of the
+ * last QUAL. Returns the state of the value for the client: "" = text and len are the complete
+ * value, CUT = only the start is known. If *buffer is set, it has the text and must be freed.
+ *
+ * With a length, EVAL returns the storage of the variable. If its length is varying, that is the
+ * current length in 2 or 4 bytes, the value and then old data.
+ */
+static const char *read_long_value(int view, int scope, char *name, const char **text, int *len, char **buffer)
+{
+  char         command[MAX_EXPRESSION + 64];
+  const char  *storage = NULL;
+  int          size;
+  int          count;
+  int          bytes;
+  int          known = text_length(*text, *len);
+  int          read = 0;
+  int          i;
+  attributes_t attributes;
+  error_code_t ec;
+
+  *buffer = NULL;
+  variable_name(name);
+  if (read_attributes(view, name, &attributes) != 0)
+    return *len < EVAL_LENGTH ? "" : "CUT";
+  bytes = attributes.bits / 8;
+  if (bytes <= *len)
+    return "";
+
+  sprintf(command, "QUAL %d EVAL %s :C %d", scope, name, bytes < MAX_VALUE ? bytes : MAX_VALUE);
+  *buffer = submit_command(view, command, &size, &ec);
+  if (*buffer == NULL)
+    return "CUT";
+  count = get_int(*buffer + 8);
+  for (i = 0; i < count && storage == NULL && 12 + (i + 1) * 12 <= size; i++) {
+    const char *record = *buffer + 12 + i * 12;
+    int         offset = get_int(record + 4);
+
+    read = get_int(record + 8);
+    if ((unsigned char) record[0] == 8 && offset >= 0 && read >= *len && offset + read <= size)
+      storage = *buffer + offset;
+  }
+  if (storage == NULL)
+    return "CUT";
+
+  /* It must start with what is already known */
+  if (attributes.class == CLASS_FIXED) {
+    if (memcmp(storage, *text, (size_t) known) != 0)
+      return "CUT";
+    *text = storage;
+    *len = read;
+    return read >= bytes ? "" : "CUT";
+  }
+  for (i = 2; i <= 4; i += 2) {
+    const unsigned char *b = (const unsigned char *) storage;
+    int                  current = i == 2 ? b[0] * 256 + b[1] : b[0] > 0 ? -1 : (b[1] * 256 + b[2]) * 256 + b[3];
+
+    if (current < known || current > bytes - i || memcmp(storage + i, *text, (size_t) known) != 0)
+      continue;
+    *text = storage + i;
+    *len = current < read - i ? current : read - i;
+    return *len == current ? "" : "CUT";
+  }
+  return "CUT";
+}
+
+/*
+ * EVAL expression [view line [thread]], for example  COUNT  or  COUNT = 5
+ * View and line set the scope, for example to a caller. Default: the stop position.
+ */
+static void cmd_eval(int id, char f[][MAX_FIELD])
+{
+  char        *command;
+  char        *buffer;
+  int          first_len = g_expression_len;
+  int          view = g_stop_view;
+  int          scope = g_stop_line;
+  int          size;
+  int          count;
+  int          with_format;
+  int          i;
+  char         name[MAX_EXPRESSION];
+  thread_t     thread;
+  error_code_t ec;
+
+  g_expression_len = 0;             /* also after an error: the parts are only for this command */
+  if (first_len < 0) {
+    send_error(id, "", "The expression is too long");
+    return;
+  }
+  if (f[3][0] != '\0') {
+    if (!valid_view(id, f[3], &view))
+      return;
+    scope = atoi(f[4]);
+  }
+  if (g_state != ST_STOPPED || view < 0) {
+    send_error(id, "", "The program is not stopped at a source line");
+    return;
+  }
+  if (register_view(view, &ec) != 0) {
+    send_api_error(id, &ec);
+    return;
+  }
+  if (!valid_thread(id, f[5], &thread))
+    return;
+  command = (char *) malloc((size_t) first_len + strlen(f[2]) + 32);
+  if (command == NULL) {
+    send_error(id, "", "Not enough storage");
+    return;
+  }
+  /* QUAL sets the scope, otherwise local variables are not found */
+  sprintf(command, "QUAL %d EVAL ", scope);
+  if (first_len > 0)
+    strcat(command, g_expression);
+  strcat(command, f[2]);
+  with_format = has_format(command);
+  buffer = debug_command(id, view, command, &size);
+  free(command);
+  if (buffer == NULL)
+    return;
+
+  /* Every value comes as text (7), value (8) and type (9); a structure returns one set per field */
+  name[0] = '\0';
+  count = get_int(buffer + 8);
+  for (i = 0; i < count && 12 + (i + 1) * 12 <= size; i++) {
+    const char *record = buffer + 12 + i * 12;
+    int         type = (unsigned char) record[0];     /* an enum of one byte, the next three are not used */
+    int         offset = get_int(record + 4);
+    int         len = get_int(record + 8);
+
+    if ((type == 7 || type == 8) && (offset < 0 || len < 0 || offset + len > size))
+      continue;
+    if (type == 7) {
+      from_api(name, buffer + offset, len < (int) sizeof(name) - 1 ? len : (int) sizeof(name) - 1);
+    } else if (type == 8) {
+      const char *text = buffer + offset;
+      const char *state = "";
+      char       *long_value = NULL;
+
+      if (len >= 1000 && !with_format)
+        state = set_scope(view, scope, &ec) == 0 ? read_long_value(view, scope, name, &text, &len, &long_value) : "CUT";
+      send_value(id, name, text, text_length(text, len), state);
+      free(long_value);
+    }
+  }
+  free(buffer);
+  send_ok(id);
 }
 
 /* First line with code of a procedure, 0 = not found */

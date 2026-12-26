@@ -1200,3 +1200,210 @@ test("continue ends a step that was interrupted", async () => {
     await client.request("disconnect");
   }
 });
+
+/** Descriptions of the debug views, the current one with a star */
+async function debug_views(args: object = {}): Promise<string[]> {
+  return (await client.request("debugViews", args)).views.map((view: any) => `${view.view} ${view.description}${view.is_current ? " *" : ""}`);
+}
+
+test("debug views: the listing instead of the source, and back", async () => {
+  client = new Client();
+  await client.request("initialize", { supportsInvalidatedEvent: true });
+  await client.request("launch", { program: "TESTLIB/ORDERS" });
+  await client.event("initialized");
+  assert.match((await client.raw("debugViews")).message, /must be stopped/);
+  await client.set_breakpoints(MEMBER, 13);
+  await client.until_stopped("configurationDone");
+  assert.deepEqual(await debug_views(), ["1 SOURCE FILE *", "2 LISTING VIEW"]);
+
+  await client.request("selectDebugView", { view: 2 });
+  assert.deepEqual((await client.event("invalidated")).body, { areas: ["stacks"] });
+  assert.deepEqual(await debug_views({ frameId: 1 }), ["1 SOURCE FILE", "2 LISTING VIEW *"]);
+  const frame = await client.top_frame();
+  assert.deepEqual([frame.line, frame.source], [16, { name: "ORDERS (LISTING VIEW).rpgle", origin: "LISTING VIEW", sourceReference: 3 }]);
+  assert.match((await client.request("source", { source: frame.source })).content, /^Listing\n/);
+  // The caller is in the same module. The variables are those of the procedure, as before.
+  assert.deepEqual((await stack()).slice(0, 2), ["ADD (TESTLIB/ORDERS):16", "TESTLIB/ORDERS:10"]);
+  assert.equal((await client.request("evaluate", { expression: "extra", frameId: 1 })).result, "1");
+  assert.deepEqual((await client.request("scopes", { frameId: 1 })).scopes.map((scope: any) => scope.name), ["Locals", "Globals"]);
+
+  // The choice stays after a step
+  await client.until_stopped("next", { threadId: 1 });
+  assert.equal((await client.top_frame()).line, 17);
+
+  await client.request("selectDebugView", { view: 1 });
+  assert.deepEqual([(await client.top_frame()).source.path, (await client.top_frame()).line], [MEMBER, 14]);
+  assert.match((await client.raw("selectDebugView", { view: 0 })).message, /Unknown debug view/);
+  assert.match((await client.raw("debugViews", { frameId: 3 })).message, /no debug data/);
+  await client.request("disconnect");
+});
+
+test("debug views: a view that doesn't show the position", async () => {
+  await launch({ env: { FAKE_VIEWS: "1" } });
+  await client.set_breakpoints(MEMBER, 8, 13);
+  await client.until_stopped("configurationDone");
+  assert.deepEqual(await debug_views(), ["1 SOURCE FILE *", "3 MAIN/PART", "2 LISTING VIEW"]);
+  await client.request("selectDebugView", { view: 3 });
+  await client.wait(message => /MAIN\/PART doesn't show the current position/.test(message.body?.output));
+  assert.deepEqual(await debug_views(), ["1 SOURCE FILE *", "3 MAIN/PART", "2 LISTING VIEW"]);
+  assert.equal((await client.top_frame()).line, 13);
+
+  // The next stop is in it. It has the same file, so the local one is used without a search.
+  await client.until_stopped("continue");
+  assert.deepEqual(await debug_views(), ["1 SOURCE FILE", "3 MAIN/PART *", "2 LISTING VIEW"]);
+  const frame = await client.top_frame();
+  assert.deepEqual([frame.source.path, frame.line], [MEMBER, 8]);
+  assert.deepEqual(client.searched, []);
+  await client.request("disconnect");
+});
+
+test("debug views: a source view without a local file has its own name", async () => {
+  await launch({ env: { FAKE_VIEWS: "1" } });
+  await client.request("setBreakpoints", { source: { sourceReference: 4 }, breakpoints: [{ line: 9 }] });
+  await client.until_stopped("configurationDone");
+  await client.request("selectDebugView", { view: 3 });
+  const { source } = await client.top_frame();
+  assert.deepEqual([source.name, source.sourceReference], ["ORDERS (MAIN-PART).rpgle", 4]);
+  await client.request("disconnect");
+});
+
+test("debug views: the source comes first, also if IBM i returns the listing first", async () => {
+  await launch({ env: { FAKE_LISTING_FIRST: "1" } });
+  await client.request("setBreakpoints", { source: { sourceReference: 3 }, breakpoints: [{ line: 9 }] });
+  await client.until_stopped("configurationDone");
+  assert.deepEqual(await debug_views(), ["2 SOURCE FILE *", "1 LISTING VIEW"]);
+  assert.equal((await client.top_frame()).source.name, "ORDERS.rpgle");
+  await client.request("selectDebugView", { view: 1 });
+  assert.equal((await client.top_frame()).source.name, "ORDERS (LISTING VIEW).rpgle");
+  await client.request("disconnect");
+});
+
+test("debug views: breakpoints of two views at the same statement", async () => {
+  await launch();
+  const listing = (...lines: number[]) =>
+    client.request("setBreakpoints", { source: { sourceReference: 3 }, breakpoints: lines.map(line => ({ line })) });
+  // The lines 5 and 8 of the member are 8 and 11 in the listing
+  await client.request("setBreakpoints", { source: { path: MEMBER },
+    breakpoints: [{ line: 5, condition: "count = 99" }, { line: 8, condition: "count = 2" }] });
+  assert.deepEqual((await listing(8, 11)).breakpoints, [{ verified: true, line: 8 }, { verified: true, line: 11 }]);
+  // Without those of the listing, those of the source are still there, with their conditions
+  await listing();
+  await client.until_stopped("configurationDone");
+  assert.equal((await client.top_frame()).line, 8);
+
+  // The other way round
+  await client.set_breakpoints(MEMBER, 9);
+  await listing(12);
+  await client.set_breakpoints(MEMBER);
+  await client.until_stopped("continue");
+  assert.equal((await client.top_frame()).line, 9);
+
+  // Both are gone: the program doesn't stop there any more
+  await client.set_breakpoints(MEMBER, 10);
+  await listing(13);
+  await client.set_breakpoints(MEMBER);
+  await listing();
+  const from = client.messages.length;
+  await client.request("continue");
+  await client.event("terminated");
+  assert.ok(!client.messages.slice(from).some(message => message.event === "stopped"));
+  await client.request("disconnect");
+});
+
+/** The variable NAME of the simulated program with 3000 bytes. One character has two bytes. */
+const LONG = Array.from({ length: 3000 }, (_none, index) => String.fromCharCode(97 + index % 26)).join("");
+const LONG_VALUE = `${LONG.slice(0, 2047)}ü${LONG.slice(2049)}`;
+
+async function long_variable(kind: string): Promise<{ globals: number, variable: any }> {
+  await launch({ env: { FAKE_LONG: kind } });
+  await client.set_breakpoints(MEMBER, 8);
+  await client.until_stopped("configurationDone");
+  const globals = (await client.request("scopes", { frameId: 1 })).scopes[1].variablesReference;
+  const { variables } = await client.request("variables", { variablesReference: globals });
+  assert.equal(variables.find((entry: any) => entry.name === "COUNT").presentationHint, undefined);
+  return { globals, variable: variables.find((entry: any) => entry.name === "NAME") };
+}
+
+test("a long variable is shown completely and can be changed", async () => {
+  const { globals, variable } = await long_variable("FIXED");
+  assert.equal(variable.value, LONG_VALUE);
+  assert.equal(variable.presentationHint, undefined);
+  assert.equal((await client.request("evaluate", { expression: "name", context: "hover", frameId: 1 })).result, LONG_VALUE);
+
+  // The new value needs several lines, with characters of one, two and three bytes and with those that are encoded
+  const text = "ä%€x".repeat(420);
+  const { value } = await client.request("setVariable", { variablesReference: globals, name: "NAME", value: text });
+  assert.equal(value, text);
+  assert.equal((await client.request("evaluate", { expression: "name" })).result, text);
+  // The parts are gone: the next expression is not mixed with them
+  assert.equal((await client.request("evaluate", { expression: "count" })).result, "2");
+  // A format of the user is not replaced
+  assert.equal((await client.request("evaluate", { expression: "name :C 1099" })).result, text.slice(0, 157 * 4));
+  // In the middle of a character
+  assert.equal((await client.request("evaluate", { expression: "name :C 1100" })).result, `${text.slice(0, 157 * 4)} … (cut off)`);
+  await client.request("disconnect");
+});
+
+test("a long variable of which only the start is known can't be overwritten", async () => {
+  const { globals, variable } = await long_variable("CUT");
+  assert.equal(variable.value, `${LONG.slice(0, 1024)} … (cut off)`);
+  assert.deepEqual(variable.presentationHint, { attributes: ["readOnly"] });
+  const response = await client.raw("setVariable", { variablesReference: globals, name: "NAME", value: "x" });
+  assert.equal(response.success, false);
+  assert.match(response.message, /not shown completely.*%SUBSTR\(NAME 1 3\)/);
+  assert.match((await client.request("evaluate", { expression: "name" })).result, /^abc.* … \(cut off\)$/);
+  await client.request("disconnect");
+});
+
+test("watch with a condition: a part of a long variable is not compared", async () => {
+  await launch({ env: { FAKE_LONG: "CUT" } });
+  await client.set_breakpoints(MEMBER, 5);
+  await client.until_stopped("configurationDone");
+  const { dataId } = await client.request("dataBreakpointInfo", { name: "COUNT", frameId: 1 });
+  await client.request("setDataBreakpoints", { breakpoints: [{ dataId, condition: "NAME = 'A'" }] });
+  assert.equal((await client.until_stopped("continue")).body.reason, "data breakpoint");
+  assert.ok(client.messages.some(message => /could not be checked. NAME is too long/.test(message.body?.output)));
+  await client.request("disconnect");
+});
+
+test("C: a long text in an array", async () => {
+  const text = async (kind: string) => {
+    await launch({ env: { FAKE_C: "1", FAKE_LONG: kind } });
+    await client.set_breakpoints(MEMBER, 8);
+    await client.until_stopped("configurationDone");
+    const { scopes } = await client.request("scopes", { frameId: 1 });
+    const { variables } = await client.request("variables",
+      { variablesReference: scopes.find((scope: any) => scope.name === "Globals").variablesReference });
+    await client.request("disconnect");
+    return variables.find((variable: any) => variable.name === "name").value;
+  };
+  assert.equal(await text("FIXED"), `"${LONG_VALUE}"`);
+  // The debugger refuses the length: only the start is shown
+  assert.equal(await text("CUT"), `"${LONG.slice(0, 256)}" … (cut off)`);
+});
+
+test("a long variable with a varying length", async () => {
+  for (const kind of ["VARYING", "VARYING4"]) {
+    const { globals, variable } = await long_variable(kind);
+    assert.equal(variable.value, LONG.slice(0, 1500));
+    assert.equal(variable.presentationHint, undefined);
+    // There is old data after a short value
+    for (const value of ["tiny", "y".repeat(1024), "z".repeat(2900)]) {
+      assert.equal((await client.request("setVariable", { variablesReference: globals, name: "NAME", value })).value, value);
+      assert.equal((await client.request("evaluate", { expression: "name" })).result, value);
+    }
+    await client.request("disconnect");
+  }
+});
+
+test("commands that are too long are refused, not cut off", async () => {
+  const host = new HostClient(new Client().open(), () => undefined, () => undefined);
+  await assert.rejects(host.request("EVAL", [`NAME = '${"x".repeat(2100)}'`]), /too long/);
+  await assert.rejects(host.request("EVAL", ["%".repeat(1500)]), /too long/);
+  await assert.rejects(host.request("PART", ["x".repeat(3000)]), /too long/);
+  // The other part is there, but the expression is not complete
+  await assert.rejects(host.request("PART", ["x"]), /too long/);
+  await assert.rejects(host.request("EVAL", ["COUNT"]), /expression is too long/);
+  await assert.rejects(host.request("EVAL", ["COUNT"]), /not stopped/);
+  host.close();
+});

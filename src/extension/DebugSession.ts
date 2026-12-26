@@ -4,6 +4,7 @@ import { job_name, object_name, qualified_name, qualified_names } from "../share
 import { parse_stop, StopInfo, StopReason } from "../shared/protocol";
 import { best_local_file, file_to_view, match_score, Segment, source_name, view_to_file } from "../shared/sourceMap";
 import { string_list } from "../shared/profiles";
+import { shown_value, whole_value } from "../shared/variables";
 import { Frame, SessionContext } from "./sessionTypes";
 import { Variables } from "./Variables";
 import { Watches } from "./Watches";
@@ -56,6 +57,8 @@ interface View {
   index: number;
   program: string;
   library: string;
+  /** *PGM or *SRVPGM */
+  program_type: string;
   module: string;
   type: string;
   description: string;
@@ -66,6 +69,17 @@ interface View {
 interface Breakpoint {
   view: number;
   line: number;
+  /** Line of the statement view. IBM i has one breakpoint per statement, for all views of the module. */
+  statement: number;
+  condition: string;
+}
+
+/** A debug view the user can choose for a module */
+export interface DebugViewChoice {
+  view: number;
+  module: string;
+  description: string;
+  is_current: boolean;
 }
 
 /** Wait for a call: the first job that comes to this procedure is debugged */
@@ -93,6 +107,8 @@ export class DebugSession {
   private closing = false;
 
   private views: View[] = [];
+  /** Views the user has chosen, by module */
+  private readonly chosen_views = new Map<string, number>();
   private readonly segments = new Map<number, Promise<Segment[]>>();
   /** Path in VS Code for a file of a view: from a breakpoint in it, or found by its name */
   private readonly client_paths = new Map<string, string>();
@@ -229,6 +245,11 @@ export class DebugSession {
         return this.source(args);
       case "evaluate":
         return this.evaluate(args);
+      // Not part of DAP: requests of the command "Switch Debug View"
+      case "debugViews":
+        return { views: await this.list_debug_views(args) };
+      case "selectDebugView":
+        return this.select_debug_view(args);
       case "continue":
         this.forget_stop();
         await this.request("GO");
@@ -450,12 +471,7 @@ export class DebugSession {
   }
 
   private is_met(condition: Condition): Promise<boolean> {
-    return check_condition(condition, async operand => {
-      const { data } = await this.variables.eval(operand);
-      if (data.length !== 1)
-        throw new Error(`${operand} has more than one value and can't be used in the condition`);
-      return data[0][1] ?? "";
-    });
+    return check_condition(condition, async operand => whole_value(operand, (await this.variables.eval(operand)).data));
   }
 
   /** Let the previous job run on without the debugger and get ready for the next one */
@@ -466,6 +482,7 @@ export class DebugSession {
       await this.quit(host, false);
     this.ended = this.attached = false;
     this.views = [];
+    this.chosen_views.clear();
     this.segments.clear();
     this.variables.reset();
     this.thread_ids.length = 0;
@@ -608,8 +625,82 @@ export class DebugSession {
 
   private async load_views(): Promise<void> {
     const answer = await this.request("VIEWS");
-    this.views = answer.data.map(([index, program, library, , module, type, description, language = ""]) =>
-      ({ index: Number(index), program, library, module, type, description, language }));
+    this.views = answer.data.map(([index, program, library, program_type, module, type, description, language = ""]) =>
+      ({ index: Number(index), program, library, program_type, module, type, description, language }));
+  }
+
+  /** All views with a text of the module a view belongs to, the source first. IBM i may return the listing first. */
+  private module_views(index: number): View[] {
+    const key = this.module_key(index);
+    const views = this.views.filter(view => this.module_key(view.index) === key);
+    return ["*TEXT", "*LISTING"].flatMap(type => views.filter(view => view.type === type));
+  }
+
+  private module_key(index: number): string {
+    const view = this.views.find(entry => entry.index === index);
+    return view ? [view.library, view.program, view.program_type, view.module].join("|") : "";
+  }
+
+  /** Where a call stack entry is shown: in the view the user has chosen, if that one has the position */
+  private async shown_position(frame: Frame): Promise<{ view: number, line: number }> {
+    const view = this.chosen_views.get(this.module_key(frame.view)) ?? frame.view;
+    if (view !== frame.view) {
+      const line = await this.request("MAP", [frame.view, frame.line, view]).then(answer => Number(answer.fields[0]), error => {
+        this.env.log(`Position in view ${view}: ${error}`);
+        return 0;
+      });
+      if (line > 0)
+        return { view, line };
+    }
+    return { view: frame.view, line: frame.line };
+  }
+
+  /** The selected entry of the call stack, or the first one with debug data */
+  private async view_frame(args: Record<string, unknown>): Promise<Frame> {
+    if (!this.stop)
+      throw new Error("The program must be stopped to switch the debug view");
+    const frame = args.frameId ? await this.scope_frame(args.frameId)
+      : (await this.load_frames(this.stop, this.stop.thread)).find(entry => entry.view >= 0);
+    if (!frame || frame.view < 0)
+      throw new Error("The current position has no debug data");
+    if (!this.views.some(view => view.index === frame.view))
+      await this.load_views();
+    return frame;
+  }
+
+  private async list_debug_views(args: Record<string, unknown>): Promise<DebugViewChoice[]> {
+    const frame = await this.view_frame(args);
+    const current = (await this.shown_position(frame)).view;
+    return this.module_views(frame.view).map(({ index, module, description, type }) =>
+      ({ view: index, module, description: description || type, is_current: index === current }));
+  }
+
+  private async select_debug_view(args: Record<string, unknown>): Promise<void> {
+    const frame = await this.view_frame(args);
+    const view = this.module_views(frame.view).find(({ index }) => index === args.view);
+    if (!view)
+      throw new Error("Unknown debug view");
+    this.chosen_views.set(this.module_key(frame.view), view.index);
+    if ((await this.shown_position(frame)).view !== view.index)
+      this.output(`${view.description || view.type} doesn't show the current position, so another view is used here.\n`);
+    if (this.can_invalidate)
+      this.event("invalidated", { areas: ["stacks"] });
+  }
+
+  /** Path in VS Code for a file of a view. Another view of the module can have the same file. */
+  private client_path(view: number, file: string): string | undefined {
+    const own = this.client_paths.get(`${view}|${file}`);
+    if (own || !file)
+      return own;
+    return this.module_views(view).map(({ index }) => this.client_paths.get(`${index}|${file}`)).find(path => path);
+  }
+
+  /** VS Code chooses the syntax highlighting by the extension of the name. The views of a module need different names. */
+  private view_name(view: View | undefined, program: string): string {
+    const is_first = !view || this.module_views(view.index)[0]?.index === view.index;
+    const name = view?.module || program;
+    const title = is_first ? name : `${name} (${(view.description || view.type).replace(/[\\/]/g, "-")})`;
+    return [title, view?.language].filter(part => part).join(".");
   }
 
   private view_segments(view: number): Promise<Segment[]> {
@@ -688,9 +779,12 @@ export class DebugSession {
     const lines = wanted.map(breakpoint => breakpoint.line);
     const key = source.sourceReference ? `#${source.sourceReference}` : source.path ?? "";
 
-    for (const old of this.breakpoints.get(key) ?? [])
-      await this.request("CLEAR", [old.view, old.line]);
+    const cleared = this.breakpoints.get(key) ?? [];
     this.breakpoints.delete(key);
+    for (const old of cleared) {
+      await this.request("CLEAR", [old.view, old.line]);
+      await this.restore_breakpoint(old);
+    }
     if (lines.length === 0)
       return { breakpoints: [] };
 
@@ -710,8 +804,10 @@ export class DebugSession {
         continue;
       }
       try {
-        const real_line = Number((await this.request("BREAK", [target.view, view_line, ...condition?.trim() ? [this.view_condition(target.view, condition.trim())] : []])).fields[0]);
-        active.push({ view: target.view, line: real_line });
+        const checked = condition?.trim() ? this.view_condition(target.view, condition.trim()) : "";
+        const { fields } = await this.request("BREAK", [target.view, view_line, ...checked ? [checked] : []]);
+        const real_line = Number(fields[0]);
+        active.push({ view: target.view, line: real_line, statement: Number(fields[1]), condition: checked });
         const position = view_to_file(segments, real_line);
         breakpoints.push({ verified: true, line: position.file === target.file ? position.line : line });
       } catch (error) {
@@ -720,6 +816,16 @@ export class DebugSession {
     }
     this.breakpoints.set(key, active);
     return { breakpoints };
+  }
+
+  /** The breakpoint of a statement was removed, but another view of the module can have one there, too */
+  private async restore_breakpoint(removed: Breakpoint): Promise<void> {
+    const module = this.module_key(removed.view);
+    const other = [...this.breakpoints.values()].flat().find(({ view, statement }) =>
+      statement > 0 && statement === removed.statement && this.module_key(view) === module);
+    if (other)
+      await this.request("BREAK", [other.view, other.line, ...other.condition ? [other.condition] : []])
+        .catch(error => this.output(`The breakpoint in line ${other.line} of another debug view is lost: ${error}\n`));
   }
 
   /** Watches are data breakpoints in VS Code */
@@ -832,21 +938,20 @@ export class DebugSession {
 
     if (!this.views.some(view => view.index === frame.view))
       await this.load_views();
-    const view = this.views.find(entry => entry.index === frame.view);
-    const position = view_to_file(view?.type === "*TEXT" ? await this.view_segments(frame.view) : [], frame.line);
-    const key = `${frame.view}|${position.file}`;
-    if (position.file && !this.client_paths.has(key))
-      await this.find_local_file(frame.view, position.file);
-    const path = this.client_paths.get(key);
+    const shown = await this.shown_position(frame);
+    const view = this.views.find(entry => entry.index === shown.view);
+    const position = view_to_file(view?.type === "*TEXT" ? await this.view_segments(shown.view) : [], shown.line);
+    if (position.file && !this.client_path(shown.view, position.file))
+      await this.find_local_file(shown.view, position.file);
+    const path = this.client_path(shown.view, position.file);
     const source: DapSource = path
       ? { name: path.split(/[\\/]/).pop(), path }
       : {
-          // VS Code chooses the syntax highlighting by the extension of the name
-          name: [view?.module || frame.program, view?.language].filter(part => part).join("."),
+          name: this.view_name(view, frame.program),
           origin: view?.description || view?.type,
-          sourceReference: frame.view + 1,
+          sourceReference: shown.view + 1,
         };
-    return { name, source, line: path ? position.line : frame.line };
+    return { name, source, line: path ? position.line : shown.line };
   }
 
   private async source(args: Record<string, unknown>): Promise<unknown> {
@@ -876,7 +981,7 @@ export class DebugSession {
     const { data } = await this.variables.eval(expression, frame);
     if (args.context === "repl" && expression.includes("=") && this.can_invalidate)
       this.event("invalidated", { areas: ["variables"] });
-    const result = data.length === 1 ? data[0][1] ?? "" : data.map(([name, value]) => `${name} = ${value ?? ""}`).join("\n");
+    const result = data.length === 1 ? shown_value(data[0]) : data.map(entry => `${entry[0]} = ${shown_value(entry)}`).join("\n");
     return { result, variablesReference: 0 };
   }
 

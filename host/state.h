@@ -21,11 +21,15 @@
 #define MAX_STOP_LINES 3
 #define WATCH_LENGTH   128      /* IBM i can't watch more bytes */
 #define MAX_EXPRESSION 512
+#define MAX_VALUE      65535    /* longest value that is read, and longest expression */
+#define VALUE_PART     2048     /* bytes of a value in one line */
+#define EVAL_LENGTH    1024     /* EVAL returns only this much of a character variable */
 
 /* Classes of variables, as returned by ATTR and EVAL */
 #define CLASS_POINTER  10
 #define CLASS_STRUCT   13
 #define CLASS_ARRAY    14
+#define CLASS_FIXED    30       /* character variable with a fixed length */
 
 /* Statement types of a statement view */
 #define STMT_PROC_ENTRY 2
@@ -187,6 +191,10 @@ static int       g_caught = 0;            /* a job was caught, let all others ru
 
 static iconv_t   g_to_utf8;
 static iconv_t   g_from_utf8;
+
+/* First parts of a long expression, for the next EVAL. Length -1 = one of them is missing */
+static char     *g_expression = NULL;
+static int       g_expression_len = 0;
 
 /* Input that was read but not processed yet */
 static char      g_ring[RING_SIZE];
