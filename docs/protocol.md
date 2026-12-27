@@ -1,6 +1,6 @@
 # Protocol between the extension and IDBG
 
-The extension starts `system -bs "CALL PGM(IDEBUGGER/IDBG) PARM('IDEBUGGER')"` over SSH and uses its stdin and stdout. Without the option `-i`, `system` runs the program in a job of its own that doesn't allow threads; `STRDBG` needs that (CPF1992).
+The extension starts `env -i QIBM_MULTI_THREADED=N system -ebs "CALL PGM(IDEBUGGER/IDBG) PARM('IDEBUGGER')"` over SSH and uses its stdin and stdout. Without the option `-i`, `system` runs the program in a job of its own that doesn't allow threads; `STRDBG` needs that (CPF1992). That job allows threads, too, if the ILE environment variable `QIBM_MULTI_THREADED` is `Y`, for example for the whole system (`ADDENVVAR ... LEVEL(*SYS)`). A variable of the same name in the SSH shell isn't enough to change that: only the option `-e` of `system` copies it to ILE. `env -i` keeps all others out.
 
 - One message per line, fields separated by tab, UTF-8.
 - Control characters and `%` inside a field are written as `%XX`.
@@ -64,13 +64,19 @@ In C, the line of a function above its first statement can map to the first stat
 
 IBM i has one breakpoint per statement, not per view. If two views have a breakpoint at the same statement, `CLEAR` in one of them removes both, so the extension sets the other one again. If there are several at one statement, it has no condition, and the extension checks them after `STOP`.
 
-In SQL, a line of the source has many statements of the generated C program. `BREAK` tells the first one, but the program can stop at the next one of the same line (seen on 7.5). So the extension also compares the line.
+If the statement view has several lines with the same statement number, they are parts of one statement. That is a condition over several lines in C, a `WHILE` or `IF` in SQL, or `ENDFOR` and `ENDDO` in RPG. For one breakpoint, IBM i stops at each part, and always reports the last one (seen on 7.5). Nothing in the stop tells whether this is the same pass. So when the client lets the program go on from a breakpoint there, `IDBG` makes a step of its own to the end of the statement, and the client only gets one stop.
+
+A `WHILE` of SQL checks its condition at two places of the generated C program: before the first pass and after the last statement of the loop. IBM i only sets the breakpoint at the first one. `IDBG` sets a second one with the same condition, and both share the hit count.
+
+A jump label in SQL, for example at the end of a loop with a name, is a statement without code. IBM i then reports it for a breakpoint at the next statement (seen on 7.5). `IDBG` reports the breakpoint.
 
 If IBM i can't check a condition at the stop, the flags are `0001000000`, without that of the breakpoint (seen on 7.5). `IDBG` then sets both, and the extension checks the condition. That happens for `name == 'ABC'` with a `char` array in C: `BREAK` accepts it.
 
 IBM i has no log points. The extension does that after `STOP`, too, and sends `SKIP`.
 
 IBM i has no hit counts either. `IDBG` counts in its stop handler and only sends `STOP` if the hit count is met. So the client only sends a hit count if there is no other breakpoint at the statement, and if IBM i checks the condition. Otherwise, the extension counts. The same for a watch, with `WCOUNT`. When a condition is replaced during a step out, `IDBG` doesn't count: the extension checks the condition and sends the hit with `COUNT`.
+
+The statement view must not be the first view of a module that is registered: `QteMapViewPosition` then ends `IDBG` (seen on 7.5). So `register_view` registers another view of the module before.
 
 A thread is given by its ID, 16 hex digits. Without it, the command uses the thread that has stopped.
 
@@ -197,7 +203,8 @@ What the system does (seen on 7.5, partly documented):
 - Not more than 128 bytes can be watched. Of a larger array in RPG, `WATCH` without a length only takes the first element. Arrays of C are refused; `WATCH *name : length` works.
 - The address is fixed. After the end of a procedure, its storage is used again, and the watch stops the program at any other place. `IDBG` then looks for the procedure in the call stack. If it is gone, `IDBG` removes the watch, sends `UNWATCH` and lets the program run on. A step that is active goes on.
 - There are no conditions. The extension checks them after `STOP` and sends `SKIP` if they are not met. A hit count without a condition is checked by `IDBG` (`WCOUNT`).
-- If another debug session with the same program starts or ends, IBM i can end the debugging of a job that has a watch. The handler isn't called any more, and the job log of the debugged job has CPF1965, see [open-bugs.md](open-bugs.md).
+- If another debug session with the same program starts or ends, IBM i can end the debugging of a job that has a watch. The handler isn't called any more, and the job log of the debugged job has CPF1965, see the [FAQ](FAQ.md). While a job with a watch runs, the extension looks for it, after 5 seconds and then less and less often.
+- C and C++: if the last statement of a function changes the variable, the stop comes after the return and has no statement (statement line 0). From then on, IBM i only notices a change if something else stops the program at the same moment. A step, a pause or a new `WATCH` don't help. What does is a breakpoint in the function that makes the next change, if it was set after the last stop of a watch. So after each stop of a watch in a C module, `IDBG` sets breakpoints at the first statement of its first 100 functions, or sets those again that were used. The client doesn't know them. If they stop the program 2000 times without a change, `IDBG` removes them until the next stop of a watch, with a `LOG`. RPG and COBOL don't need that.
 - A new call of the procedure often gets the same storage. Then the watch stays, but the first value that is set before the first line of the procedure is no stop. CL has no statement of the type 2: there, it is `PGM` in ILE CL and the first statement with code in OPM CL.
 - OPM CL has its variables in automatic storage, so they are local. Those of RPG III and OPM COBOL are global.
 - OPM RPG: after the program has ended with `LR`, its watch stays, but it notices nothing until the debugger stops in the program again.

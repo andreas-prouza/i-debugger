@@ -23,6 +23,7 @@ npm run package:vsix
 - Conditions that IBM i can't check, and log points: the program really stops, `check_stop` in `DebugSession.ts` decides and lets it run on. Hit counts are counted by the host program (`g_counters`), but by the extension if it has to check the condition or if several breakpoints are at one statement. The same for watches (`WCOUNT`).
 - OPM programs (RPG III, CL, COBOL) have no module and no procedure. No API lists their variables: `src/shared/opmSource.ts` finds the names in the source and its `/COPY` members, `FIELDS` of the host program those of the files.
 - Arrays: `array_use` in `Variables.ts` finds the current occurrence and the number of used elements, in RPG from variables of the compiler (`_QRNU_...`), in COBOL with `src/shared/cobolSource.ts`.
+- Own breakpoints and steps of the host program that the client doesn't know: `g_renewals` (old watches), `g_wakes` (watches in C, `wake_watches`), `g_loops` (second check of a `WHILE` in SQL) and `g_parts` (statements with several lines). At a stop, IBM i reports the last line of such a statement: compare lines with `same_statement` or `listed_line`.
 - `host/bound.c`: other programs. `BOUND` finds bound service programs, `CALLED` called programs (slow, so only if a breakpoint isn't found otherwise).
 - `src/extension/history.ts`: the *History* view. `moveBreakpoints.ts`: breakpoints in sources without a local file, taken over from an ended session. The number of such a source (`source_reference`) contains the session; compare it with `is_same_source`.
 - `src/extension/HostClient.ts`: requests, answers and events of the host program.
@@ -59,4 +60,4 @@ npm run package:vsix
 - Update, delete, create or restructure documentation
 - Possible new features put into `docs/possible-features.md`
 - Ideas that are not possible to implement move to `docs/not-possible.md`, with the reason
-- Possible or founded bugs document in `docs/open-bugs`. Remove them from there when they got fixed
+- Possible or founded bugs document in `docs/open-bugs`. Remove them from there when they got fixed. If a fix is not possible, move them to `docs/FAQ.md`

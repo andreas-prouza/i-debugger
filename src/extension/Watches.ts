@@ -42,6 +42,11 @@ export class Watches {
   start: StartWatch[] = [];
   private readonly failed = new Set<StartWatch>();
 
+  /** IBM i watches at least one variable */
+  get is_active(): boolean {
+    return [...this.watches.values()].some(({ number }) => number);
+  }
+
   constructor(private readonly context: SessionContext, private readonly variables: Variables) { }
 
   /** Number: the one of the host program */

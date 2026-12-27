@@ -75,16 +75,28 @@ static int is_asleep;
 #define STATEMENTS 8
 #define MAIN_STATEMENTS 6
 /*
- * FAKE_SAME_LINE: the statements 2 and 3 are in the same line. As in SQL on a real system, a breakpoint there
- * is reported for the first one, but it stops at the second one. ALL: all statements of ORDERS are in one line.
+ * FAKE_SAME_LINE: the statements 2 and 3 are in the same line. PARTS: they are also parts of one statement, see
+ * FAKE_PARTS. ALL: all statements of ORDERS are in one line.
  */
 static const int STATEMENT_LINES[STATEMENTS + 1] = { 0, 6, 7, 9, 10, 11, 12, 15, 16 };
-#define LINE_OF(s) (!getenv("FAKE_SAME_LINE") ? STATEMENT_LINES[s] : !strcmp(getenv("FAKE_SAME_LINE"), "ALL") ? STATEMENT_LINES[(s) > MAIN_STATEMENTS ? (s) : 1] : (s) == 3 ? STATEMENT_LINES[2] : STATEMENT_LINES[s])
-#define STOP_AT(s) (getenv("FAKE_SAME_LINE") && (s) == 2 ? 3 : (s))
+/*
+ * FAKE_WHILE, with FAKE_SQL_SOURCE: line 7 is a WHILE. Statement 5 checks its condition again, in the same line. LABEL:
+ * statement 4 is only a jump label, so IBM i reports it for a breakpoint at statement 5.
+ */
+#define HAS_LABEL (getenv("FAKE_WHILE") && !strcmp(getenv("FAKE_WHILE"), "LABEL"))
+#define LINE_OF(s) (getenv("FAKE_WHILE") && (s) == 5 ? STATEMENT_LINES[2] : !getenv("FAKE_SAME_LINE") ? STATEMENT_LINES[s] : !strcmp(getenv("FAKE_SAME_LINE"), "ALL") ? STATEMENT_LINES[(s) > MAIN_STATEMENTS ? (s) : 1] : (s) == 3 ? STATEMENT_LINES[2] : STATEMENT_LINES[s])
 /* Statement 3 calls the procedure ADD. With FAKE_RECURSION, ADD calls itself up to this depth. */
 #define RECURSION 4
+/*
+ * FAKE_PARTS: the statements 1 and 2 are the parts of one statement with a condition over two lines. A breakpoint at one
+ * of them stops at both, and both stops are reported for the second one. SHORT: the first part is false in every second
+ * pass, so the program doesn't come to the second one.
+ */
+#define IN_LINE_7 (getenv("FAKE_SAME_LINE") && !strcmp(getenv("FAKE_SAME_LINE"), "PARTS"))
+#define HAS_PARTS(s) (getenv("FAKE_PARTS") ? (s) <= 2 : IN_LINE_7 && ((s) == 2 || (s) == 3))
+#define REPORTED(s) (!HAS_PARTS(s) ? (s) : getenv("FAKE_PARTS") ? 2 : 3)
 /* FAKE_SAME_NUMBER: the statements 2 and 3 have the same number */
-#define NUMBER_OF(s) ((getenv("FAKE_SAME_NUMBER") && (s) == 2 ? 3 : (s)) * 100)
+#define NUMBER_OF(s) ((getenv("FAKE_SAME_NUMBER") && (s) == 2 ? 3 : REPORTED(s)) * 100)
 
 /* FAKE_OPM: the statements of a subroutine come first */
 #define INSTRUCTION_OF(s) ((s) > MAIN_STATEMENTS ? (s) * 10 : (s) * 10 + 100)
@@ -100,6 +112,12 @@ static int  count_value; static char name_value[21] = "M\xC3\xBCller 100%";
 static int  in_handler;
 /* Watches: 1 = COUNT, 2 = NAME, 3 = EXTRA. The storage of EXTRA is used again after ADD has ended. */
 static int  watched[4], watch_hit;
+/*
+ * FAKE_LAST: the last statement of ADD changes COUNT. The watch stops after the return, without a statement, and then only
+ * notices the next change if the program stops at a breakpoint in ADD that was set since then. FAKE_LAST=MANY: ADD is
+ * called 50 times as often, without changes.
+ */
+static int  is_drowsy, is_fresh;
 /* FAKE_ACTIVATION: every call of ORDERS has its global variables at another place, and the old watches notice nothing */
 static int  activation, watch_activation[4];
 static int  is_in_place(int i) { return watch_activation[i] == activation; }
@@ -112,6 +130,7 @@ static int  add_calls, watched_call;
 /* FAKE_THREADS: a second thread that waits in ADD. It runs one statement of ORDERS while the first one is in ADD. */
 static int  stopped_thread = 1, current_thread = 1, thread2_pc = 7, thread2_runs, thread2_steps, qual_line;
 static int  is_paused;                     /* the last stop was a pause */
+static int  passes;
 /* FAKE_MAIN: another name for the main procedure */
 /* FAKE_SQL, together with FAKE_C: the C program of an SQL procedure. Its declarations are at the end of the listing. */
 static const char *SQL_LISTING[] = {
@@ -185,7 +204,7 @@ static void call_stop(int flag) {
   memset(reason, '0', 10); if (flag < 0) reason[1] = reason[2] = '1'; else reason[flag] = '1';
   if (also_step) reason[2] = '1';
   also_step = 0;
-  memset(recv, 0, sizeof(recv)); put_int_at(recv, 0, stopped_thread == 1 ? statement : thread2_runs ? 4 : thread2_pc); put_thread_at(recv, 4, stopped_thread);
+  memset(recv, 0, sizeof(recv)); put_int_at(recv, 0, stopped_thread == 1 ? REPORTED(statement) : thread2_runs ? 4 : thread2_pc); put_thread_at(recv, 4, stopped_thread);
   current_thread = stopped_thread; qual_line = 0;
   /* FAKE_MANY_LINES: a stop with five lines of the statement view. The thread is not where it is otherwise. */
   if (getenv("FAKE_MANY_LINES")) { for (n = 1; n < 25; n++) put_int_at(recv, n * 4, 7777); n = 5; }
@@ -193,7 +212,8 @@ static void call_stop(int flag) {
     if (flag >= 0 && flag != 4) reason[4] = '1';
     memset(recv, 0, sizeof(recv)); n = 0x40404040;
     put_int_at(recv, 0, WATCH_NUMBER(watch_hit)); put_int_at(recv, 4, 12); put_int_at(recv, 8, 40);
-    put_int_at(recv, 20, 140); put_int_at(recv, 24, 1); recv[28] = '1'; put_thread_at(recv, 32, stopped_thread); put_int_at(recv, 140, statement);
+    put_int_at(recv, 20, 140); put_int_at(recv, 24, 1); recv[28] = '1'; put_thread_at(recv, 32, stopped_thread); put_int_at(recv, 140, getenv("FAKE_LAST") && watch_hit == 1 && flag == 4 ? 0 : statement);
+    if (getenv("FAKE_LAST")) { is_drowsy = 1; is_fresh = 0; }
     watch_hit = 0;
   }
   if (flag == 6) memset(recv, 0, sizeof(recv));
@@ -287,7 +307,8 @@ static void tick(void) {
   /* FAKE_SYSTEM_CALL: a pause stops in a system program that the procedure ADD has called */
   if (stop_requested && (!getenv("FAKE_SYSTEM_CALL") || depth > 1)) { stop_requested = 0; call_stop(6); if (ended) return; }
   if (source_debug) {
-    int is_break = bp[statement] && (!bp_condition[statement][0] || condition_met(bp_condition[statement], &valid));
+    int at = HAS_LABEL && statement == 4 && !bp[4] ? 5 : HAS_LABEL && statement == 5 && !bp[4] ? 0 : statement;
+    int is_break = bp[at] && (!bp_condition[at][0] || condition_met(bp_condition[at], &valid));
     if (caught) { caught = 0; call_stop(-1); }
     else if (thread2_steps) { thread2_steps = 0; thread2_pc = 8; stopped_thread = 2; call_stop(2); }
     else if (step_pending && (step_pending == 2 || depth <= step_depth)) { step_pending = 0; also_step = is_break; call_stop(is_break ? 1 : 2); }
@@ -301,11 +322,19 @@ static void tick(void) {
     if (ended) return;
   }
   switch (statement) {
-    case 1: count_value = 1; break;
+    case 1: if (!getenv("FAKE_LAST")) count_value = 1; if (HAS_PARTS(1) && !strcmp(getenv("FAKE_PARTS"), "SHORT") && passes++ % 2) statement = 2; break;
     case 2: strcpy(name_value, "A"); break;
     case 3: pc[++depth] = 7; add_calls++; if (getenv("FAKE_INIT_ONLY") && watched[3]) watch_hit = 3; return;
     case 4: if (watched[3] && !getenv("FAKE_INIT_ONLY") && !getenv("FAKE_STORAGE")) watch_hit = 3; if (strcmp(name_value, "BOOM") == 0 && source_debug) { call_stop(0); strcpy(name_value, "A"); } break;
-    case 7: count_value++; if (watched[3] && !getenv("FAKE_INIT_ONLY") && (!getenv("FAKE_STORAGE") || watched_call == add_calls)) watch_hit = 3; if (getenv("FAKE_RECURSION") && depth < RECURSION) { pc[++depth] = 7; return; } break;
+    case 7:
+      if (getenv("FAKE_LAST")) {
+        static int calls, last;
+        int is_quiet = !strcmp(getenv("FAKE_LAST"), "MANY") && ++calls % 5000;
+        if (!is_quiet) { count_value = ++last * 100; if (watched[1] && (!is_drowsy || is_fresh)) watch_hit = 1; }
+        if (!is_quiet) { depth--; statement = 4; }
+        return;
+      }
+      count_value++; if (watched[3] && !getenv("FAKE_INIT_ONLY") && (!getenv("FAKE_STORAGE") || watched_call == add_calls)) watch_hit = 3; if (getenv("FAKE_RECURSION") && depth < RECURSION) { pc[++depth] = 7; return; } break;
     case 8: is_asleep = getenv("FAKE_SLEEP") != NULL; depth--; break;
     default: break;
   }
@@ -317,7 +346,7 @@ int fake_select(int n, fd_set *r, fd_set *w, fd_set *e, struct timeval *t) {
   int ready;
   /* Worst case of a real system: a handler runs after select() has reported input, and reads it */
   int late = getenv("FAKE_LATE_HANDLER") != NULL;
-  if (!late) tick();
+  if (!late) { int i, count = getenv("FAKE_LAST") && !strcmp(getenv("FAKE_LAST"), "MANY") ? 200 : 1; for (i = 0; i < count; i++) tick(); }
   t->tv_sec = 0; t->tv_usec = 3000;
   ready = select(n, r, w, e, t);
   if (late && ready > 0 && !in_handler) { int i, before = stops; for (i = 0; i < 50 && stops == before; i++) tick(); }
@@ -539,15 +568,18 @@ void QteRetrieveModuleViews(void *b, int *size, char *fmt, char *pgm, char *type
   if (VIEWS > 3) view_entry(b, 3, pgm, "*TEXT", "MAIN/PART", 4);
 }
 /* View IDs: 101 statement, 102 text, 103 listing (one line more at the top), 104 text without the procedure ADD */
+static int registered, is_statement_first;   /* the statement view was the first one that was registered */
 void QteRegisterDebugView(int *id, int *lines, char *lib, char *ts, char *pgm, char *type, char *module, int *no, void *e) {
   (void) ts; (void) type; (void) module; NEED_DEBUG(e)
   if (!is_program(pgm)) { fail(e, "CPF9549"); return; }
   stop_in(__func__);
   *id = *no == -1 ? 101 : 100 + *no; *lines = *id == 101 ? STATEMENTS : *id == 102 ? LINES : *id == 104 ? PART_LINES : LINES + 1 + SQL_LINES; pad(lib, "TESTLIB", 10);
+  if (!registered++) is_statement_first = *no == -1;
   if (!memcmp(pgm, "TAXES", 5)) *id += 100;
 }
 static int to_statement(int id, int line) { int s; id = OWN_ID(id); if (id == 101) return line >= 1 && line <= STATEMENTS ? line : 0; if (has_header() && id == 104 && line == 1) return 1; if (is_source_only() && id == 104) return 0; if (has_header() && getenv("FAKE_C") && id == 104 && line == 3) return 7; if (is_header_listing() && id == 103 && line == 2) return 7; if (id == 103) line--; for (s = 1; s <= STATEMENTS; s++) if (LINE_OF(s) == line) return s; return 0; }
 void QteMapViewPosition(void *b, int *size, int *from, int *line, int *col, int *to, void *e) {
+  if (is_statement_first) exit(3);            /* as a real system */
   int s = to_statement(*from, *line), own = OWN_ID(*to); (void) size; (void) col; to = &own; NEED_DEBUG(e)
   if (has_header() && (s > MAIN_STATEMENTS || (s && is_source_only())) && (*to == 104 || (*to == 103 && is_header_listing()))) { put_int_at(b, 8, 1); put_int_at(b, 12, *to == 104 ? 1 : 2); put_int_at(b, 16, 1); return; }
   if (*to == 104 && s > MAIN_STATEMENTS) s = 0;
@@ -567,6 +599,7 @@ void QteRetrieveViewText(void *b, int *size, int *id, int *start, int *count, in
     if (getenv("FAKE_SQL_SOURCE") && own == 102 && i == 1) { sprintf(row, "CREATE PROCEDURE TESTLIB . %s ( ) /* one\n two */", taxes ? "TAXES" : "ORDERS"); t = row; }
     /* THEN: the statement 4 is a line without an own statement */
     if (getenv("FAKE_SQL_SOURCE") && !strcmp(getenv("FAKE_SQL_SOURCE"), "THEN") && own == 102 && i == 10) t = "THEN";
+    if (getenv("FAKE_WHILE") && own == 102 && i == 7) t = HAS_LABEL ? "\"a : while\" : WHILE COUNT < 5" : "WHILE COUNT < 5";
     memset(p, ' ', *width); memcpy(p + off, t, strlen(t));
     /* FAKE_SOURCE_CCSID: with every other CCSID of this job, the source has no umlauts */
     if (getenv("FAKE_SOURCE_CCSID") && own_ccsid != atoi(getenv("FAKE_SOURCE_CCSID"))) { char *u; while ((u = strstr(p, "\xC3\xBC")) != NULL && u < p + *width) memcpy(u, "\x1A ", 2); }
@@ -593,6 +626,9 @@ void QteRetrieveViewFile(void *t, int *tsize, void *f, int *fsize, char *fmt, in
   /* FAKE_SAME_NAME: the sources of TAXES are other ones with the same names */
   if (getenv("FAKE_SAME_NAME") && *id > 200) { memcpy((char *) f + 106 + 10, "taxes/", 6); pad((char *) f + 86, "TAXLIB", 10); pad((char *) f + 96, "ORDERS", 10); }
 }
+static void set_breakpoint(int s, const char *condition) {
+  int i; for (i = 1; i <= STATEMENTS; i++) if (i == s || (HAS_PARTS(i) && HAS_PARTS(s))) { bp[i] = 1; snprintf(bp_condition[i], sizeof(bp_condition[i]), "%s", condition); }
+}
 void QteAddBreakpoint(int *id, int *line, int *col, int *stmt, void *e) {
   int l, s = 0; NEED_DEBUG(e)
   if (*col != 1) { fail(e, "CPF9549"); return; }
@@ -601,14 +637,14 @@ void QteAddBreakpoint(int *id, int *line, int *col, int *stmt, void *e) {
   for (l = *line; l <= LINES + 1 && !s; l++) s = to_statement(*id, l);
   if (!s) { fail(e, "CPF7102"); return; }
   *stmt = s; if (!is_reached(*id, s)) return;
-  s = STOP_AT(s); bp[s] = 1; bp_condition[s][0] = 0;
+  set_breakpoint(s, ""); if (s == 7) is_fresh = 1;
   /* FAKE_BUSY: as on a real system, the job can come to the breakpoint before this has returned */
   if (getenv("FAKE_BUSY") && !in_handler) { int before = stops; for (l = 0; l < 12 && stops == before; l++) tick(); }
 }
 void QteRemoveBreakpoint(int *id, int *line, int *col, int *stmt, void *e) { int s; (void) col; NEED_DEBUG(e)
   /* FAKE_REMOVE_ERROR: the first one fails */
   { static int calls; if (getenv("FAKE_REMOVE_ERROR") && !calls++) { fail(e, "CPF9549"); return; } }
-  s = to_statement(*id, *line); if (!s) { fail(e, "CPF7102"); return; } *stmt = s; if (is_reached(*id, s)) bp[STOP_AT(s)] = 0; }
+  s = to_statement(*id, *line); if (!s) { fail(e, "CPF7102"); return; } *stmt = s; if (is_reached(*id, s)) { int i; for (i = 1; i <= STATEMENTS; i++) if (i == s || (HAS_PARTS(i) && HAS_PARTS(s))) bp[i] = 0; } }
 void QteRemoveAllBreakpoints(int *id, char *type, void *e) { (void) id; if (memcmp(type, "*PGM      ", 10) && memcmp(type, "*SRVPGM   ", 10)) { fail(e, "CPF9549"); return; } memset(bp, 0, sizeof(bp)); }
 void QteStep(int *id, int *count, char *type, void *e) { (void) id; NEED_DEBUG(e) if (*count != 1 || (memcmp(type, "*OVER     ", 10) && memcmp(type, "*INTO     ", 10))) { fail(e, "CPF9549"); return; }
   if (current_thread == 2) { thread2_steps = 1; return; }
@@ -1011,6 +1047,7 @@ void QteSubmitDebugCommand(void *rb, int *size, int *id, char *cmd, int *len, ch
     if (c[skip]) { fail(e, "CPF7E15"); return; }
     if (is_opm()) { fail(e, "CPF7E15"); return; }
     if (!strcmp(v, "NOBODY")) { fail(e, "CPF0609"); return; }
+    if (!strcmp(v, "TAKEN")) { fail(e, "CPF7102"); return; }           /* another session waits for this user */
     if ((s = command_position(b, *id, 2, line, e)) != 0) { sep_statement = s; strcpy(sep_user, v); fprintf(stderr, "CL: %s\n", c); }
     return;
   }
@@ -1020,7 +1057,7 @@ void QteSubmitDebugCommand(void *rb, int *size, int *id, char *cmd, int *len, ch
     if (is_opm() && (strstr(c, " AND ") || strstr(c, " OR "))) { fail(e, "CPF7E15"); return; }
     /* It is accepted with a text in single quotes, but it can't be checked, see tick */
     if (!i && !(getenv("FAKE_C") && strchr(c, '\''))) { fail(e, getenv("FAKE_C") && strchr(c, '"') ? "CPF7E2A" : "CPF7E12"); return; }
-    if ((s = command_position(b, *id, 5, line, e)) != 0 && is_reached(*id, s)) { s = STOP_AT(s); bp[s] = 1; snprintf(bp_condition[s], sizeof(bp_condition[s]), "%s", c + skip); }
+    if ((s = command_position(b, *id, 5, line, e)) != 0 && is_reached(*id, s)) set_breakpoint(s, c + skip);
     return;
   }
   if (sscanf(c, "CLEAR WATCH %d", &i) == 1) {

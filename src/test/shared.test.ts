@@ -13,7 +13,7 @@ import { test } from "node:test";
 import { copy_members, file_names, opm_names, opm_variables } from "../shared/opmSource";
 import { table_counters } from "../shared/cobolSource";
 import { ccsid_number, find_job_name, host_command, job_name, qualified_name } from "../shared/names";
-import { to_active_jobs } from "../shared/jobs";
+import { lost_debugging_sql, to_active_jobs } from "../shared/jobs";
 import { is_sql_path, SqlFile } from "../shared/sqlSource";
 import { SQL_FILE, SQL_VIEWS } from "./sqlViews";
 import { decode_field, encode_command, encode_field, parse_line } from "../shared/protocol";
@@ -38,7 +38,7 @@ test("names can't add CL or shell code", () => {
   assert.equal(job_name(" 123456/me/qpadev0001 "), "123456/ME/QPADEV0001");
   assert.throws(() => job_name("12345/ME/X"));
   assert.throws(() => host_command("A'; rm -rf /"));
-  assert.equal(host_command("idebugger"), "/QOpenSys/usr/bin/system -bs 'CALL PGM(IDEBUGGER/IDBG) PARM('\\''IDEBUGGER'\\'')'");
+  assert.equal(host_command("idebugger"), "/QOpenSys/usr/bin/env -i QIBM_MULTI_THREADED=N /QOpenSys/usr/bin/system -ebs 'CALL PGM(IDEBUGGER/IDBG) PARM('\\''IDEBUGGER'\\'')'");
 });
 
 test("the job name is found in every language", () => {
@@ -103,6 +103,13 @@ test("jobs are sorted for the list", () => {
   assert.deepEqual(jobs.map(entry => entry.job), ["100003/ANNA/QPADEV0002", "100002/BEN/QPADEV0001", "100001/ANNA/NIGHTRUN"]);
   assert.deepEqual(jobs.map(entry => entry.function), ["", "PGM-ORDERS", ""]);
   assert.deepEqual(jobs.map(entry => entry.interactive), [true, true, false]);
+});
+
+test("job log: the question whether IBM i has ended the debugging", () => {
+  const sql = lost_debugging_sql("123456/me/orders", 7.2);
+  assert.match(sql, /JOBLOG_INFO\('123456\/ME\/ORDERS'\)/);
+  assert.match(sql, /'CPF1965'.* - 8 SECONDS/);
+  assert.throws(() => lost_debugging_sql("123456/ME/A')) --", 1));
 });
 
 test("the local file of a source is found", () => {

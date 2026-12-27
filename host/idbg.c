@@ -36,7 +36,7 @@
 #include <qtedmpv.h>
 
 /* The extension installs the host program again if the version is not the one it needs */
-#define HOST_VERSION   "0.5.0"
+#define HOST_VERSION   "0.5.1"
 #define PROGRAM_NAME   "IDBG"
 
 /* The parts are included, so that they stay one module: they share static variables */
@@ -189,7 +189,7 @@ static void process_line(const char *utf8, int len)
   else if (strcmp(f[1], "GO") == 0) {
     end_step_out();                 /* one that a watch or a breakpoint has interrupted */
     end_line_step();
-    g_step_dropped = g_step_active;
+    drop_step();
     g_pause = PAUSE_NONE;
     send_ok(id);
     g_resume = 1;
@@ -459,11 +459,13 @@ static int handle_stop(char *argv[])
   int    watch_hits = -1;
   int    is_replaced;               /* the condition of the breakpoint was replaced for a step out or an old watch */
   int    is_unchecked;              /* the same, only for an old watch */
+  int    is_other_part = 0;         /* of the statement where it has stopped before */
   watch_t      *watch = NULL;
   error_code_t ec;
   line_t line;
 
-  g_line_step.is_open = 0;
+  g_line_step.is_open = g_parts.is_open = 0;
+  g_here.line = 0;
   if (g_quit)                       /* the session is ending: let the program run */
     return 0;
 
@@ -488,6 +490,11 @@ static int handle_stop(char *argv[])
     from_api(module, argv[3], 10);
     if (statement_line > 0)
       view = find_stop_view(pgm, lib, type, module, statement_line, &view_line);
+    if (reason[1] == '1' && reason[0] != '1' && view >= 0 && (i = statement_view(view, &ec)) >= 0
+        && (i = skip_label(i, statement_line)) != statement_line) {
+      g_stop_statement = scope = statement_line = i;
+      view = find_stop_view(pgm, lib, type, module, statement_line, &view_line);
+    }
     if (reason[0] == '1') {         /* unmonitored exception */
       const char *message = argv[7];
       int         len = get_int(message);
@@ -520,6 +527,23 @@ static int handle_stop(char *argv[])
       if (memchr(reason, '1', 7) == NULL)
         return 0;
     }
+  }
+
+  if (reason[2] == '1' && g_parts.is_active) {
+    is_other_part = pass_parts(reason, view, statement_line);
+    if (memchr(reason, '1', 7) == NULL && g_pause == PAUSE_NONE)
+      return 0;
+  }
+  if (watch != NULL && reason[4] == '1')
+    g_wake_view = view >= 0 ? view : watch->view;
+  if (reason[1] == '1' && reason[0] != '1' && is_wake(view, statement_line)) {
+    reason[1] = '0';
+    if (memchr(reason, '1', 7) == NULL && g_pause == PAUSE_NONE)
+      return 0;
+  }
+  if (reason[1] == '1' && !is_other_part) {
+    g_here.view = view;
+    g_here.line = statement_line;
   }
 
   /* STEP with LINE: whatever else has stopped the program here, the step isn't at its end. See step_on */
@@ -704,6 +728,10 @@ static int stop_handler(char *argv[])
 
   if (g_line_step.is_open && !g_quit)      /* the client has not chosen anything else since then */
     step_on();
+  else if (!g_quit)
+    step_parts();
+  if ((g_wake_view >= 0 || g_wakes.count > 0) && !g_quit)
+    wake_watches();
   gettimeofday(&g_last_stop, NULL);
   return result;
 }

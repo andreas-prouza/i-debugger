@@ -150,6 +150,12 @@ static void load_views(void)
       load_program_views(i);
 }
 
+static int same_module(const view_t *a, const view_t *b)
+{
+  return strcmp(a->module, b->module) == 0 && strcmp(a->pgm, b->pgm) == 0
+      && strcmp(a->lib, b->lib) == 0 && strcmp(a->type, b->type) == 0;
+}
+
 /*
  * Views are registered when they are needed for the first time. Returns 0 if it worked. IBM i converts a listing to the
  * CCSID that this job has when the program is added to the debug session, and a source when it is read (seen on 7.5). See
@@ -171,8 +177,18 @@ static int register_view(int index, error_code_t *ec)
   init_error(ec);
   if (view.id != 0)
     return 0;
-  if (strcmp(view.view_type, "*STATEMENT") == 0)
+  if (strcmp(view.view_type, "*STATEMENT") == 0) {
+    int          i;
+    int          is_first = 1;
+    error_code_t other;
+
+    /* If it is the first view of its module, QteMapViewPosition ends this program later (seen on 7.5) */
+    for (i = 0; i < g_view_count && is_first; i++)
+      is_first = g_views[i].id == 0 || !same_module(&g_views[i], &view);
+    for (i = 0; i < g_view_count && is_first; i++)
+      is_first = strcmp(g_views[i].view_type, "*STATEMENT") == 0 || !same_module(&g_views[i], &view) || register_view(i, &other) != 0;
     number = -1;
+  }
   to_api(qualified, view.pgm, 10);
   to_api(qualified + 10, view.lib, 10);
   to_api(type, view.type, 10);
@@ -191,12 +207,6 @@ static int register_view(int index, error_code_t *ec)
     g_views[index].id = id;
   }
   return 0;
-}
-
-static int same_module(const view_t *a, const view_t *b)
-{
-  return strcmp(a->module, b->module) == 0 && strcmp(a->pgm, b->pgm) == 0
-      && strcmp(a->lib, b->lib) == 0 && strcmp(a->type, b->type) == 0;
 }
 
 /* Index of the statement view that belongs to a view, registered. -1 = not available */
@@ -305,6 +315,34 @@ static void statement_info(int index, int line, int *number, int *type, char *pr
 static int is_code(int type)
 {
   return type == STMT_NORMAL || type == STMT_CALL;
+}
+
+/*
+ * A statement of the source can have several lines in the statement view, all with its number: one for each part of a
+ * condition over several lines in C, and two for ENDFOR and ENDDO in RPG (seen on 7.5).
+ */
+static int same_statement(int index, int a, int b)
+{
+  int          number;
+  int          other_number;
+  int          type;
+  int          other_type;
+  char         proc[MAX_NAME];
+  char         other_proc[MAX_NAME];
+  error_code_t ec;
+
+  if (a == b)
+    return 1;
+  if (a < 1 || b < 1 || load_statements(index, &ec) != 0 || a > statement_count(index) || b > statement_count(index))
+    return 0;
+  statement_info(index, a, &number, &type, proc);
+  statement_info(index, b, &other_number, &other_type, other_proc);
+  return number == other_number && is_code(type) && is_code(other_type) && strcmp(proc, other_proc) == 0;
+}
+
+static int has_parts(int index, int line)
+{
+  return same_statement(index, line, line - 1) || same_statement(index, line, line + 1);
 }
 
 /*
@@ -717,18 +755,24 @@ static void locate_frame(frame_t *frame)
   i = find_statement_view(frame->pgm, frame->lib, frame->module, type);
   if (i < 0 || load_statements(i, &ec) != 0)
     return;
-  if (frame->module[0] == '\0') {
-    found = frame->is_position && g_stop_statement > 0 ? g_stop_statement : line_of_instruction(i, frame->instruction);
+  /* At the stop position, the number in the call stack can be the one of the next statement (seen on 7.5 at jump labels) */
+  if (frame->is_position && g_stop_statement > 0 && g_stop_statement <= statement_count(i)) {
+    statement_info(i, g_stop_statement, &number, &kind, found_proc);
+    if (frame->module[0] == '\0' || same_procedure(frame->proc, found_proc))
+      found = g_stop_statement;
+  }
+  if (found == 0 && frame->module[0] == '\0') {
+    found = line_of_instruction(i, frame->instruction);
     strcpy(found_proc, frame->pgm);
   }
-  for (line = 1; line <= statement_count(i) && frame->module[0] != '\0'; line++) {
+  for (line = found > 0 ? statement_count(i) + 1 : 1; line <= statement_count(i); line++) {
     statement_info(i, line, &number, &kind, proc);
     if (number != frame->statement || !same_procedure(frame->proc, proc))
       continue;
-    if (found == 0 || (frame->is_position && line == g_stop_statement)) {
+    if (found == 0) {
       found = line;
       strcpy(found_proc, proc);
-    } else if (strcmp(proc, found_proc) != 0 && !(frame->is_position && found == g_stop_statement)) {
+    } else if (strcmp(proc, found_proc) != 0) {
       return;                       /* functions of C++ with other parameters: better no line than a wrong one */
     }
   }

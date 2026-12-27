@@ -126,7 +126,7 @@ To see another one, run *i-debugger: Switch Debug View* while the program is sto
 - IBM i watches up to 128 bytes. Of a longer variable, only the first 128 bytes are watched; the *Debug Console* tells you.
 - A local variable is watched until its procedure ends. After that, i-debugger removes the watch and tells you.
 - A watch can have a condition, for example `TOTAL > 500`: right-click it in the *Breakpoints* view and choose *Edit Condition...*. It has the same form as the `condition` of [service entry points](#service-entry-points), also in C and C++. The program waits for a moment at every change while i-debugger checks it. A hit count without a condition is much faster, because it is checked on IBM i.
-- Don't debug the same program twice at the same time if one of the sessions has a watch. When another debug session with this program starts or ends, IBM i can end the debugging of the job with the watch without a message: the job runs on and doesn't stop any more. Only its job log has CPF1965. Sessions that only have breakpoints are safe, and so are other jobs that run the program without a debugger.
+- Don't debug the same program twice at the same time if one of the sessions has a watch. When another debug session with this program starts or ends, IBM i can end the debugging of the job with the watch: the job runs on and doesn't stop any more. i-debugger tells you if the job runs for at least 5 seconds after that. Attach to it to debug it again. Sessions that only have breakpoints are safe, and so are other jobs that run the program without a debugger.
 - A watch is gone when the session ends. To have it from the start, add it to `launch.json`, or save a [debug profile](#debug-profiles):
 
   ```json
@@ -167,6 +167,7 @@ RPG III, old CL and old COBOL programs can be debugged if they were compiled wit
 
 - Set breakpoints in your own `.sql` file. IBM i formats the source of a routine, so i-debugger compares the statements to find the right lines. A file can have several routines, also of different programs. If you change the file, create the routine again; otherwise, a message tells that the statements are different.
 - At a stop, i-debugger searches the `.sql` files of the workspace for the routine. If there is none, the source from IBM i is shown. Its member `QSQDSRC/<name>` in the library of the routine can have breakpoints, too.
+- If there are several routines with the same name, give each of them its own name with `SPECIFIC`. Otherwise, they share one source member, and the source can be the wrong one.
 - A step runs one SQL statement. To step through the generated C program, choose its listing with *Switch Debug View*.
 - A function breakpoint needs the name of the C program: `main` for a procedure or trigger, and for example `MYFUNC_1` for a function.
 - *Locals* has the parameters and variables of the SQL source. Everything else in the generated C program is under *SQL Internals*.
@@ -212,6 +213,10 @@ A profile saves how a session is started (program, command, service programs, ..
 ### History
 
 The i-debugger view also has the last 20 debug sessions of the workspace, with their breakpoints and watched variables. Start one again, save it as a debug profile, or remove it. *Clear the History* in the menu of the view removes all of them.
+
+## Questions
+
+The [FAQ](docs/FAQ.md) explains problems that come from IBM i, for example why a job with a watch doesn't stop any more. Bugs that aren't fixed yet are in [open-bugs.md](docs/open-bugs.md).
 
 ## Contributing
 

@@ -25,6 +25,7 @@
 #define MAX_DIMENSIONS 8
 #define MAX_WATCHES    256
 #define MAX_RENEWALS   100      /* procedures of a module, see renew_watches */
+#define MAX_WAKE_STOPS 2000   /* own stops until a watch stops the program again, see wake_watches */
 #define MAX_STOP_LINES 3
 #define WATCH_LENGTH   128      /* IBM i can't watch more bytes */
 #define MAX_EXPRESSION 512
@@ -257,6 +258,12 @@ static thread_t  g_thread;                /* thread that EVAL, STEP and WATCH us
 static watch_t   g_watches[MAX_WATCHES];
 static positions_t g_renewals = { NULL, 0, 0 };  /* breakpoints that only set old watches again */
 static int       g_watch_count = 0;       /* watches that were set, for their number */
+static positions_t g_wakes = { NULL, 0, 0 };  /* own breakpoints so that IBM i notices all changes, see wake_watches */
+static positions_t g_woken = { NULL, 0, 0 };  /* those of them where the program has stopped since the last change */
+static positions_t g_wake_views = { NULL, 0, 0 };  /* statement views of the modules that have them, line 0 */
+static int       g_wake_stops = 0;        /* stops at them since the last change */
+static int       g_wake_view = -1;        /* a watch has stopped the program: view of the position, or of the watch */
+static int       g_is_wake_told = 0;
 
 static int       g_step_active = 0;       /* a step has not ended yet, maybe because of another stop */
 static int       g_step_dropped = 0;      /* the client has chosen GO since then: it is no stop when it ends */
@@ -271,6 +278,31 @@ typedef struct {
   thread_t thread;
 } line_step_t;
 static line_step_t g_line_step;
+
+/* A step through the parts of a statement, see pass_parts */
+typedef struct {
+  int      is_active;
+  int      is_open;     /* at this stop, the program is at another part of it */
+  int      is_own;      /* no step of the client: it isn't told when it ends */
+  int      view;
+  int      statement;   /* the statement view, and one of its lines */
+  int      line;
+  int      depth;       /* call stack entries */
+  char     type[10];
+  thread_t thread;
+} parts_t;
+static parts_t g_parts;
+static position_t g_here = { -1, 0 };     /* the breakpoint of this stop: view, and line of its statement view. Line 0 = none */
+
+/* SQL: a WHILE checks its condition at two places, see add_loop */
+typedef struct {
+  int statement;        /* the statement view */
+  int first;            /* the first check. The breakpoint is known by it */
+  int again;            /* the check before the next pass */
+} loop_t;
+static loop_t   *g_loops = NULL;          /* breakpoints of the client on such a line */
+static int       g_loop_count = 0;
+static int       g_loop_capacity = 0;
 typedef enum { PAUSE_NONE, PAUSE_WANTED, PAUSE_SENT } pause_t;
 static pause_t   g_pause = PAUSE_NONE;    /* the client wants to pause, and the program has not stopped since then */
 static struct timeval g_last_stop;        /* end of the last stop */

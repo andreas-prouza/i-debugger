@@ -57,5 +57,7 @@ export function host_command(library: string): string {
   const lib = object_name(library, "The host library");
   // -b: no conversion, the host program reads and writes UTF-8. -s: no spool files.
   // Never add -i: it would run the host program in the SSH job, which allows threads, and STRDBG fails there (CPF1992).
-  return `/QOpenSys/usr/bin/system -bs ${sh_quote(`CALL PGM(${lib}/IDBG) PARM('${lib}')`)}`;
+  // Without -i, the job allows threads, too, if the ILE variable QIBM_MULTI_THREADED is Y, for example for the whole system.
+  // -e copies the variables of PASE to ILE, so set it to N there. env -i: only this one is copied, not all of the user.
+  return `/QOpenSys/usr/bin/env -i QIBM_MULTI_THREADED=N /QOpenSys/usr/bin/system -ebs ${sh_quote(`CALL PGM(${lib}/IDBG) PARM('${lib}')`)}`;
 }

@@ -68,7 +68,7 @@ test("the extension runs a session over the connection of Code for IBM i", async
       connection: {
         exec: (command: string, callback: (error: undefined, stream: unknown) => void) => {
           commands.push(command);
-          if (!command.includes("/system -bs ")) {
+          if (!command.includes("/system -ebs ")) {
             // A shell command of the installation
             const listeners = new Map<string, (value: unknown) => void>();
             const text = [] as Uint8Array[];
@@ -405,7 +405,7 @@ test("the extension runs a session over the connection of Code for IBM i", async
   await wait(message => message.event === "terminated");
   adapter.dispose();
 
-  assert.deepEqual(commands, ["/QOpenSys/usr/bin/system -bs 'CALL PGM(IDEBUGGER/IDBG) PARM('\\''IDEBUGGER'\\'')'"]);
+  assert.deepEqual(commands, ["/QOpenSys/usr/bin/env -i QIBM_MULTI_THREADED=N /QOpenSys/usr/bin/system -ebs 'CALL PGM(IDEBUGGER/IDBG) PARM('\\''IDEBUGGER'\\'')'"]);
   assert.deepEqual(cl, ["SBMJOB CMD(CALL PGM(TESTLIB/ORDERS)) JOB(ORDERS) JOBQ(QSYS/QUSRNOMAX) HOLD(*YES) INLLIBL(TESTLIB QGPL) CURLIB(TESTLIB) MSGQ(*USRPRF)"]);
 
   // Threads are only allowed if the user wants them
@@ -578,4 +578,10 @@ test("the extension runs a session over the connection of Code for IBM i", async
   assert.equal(await env.read_file("/work/orders/open.sql"), "not saved yet");
   assert.match(await env.read_file(__filename), /the text in the editor comes before/);
   await assert.rejects(env.read_file("/work/orders/missing.sql"));
+
+  // The job log tells whether IBM i has ended the debugging of a job
+  rows = async () => [];
+  assert.equal(await env.has_lost_debugging("123456/ME/X", 10), false);
+  rows = async () => [{ MESSAGE_ID: "CPF1965" }];
+  assert.equal(await env.has_lost_debugging("123456/ME/X", 10), true);
 });

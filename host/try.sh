@@ -33,7 +33,7 @@ LOG=/tmp/idbg_try_$$.log
   sleep 3
   printf '6\tQUIT\t1\n'
   sleep 2
-) | system -bs "CALL PGM($LIB/IDBG) PARM('$LIB')" 2>&1 | tee "$LOG"
+) | /QOpenSys/usr/bin/env -i QIBM_MULTI_THREADED=N /QOpenSys/usr/bin/system -ebs "CALL PGM($LIB/IDBG) PARM('$LIB')" 2>&1 | tee "$LOG"
 
 # If the attach failed, the submitted job is still held
 if ! grep "^R$(printf '\t')2$(printf '\t')OK" "$LOG" >/dev/null; then

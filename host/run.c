@@ -129,6 +129,94 @@ static void step_on(void)
   }
 }
 
+/*
+ * IBM i stops at every part of a statement for one breakpoint, always with the same position, and a step ends at each of
+ * them (seen on 7.5), see same_statement. Nothing tells whether a stop is at the next part or in the next pass of a loop.
+ * Only a step does: until it ends at another statement, the program is still in this one. So if the client lets the
+ * program go on from a breakpoint at such a statement, IDBG steps to its end without telling the client.
+ *
+ * Remembers the statement for a step that starts now. Returns 1 if it has several parts.
+ */
+static int start_parts(int view, int line, const thread_t *thread, const char *type, int is_own)
+{
+  error_code_t ec;
+  int          statement = view >= 0 && line > 0 ? statement_view(view, &ec) : -1;
+
+  if (statement < 0 || !has_parts(statement, line) || read_stack(thread, &ec) != 0 || g_frame_count < 1)
+    return 0;
+  g_parts.is_open = 0;
+  g_parts.is_own = is_own;
+  g_parts.view = view;
+  g_parts.statement = statement;
+  g_parts.line = line;
+  g_parts.depth = g_frames[0].depth;
+  g_parts.thread = *thread;
+  memcpy(g_parts.type, type, 10);
+  g_parts.is_active = 1;
+  return 1;
+}
+
+static void end_parts(void)
+{
+  g_parts.is_active = g_parts.is_open = 0;
+}
+
+/* Is a stop at another part of the statement that is stepped through? Not in another call of its procedure */
+static int is_same_parts(int view, int statement_line)
+{
+  error_code_t ec;
+
+  return view >= 0 && same_module(&g_views[view], &g_views[g_parts.statement]) && same_thread(&g_stop_thread, &g_parts.thread)
+      && same_statement(g_parts.statement, g_parts.line, statement_line)
+      && read_stack(&g_stop_thread, &ec) == 0 && g_frame_count > 0 && g_frames[0].depth == g_parts.depth;
+}
+
+/*
+ * A step has ended: is it one through the parts of a statement? Removes the reasons from the flags that the client must
+ * not get. Not the one of the step if STEP with LINE goes on by itself. Returns 1 at another part.
+ */
+static int pass_parts(char *reason, int view, int statement_line)
+{
+  int is_part = reason[0] != '1' && is_same_parts(view, statement_line);
+
+  if (is_part) {
+    reason[1] = reason[3] = '0';
+    g_parts.is_open = !g_line_step.is_active;
+  } else {
+    g_parts.is_active = 0;
+  }
+  if (g_parts.is_open || g_parts.is_own)
+    reason[2] = '0';
+  return is_part;
+}
+
+/* The handler of a stop returns: does the program have to go through the other parts of this statement? */
+static void step_parts(void)
+{
+  error_code_t ec;
+
+  if (g_parts.is_open)
+    g_parts.is_open = 0;
+  /* A step of the client that has not ended is more important. A log point can then be written twice */
+  else if (g_here.line <= 0 || g_out_depth > 0 || (g_step_active && !g_step_dropped && !(g_parts.is_active && g_parts.is_own))
+           || !start_parts(g_here.view, g_here.line, &g_stop_thread, "*OVER     ", 1))
+    return;
+  if (use_thread(&g_parts.thread, &ec) != 0 || step_statement(g_parts.view, g_parts.type, &ec) != 0) {
+    end_parts();
+    log_api_error("The step through a statement with several lines could not go on", &ec);
+    return;
+  }
+  g_step_dropped = 0;
+}
+
+/* The client has chosen GO. A step through the parts of a statement goes on, but not for the client */
+static void drop_step(void)
+{
+  g_parts.is_own = g_parts.is_active;
+  memcpy(g_parts.type, "*OVER     ", 10);
+  g_step_dropped = g_step_active && !g_parts.is_active;
+}
+
 /* STEP type [thread] [LINE] */
 static void cmd_step(int id, char f[][MAX_FIELD])
 {
@@ -163,6 +251,7 @@ static void cmd_step(int id, char f[][MAX_FIELD])
   }
   end_step_out();                   /* one that a watch or a breakpoint has interrupted */
   end_line_step();
+  end_parts();
   if (is_out) {
     cmd_step_out(id, position);
     return;
@@ -172,6 +261,8 @@ static void cmd_step(int id, char f[][MAX_FIELD])
     send_api_error(id, &ec);
     return;
   }
+  if (same_thread(&thread, &g_stop_thread) && position == 0)
+    start_parts(view, g_stop_statement, &thread, type, 0);
   if (strcmp(f[4], "LINE") == 0) {
     g_line_step.is_active = 1;
     g_line_step.view = view;
@@ -278,8 +369,8 @@ static void add_renewal(int view, int line)
     restore_condition(view, line);
 }
 
-/* The first line with code of the procedures of a module, but not of all if there are very many */
-static void add_renewals(int view)
+/* A breakpoint at the first line with code of the procedures of a module, but not of all if there are very many */
+static void at_procedures(int view, void (*add)(int view, int line))
 {
   char *known = (char *) calloc(MAX_RENEWALS, MAX_NAME);
   int   count = 0;
@@ -298,7 +389,7 @@ static void add_renewals(int view)
     if (i >= 0)
       continue;
     strcpy(known + count++ * MAX_NAME, proc);
-    add_renewal(view, line);
+    add(view, line);
   }
   free(known);
 }
@@ -308,7 +399,7 @@ static void add_watch_renewals(const watch_t *watch)
 {
   add_renewal(watch->start.view, watch->start.line);
   if (!watch->uses_local)
-    add_renewals(watch->start.view);
+    at_procedures(watch->start.view, add_renewal);
   if (watch->failures > 0 && watch->own_line > 0)
     add_renewal(watch->start.view, watch->own_line);
 }
@@ -318,6 +409,7 @@ static void restore_renewal(int view, int line)
 {
   int i;
 
+  drop_wake(view, line);
   drop_position(&g_renewals, view, line);
   for (i = 0; i < MAX_WATCHES; i++)
     if (g_watches[i].number != 0 && g_watches[i].is_old && g_watches[i].start.view == view)
@@ -377,6 +469,111 @@ static void drop_renewals(void)
 }
 
 /*
+ * C and C++: if the last statement of a function changes a watched variable, IBM i stops the program after the return,
+ * at a position without a statement. From then on, it doesn't notice other changes (seen on 7.5), except when something
+ * else stops the program at the same moment. What helps is a breakpoint in the function that makes the next change, but
+ * only one that was set after the last stop of a watch. So the functions of the module have own breakpoints, and those
+ * that were used are set again after each change.
+ */
+static int is_other_breakpoint(int view, int line)
+{
+  return is_listed(&g_user, view, line) || is_listed(&g_temporary, view, line) || is_listed(&g_renewals, view, line);
+}
+
+static int set_wake(int view, int line)
+{
+  int          column = 1;
+  int          statement;
+  error_code_t ec;
+
+  init_error(&ec);
+  do {
+    QteAddBreakpoint((void *) &g_views[view].id, (void *) &line, (void *) &column, (void *) &statement, (void *) &ec);
+  } while (try_again(&ec));
+  return ec.available > 0;
+}
+
+static void add_wake(int view, int line)
+{
+  if (!is_other_breakpoint(view, line) && find_position(&g_wakes, view, line) < 0 && set_wake(view, line) == 0)
+    add_position(&g_wakes, view, line);
+}
+
+static void add_wakes(int view)
+{
+  int          statement;
+  error_code_t ec;
+
+  if (view < 0 || !is_c(&g_views[view]) || is_sql_routine(view) || (statement = statement_view(view, &ec)) < 0
+      || find_position(&g_wake_views, statement, 0) >= 0 || load_statements(statement, &ec) != 0)
+    return;
+  at_procedures(statement, add_wake);
+  add_position(&g_wake_views, statement, 0);
+}
+
+static void drop_wakes(void)
+{
+  while (g_wakes.count > 0) {
+    position_t item = g_wakes.items[g_wakes.count - 1];
+    if (is_other_breakpoint(item.view, item.line))
+      drop_wake(item.view, item.line);
+    else
+      remove_statement_breakpoint(item.view, item.line);
+  }
+}
+
+/* The program has stopped at a breakpoint. Returns 1 if it is only one of wake_watches */
+static int is_wake(int view, int statement_line)
+{
+  int          statement;
+  error_code_t ec;
+
+  if (g_wakes.count == 0 || view < 0 || (statement = statement_view(view, &ec)) < 0)
+    return 0;
+  statement_line = listed_line(&g_wakes, statement, statement_line);
+  if (find_position(&g_wakes, statement, statement_line) < 0)
+    return 0;
+  add_position(&g_woken, statement, statement_line);
+  g_wake_stops++;
+  return !is_other_breakpoint(statement, statement_line);
+}
+
+/* The handler of a stop returns */
+static void wake_watches(void)
+{
+  int i;
+  int is_watching = 0;
+
+  for (i = 0; i < MAX_WATCHES && !is_watching; i++)
+    is_watching = g_watches[i].number != 0;
+  if (!is_watching || (g_wake_view < 0 && g_wake_stops >= MAX_WAKE_STOPS)) {
+    /* A function that is called very often would make the program too slow */
+    if (is_watching && !g_is_wake_told) {
+      g_is_wake_told = 1;
+      send_log("", "The functions of the program are called very often without a change of a watched variable. To keep it fast, "
+               "IBM i now watches alone: it can miss a change by the last statement of a function");
+    }
+    drop_wakes();
+    g_wake_stops = 0;
+  } else if (g_wake_view >= 0) {
+    g_wake_stops = 0;
+    for (i = 0; i < g_woken.count; i++) {
+      position_t item = g_woken.items[i];
+      if (is_other_breakpoint(item.view, item.line))
+        continue;
+      remove_at(item.view, item.line);
+      set_wake(item.view, item.line);
+    }
+    g_woken.count = 0;
+    add_wakes(g_wake_view);
+    for (i = 0; i < MAX_WATCHES; i++)
+      if (g_watches[i].number != 0)
+        add_wakes(g_watches[i].view);
+  }
+  g_wake_view = -1;
+}
+
+/*
  * If the activation group of a program has ended, its global variables are at another place in the next call, but IBM i
  * still watches the old one (seen on 7.5). So they are watched again as soon as a procedure of their module runs: the
  * debugger only knows the variables of modules in the call stack. Until then, these procedures have a breakpoint.
@@ -388,6 +585,7 @@ static int renew_watches(int view, int statement_line, int is_breakpoint, int *i
   int          statement;
   int          is_start = -1;
   int          is_renewal;
+  int          renewal_line;
   int          i;
   error_code_t ec;
 
@@ -395,9 +593,10 @@ static int renew_watches(int view, int statement_line, int is_breakpoint, int *i
   if (view < 0 || statement_line < 1 || (statement = statement_view(view, &ec)) < 0
       || load_statements(statement, &ec) != 0 || statement_line > statement_count(statement))
     return 0;
-  is_renewal = is_breakpoint && find_position(&g_renewals, statement, statement_line) >= 0;
-  *is_unchecked = is_renewal && find_condition(statement, statement_line) >= 0;
-  is_renewal = is_renewal && find_position(&g_user, statement, statement_line) < 0 && find_position(&g_temporary, statement, statement_line) < 0;
+  renewal_line = is_breakpoint ? listed_line(&g_renewals, statement, statement_line) : 0;
+  is_renewal = is_breakpoint && find_position(&g_renewals, statement, renewal_line) >= 0;
+  *is_unchecked = is_renewal && find_condition(statement, renewal_line) >= 0;
+  is_renewal = is_renewal && !is_listed(&g_user, statement, renewal_line) && !is_listed(&g_temporary, statement, renewal_line);
   for (i = 0; i < MAX_WATCHES; i++) {
     watch_t *watch = &g_watches[i];
     view_t  *own = &g_views[watch->view];

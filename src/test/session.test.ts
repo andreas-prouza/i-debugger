@@ -40,7 +40,9 @@ class Client {
     /** SQL files with their texts */
     texts?: Record<string, string>,
     /** Called before a host program starts, with their number so far */
-    before_open?: (count: number) => Promise<void> } = {}) {
+    before_open?: (count: number) => Promise<void>,
+    /** Has IBM i ended the debugging of the job? Called for every look into the job log */
+    is_lost?: (job: string, seconds: number) => Promise<boolean> } = {}) {
     this.session = new DebugSession({
       open_host: async () => {
         await this.options.before_open?.(this.processes.length);
@@ -52,6 +54,8 @@ class Client {
       },
       current_user: async () => "me",
       end_job: async job => { this.ended_jobs.push(job); },
+      has_lost_debugging: async (job, seconds) => this.options.is_lost?.(job, seconds) ?? false,
+      lost_check: 20,
       find_files: async file => { this.searched.push(file); return this.options.files ?? []; },
       find_sql_files: async () => Object.keys(this.options.texts ?? {}),
       read_file: async file => this.options.texts?.[file] ?? Promise.reject(new Error("not found")),
@@ -716,6 +720,10 @@ test("service entry point: a condition that can't be checked ends the session, n
 test("service entry point: errors at the start", async () => {
   client = new Client();
   assert.match((await client.raw("attach", { program: "TESTLIB/ORDERS", serviceEntryPoint: { user: "NOBODY" } })).message, /CPF0609/);
+  await client.request("disconnect");
+  client = new Client();
+  await client.request("initialize");
+  assert.match((await client.raw("attach", { program: "TESTLIB/ORDERS", serviceEntryPoint: { user: "TAKEN" } })).message, /call of ORDERS by TAKEN. Most likely, another debug session .*CPF7102/);
   await client.event("terminated");
   client = new Client();
   assert.match((await client.raw("attach", { program: "TESTLIB/ORDERS", serviceEntryPoint: { procedure: "nix" } })).message, /not found/);
@@ -949,6 +957,64 @@ test("C++: the names in the call stack are those of the source", async () => {
   assert.equal((await client.until_stopped("continue")).body.reason, "data breakpoint");
   assert.equal((await client.until_stopped("stepOut")).body.reason, "step");
   assert.equal((await stack())[0], "TESTLIB/ORDERS:10");
+  await client.request("disconnect");
+});
+
+const set_text_breakpoints = (...lines: number[]) =>
+  client.request("setBreakpoints", { source: { sourceReference: TEXT }, breakpoints: lines.map(line => ({ line })) });
+
+/** FAKE_LAST: a program that runs again and again, with a watch for its global variable */
+async function attach_with_watch(kind: string, env: NodeJS.ProcessEnv = {}): Promise<void> {
+  client = new Client({ env: { FAKE_C: "1", FAKE_LAST: kind, ...env } });
+  await client.request("initialize");
+  await client.request("attach", { program: "TESTLIB/ORDERS", job: "123456/ME/LOOP" });
+  await client.event("initialized");
+  await client.request("configurationDone");
+  await client.until_stopped("setBreakpoints", { source: { sourceReference: TEXT }, breakpoints: [{ line: 6 }] });
+  await client.request("setDataBreakpoints", { breakpoints: [{ dataId: await watch("Globals", "count") }] });
+  await set_text_breakpoints();
+}
+
+test("C: a watch notices each change by the last statement of a function", async () => {
+  await attach_with_watch("1");
+  const values: number[] = [];
+  for (let i = 0; i < 4; i++) {
+    assert.equal((await client.until_stopped("continue")).body.reason, "data breakpoint");
+    values.push(+(await client.request("evaluate", { expression: "count", context: "repl" })).result);
+  }
+  assert.deepEqual(values, [0, 100, 200, 300].map(more => values[0] + more));
+
+  // A breakpoint of the user in this function stops as usual, and also after the watch was removed
+  await set_text_breakpoints(15);
+  assert.equal((await client.until_stopped("continue")).body.reason, "breakpoint");
+  await client.request("setDataBreakpoints", { breakpoints: [] });
+  assert.equal((await client.until_stopped("continue")).body.reason, "breakpoint");
+  await set_text_breakpoints(6);
+  assert.equal((await client.until_stopped("continue")).body.reason, "breakpoint");
+  assert.equal((await client.top_frame()).line, 6);
+  await client.request("disconnect");
+});
+
+test("C: the own breakpoints of a watch don't stop at a condition over several lines", async () => {
+  await attach_with_watch("1", { FAKE_PARTS: "1" });
+  for (let i = 0; i < 4; i++)
+    assert.equal((await client.until_stopped("continue")).body.reason, "data breakpoint");
+  // The host program doesn't even tell them. The extension would let the program go on
+  assert.deepEqual(client.commands.filter(command => command.startsWith("SKIP")), []);
+  // One of the user does, once in each pass
+  await set_text_breakpoints(6);
+  const reasons: string[] = [];
+  for (let i = 0; i < 4; i++)
+    reasons.push((await client.until_stopped("continue")).body.reason);
+  assert.deepEqual(reasons, ["breakpoint", "data breakpoint", "breakpoint", "data breakpoint"]);
+  await client.request("disconnect");
+});
+
+test("C: a function that is called very often doesn't make a job with a watch slow for ever", async () => {
+  await attach_with_watch("MANY");
+  assert.equal((await client.until_stopped("continue")).body.reason, "data breakpoint");
+  await client.request("continue");
+  await client.wait(message => message.event === "output" && /called very often/.test(message.body.output));
   await client.request("disconnect");
 });
 
@@ -2586,9 +2652,9 @@ test("a step out goes on after a log point in a procedure that was called", asyn
   await client.request("disconnect");
 });
 
-test("a breakpoint that stops at another statement of its line", async () => {
+test("a breakpoint that stops at another part of its statement", async () => {
   for (const view of [TEXT, LISTING]) {
-    await launch({ env: { FAKE_SAME_LINE: "1" } });
+    await launch({ env: { FAKE_SAME_LINE: "PARTS" } });
     const line = view === TEXT ? 7 : 8;
     await client.request("setBreakpoints", { source: { sourceReference: view }, breakpoints: [{ line, logMessage: "passed" }, { line: line + 3 }] });
     await client.until_stopped("configurationDone");
@@ -2596,6 +2662,187 @@ test("a breakpoint that stops at another statement of its line", async () => {
     assert.equal(outputs(/^passed/).length, 1);
     await client.request("disconnect");
   }
+});
+
+/** Lets the job run until the breakpoint in line 7 has stopped it so often */
+async function run_passes(count: number): Promise<void> {
+  assert.equal((await client.until_stopped("configurationDone")).body.reason, "breakpoint");
+  for (let i = 1; i < count; i++)
+    assert.equal((await client.until_stopped("continue")).body.reason, "breakpoint");
+  assert.equal((await client.top_frame()).line, 7);
+}
+
+for (const parts of ["1", "SHORT"]) test(`a condition over two lines stops once, ${parts}`, async () => {
+  // In every second pass, the first part can be false. So it is no solution to ignore every second stop
+  await attach_loop({ FAKE_PARTS: parts });
+  await client.request("setBreakpoints", { source: { path: MEMBER }, breakpoints: [{ line: 4, logMessage: "pass" }, { line: 7 }] });
+  await run_passes(6);
+  const passes = outputs(/^pass/).length;
+  assert.ok(passes === 6 || passes === 5, `${passes}`);         // The job runs since it was attached
+  await client.until_stopped("continue");
+  await client.until_stopped("continue");
+  assert.equal(outputs(/^pass/).length, passes + 2);
+  await client.request("disconnect");
+});
+
+test("a condition over two lines: hit count, step and condition", async () => {
+  await attach_loop({ FAKE_PARTS: "1" });
+  const set = (...breakpoints: object[]) => client.request("setBreakpoints", { source: { path: MEMBER }, breakpoints });
+  await set({ line: 7 });
+  await run_passes(1);
+  await set({ line: 7, logMessage: "seven" }, { line: 4, hitCondition: "3" });
+  assert.equal((await client.until_stopped("continue")).body.reason, "breakpoint");
+  assert.equal((await client.top_frame()).line, 5);
+  assert.equal(outputs(/^seven/).length, 2);
+  // One step for the whole statement
+  await set();
+  assert.equal((await client.until_stopped("next")).body.reason, "step");
+  assert.equal((await client.top_frame()).line, 7);
+  assert.equal((await client.until_stopped("next")).body.reason, "step");
+  assert.equal((await client.top_frame()).line, 8);
+  await client.request("disconnect");
+});
+
+test("a hit count at the first line of a condition over two lines", async () => {
+  // IBM i reports the second line
+  await attach_loop({ FAKE_PARTS: "1", FAKE_C: "1" });
+  await set_text_breakpoints(12);
+  await client.until_stopped("configurationDone");
+  await client.request("setBreakpoints", { source: { sourceReference: TEXT }, breakpoints: [{ line: 6, hitCondition: "3" }, { line: 12, logMessage: "pass" }] });
+  assert.equal((await client.until_stopped("continue")).body.reason, "breakpoint");
+  assert.equal((await client.top_frame()).line, 7);
+  assert.equal(outputs(/^pass/).length, 2);
+  // Only the log point needs the extension
+  assert.equal(client.commands.filter(command => command.startsWith("SKIP")).length, 2);
+  await client.request("disconnect");
+});
+
+test("a statement with several lines that calls a procedure with a breakpoint", async () => {
+  // Statement 3 calls ADD, and IDBG steps over it by itself
+  await attach_loop({ FAKE_SAME_LINE: "PARTS" });
+  await client.set_breakpoints(MEMBER, 5, 13);
+  await client.until_stopped("configurationDone");
+  const lines = [(await client.top_frame()).line];
+  for (let i = 0; i < 5; i++) {
+    assert.equal((await client.until_stopped("continue")).body.reason, "breakpoint");
+    lines.push((await client.top_frame()).line);
+  }
+  const from = lines[0] === 13 ? 1 : 0;
+  assert.deepEqual(lines.slice(from, from + 4), [5, 13, 5, 13]);
+  // The own step has not ended yet. A step out replaces it, and its end is no stop of its own
+  if ((await client.top_frame()).line !== 13)
+    await client.until_stopped("continue");
+  await client.set_breakpoints(MEMBER, 10);
+  assert.equal((await client.until_stopped("stepOut")).body.reason, "step");
+  assert.equal((await client.top_frame()).line, 8);
+  assert.equal((await client.until_stopped("continue")).body.reason, "breakpoint");
+  assert.equal((await client.top_frame()).line, 10);
+  await client.request("disconnect");
+});
+
+for (const kind of ["1", "LABEL"]) test(`SQL: a breakpoint at a WHILE stops in every pass, ${kind}`, async () => {
+  client = new Client({ env: { ...SQL_ENV, FAKE_WHILE: kind } });
+  await client.request("initialize");
+  await client.request("attach", { program: "TESTLIB/ORDERS", job: "123456/ME/LOOP" });
+  await client.event("initialized");
+  const source = { sourceReference: reference("*TEXT", "SQL Object Processor Root View") };
+  const set = (...breakpoints: object[]) => client.request("setBreakpoints", { source, breakpoints });
+  await set({ line: 12 });
+  await client.until_stopped("configurationDone");
+  // Statement 2 is the first check, statement 5 the next one, after the call of ADD
+  await set({ line: 7, logMessage: "at {COUNT}" }, { line: 12 });
+  await client.until_stopped("continue");
+  assert.deepEqual(outputs(/^at/).map(({ output }) => output), ["at 1\n", "at 2\n"]);
+  for (const options of [{ condition: "COUNT = 2" }, { hitCondition: "2" }]) {
+    await set({ line: 7, ...options }, { line: 12 });
+    assert.equal((await client.until_stopped("continue")).body.reason, "breakpoint");
+    const { line, id: frameId } = await client.top_frame();
+    assert.equal(line, 7);
+    assert.equal((await client.request("evaluate", { expression: "COUNT", frameId, context: "repl" })).result, "2");
+    await client.until_stopped("continue");
+    assert.equal((await client.top_frame()).line, 12);
+  }
+  // Both are gone
+  await set({ line: 12 });
+  await client.until_stopped("continue");
+  assert.equal((await client.top_frame()).line, 12);
+  await client.request("disconnect");
+});
+
+test("a breakpoint in the statement view, before any other view was used", async () => {
+  const { host } = await loop({});
+  const views = (await host.request("VIEWS")).data;
+  const statements = views.find(fields => fields.includes("*STATEMENT"));
+  assert.ok(statements);
+  assert.deepEqual((await host.request("BREAK", [statements[0], 7])).fields, ["7", "7"]);
+  await host.request("QUIT", [0]);
+});
+
+test("IBM i has ended the debugging of a job with a watch", async () => {
+  const checks: [string, number][] = [];
+  let has_watch = false;
+  client = new Client({ is_lost: async (job, seconds) => { assert.ok(has_watch); checks.push([job, seconds]); return checks.length === 3; } });
+  await client.request("initialize");
+  await client.request("attach", { program: "TESTLIB/ORDERS", job: "123456/ME/LOOP" });
+  await client.event("initialized");
+  await client.request("configurationDone");
+  assert.equal((await client.until_stopped("pause")).body.reason, "pause");
+  // No question without a watch
+  await client.request("continue");
+  await new Promise(resolve => setTimeout(resolve, 100));
+  await client.until_stopped("pause");
+  const dataId = await watch("Globals", "NAME");
+  await client.request("setDataBreakpoints", { breakpoints: [{ dataId, condition: "NAME = 'NEVER'" }] });
+  has_watch = true;
+  // At a stop, nobody asks
+  await new Promise(resolve => setTimeout(resolve, 100));
+  assert.equal(checks.length, 0);
+  await client.request("continue");
+  const { body } = await client.wait(({ event, body }) => event === "output" && /CPF1965/.test(body.output));
+  assert.equal(body.category, "important");
+  assert.match(body.output, /ended the debugging of job 123456\/ME\/LOOP .*attach to the job/);
+  assert.equal(checks[0][0], "123456/ME/LOOP");
+  assert.ok(checks[0][1] > 0 && checks[0][1] < 9);
+  // It is told once
+  await new Promise(resolve => setTimeout(resolve, 300));
+  assert.equal(checks.length, 3);
+  await client.request("disconnect");
+});
+
+test("the job log can't be read, or nothing is lost", async () => {
+  for (const is_lost of [async () => { throw new Error("no authority"); }, async () => false]) {
+    let checks = 0;
+    client = new Client({ is_lost: async () => { checks++; return is_lost(); } });
+    await client.request("initialize");
+    await client.request("attach", { program: "TESTLIB/ORDERS", job: "123456/ME/LOOP" });
+    await client.event("initialized");
+    await client.set_breakpoints(MEMBER, 7);
+    await client.until_stopped("configurationDone");
+    const dataId = await watch("Globals", "NAME");
+    await client.request("setDataBreakpoints", { breakpoints: [{ dataId, condition: "NAME = 'NEVER'" }] });
+    await client.request("setBreakpoints", { source: { path: MEMBER }, breakpoints: [] });
+    await client.request("continue");
+    await new Promise(resolve => setTimeout(resolve, 250));
+    assert.deepEqual(outputs(/CPF1965|authority/), []);
+    assert.ok(checks > 0);
+    await client.request("disconnect");
+    const before = checks;
+    await new Promise(resolve => setTimeout(resolve, 100));
+    assert.equal(checks, before);
+  }
+});
+
+test("SQL: the source is shown as SQL, the other views as C", async () => {
+  await launch({ env: { ...SQL_ENV, FAKE_SOURCE_CHANGED: "1" } });
+  const source = { sourceReference: reference("*TEXT", "SQL Object Processor Root View") };
+  await client.request("setBreakpoints", { source, breakpoints: [{ line: 7 }] });
+  await client.until_stopped("configurationDone");
+  assert.equal((await client.top_frame()).source.name, "ORDERS.sql");
+  await client.request("source", { source, ...source });
+  assert.ok(outputs(/SQL routine TESTLIB\/ORDERS was changed .* SPECIFIC$/m).length > 0);
+  await client.request("selectDebugView", (await client.request("debugViews")).views.find(({ description }: any) => /LISTING/.test(description)));
+  assert.match((await client.top_frame()).source.name, /^ORDERS \(.*\)\.c$/);
+  await client.request("disconnect");
 });
 
 test("a log point after a step has the variables of its own procedure", async () => {

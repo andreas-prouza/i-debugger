@@ -20,6 +20,12 @@ export const ACTIVE_JOBS_SQL = "SELECT JOB_NAME, JOB_TYPE, JOB_STATUS, SUBSYSTEM
   + " WHERE JOB_TYPE = 'INT' OR (JOB_TYPE = 'BCH' AND NOT (AUTHORIZATION_NAME LIKE 'Q%'"
   + ` AND SUBSYSTEM IN (${SYSTEM_SUBSYSTEMS.map(name => `'${name}'`).join(", ")})))`;
 
+/** Rows if IBM i has ended the debugging of the job in this time: CPF1965, "This job is no longer being debugged" */
+export function lost_debugging_sql(job: string, seconds: number): string {
+  return `SELECT MESSAGE_ID FROM TABLE(QSYS2.JOBLOG_INFO('${job_name(job)}')) WHERE MESSAGE_ID = 'CPF1965'`
+    + ` AND MESSAGE_TIMESTAMP > CURRENT TIMESTAMP - ${Math.ceil(seconds)} SECONDS FETCH FIRST ROW ONLY`;
+}
+
 /** 5250 sessions first, then batch jobs, the newest job number first. Rows without a valid job name are left out. */
 export function to_active_jobs(rows: Record<string, unknown>[]): ActiveJob[] {
   const text = (value: unknown) => value === null || value === undefined ? "" : String(value).trim();

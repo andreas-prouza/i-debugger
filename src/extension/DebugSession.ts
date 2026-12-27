@@ -48,6 +48,10 @@ export interface SessionEnvironment {
   /** Submit a held batch job and return its qualified name */
   submit_job(request: JobRequest): Promise<string>;
   end_job(job: string): Promise<void>;
+  /** Has IBM i ended the debugging of the job in the last seconds? It only tells that in the job log */
+  has_lost_debugging(job: string, seconds: number): Promise<boolean>;
+  /** Milliseconds until the first question for it, see watch_over */
+  lost_check?: number;
   /** User profile of the connection */
   current_user(): Promise<string>;
   /** Files in VS Code that have the name of this source: LIBRARY/FILE/MEMBER or an IFS path */
@@ -183,6 +187,9 @@ interface ServiceEntry {
 
 const START_TIMEOUT = 20_000;
 const WAIT_NOTICE = 10_000;
+/** Milliseconds until the first look into the job log and the longest time between two of them, see watch_over */
+const LOST_CHECK = 5_000;
+const LOST_CHECK_LIMIT = 60_000;
 /** Steps at the start of an SQL routine until its parameters have values. Seen: 10 to 15 */
 const PARAMETER_STEPS = 200;
 /** Milliseconds for the search of called programs, in the whole session. It can delay the start */
@@ -242,6 +249,9 @@ export class DebugSession {
   private is_called_known = false;
   /** Milliseconds that are left to search them */
   private search_time = SEARCH_TIME;
+  /** While a job with watches runs, see watch_over */
+  private lost_timer: NodeJS.Timeout | undefined;
+  private attached_at = 0;
   /** Number of stops so far */
   private stops = 0;
   /** The user has changed it since the start, 0 = that of the job */
@@ -353,6 +363,7 @@ export class DebugSession {
 
   dispose(): void {
     this.closing = true;
+    clearTimeout(this.lost_timer);
     this.catcher?.close();
     this.host?.close();
   }
@@ -550,7 +561,11 @@ export class DebugSession {
     await catcher.request("SEPSTART", [entry.type, entry.program]);
     const [view, line, procedure] = (await this.find_entry(catcher, entry.procedure)).fields;
     entry.procedure = procedure;
-    await catcher.request("SEP", [view, line, entry.user]);
+    await catcher.request("SEP", [view, line, entry.user]).catch(error => {
+      // IBM i allows only one session at a time for a procedure and a user (seen on 7.5)
+      throw error instanceof HostError && error.message_id === "CPF7102" ? new Error(`IBM i can't wait for a call of ${procedure} by ${entry.user}. `
+        + `Most likely, another debug session already waits for it: end that one first, or wait for another user profile. ${error.message}`) : error;
+    });
     this.entry = entry;
     this.output(`Waiting until a job of ${entry.user} calls ${entry.program} (${procedure})\n`);
   }
@@ -821,6 +836,7 @@ export class DebugSession {
   }
 
   private async attach_to_job(held: boolean, fields: string[]): Promise<void> {
+    this.attached_at = Date.now();
     await this.request("ATTACH", [this.job, held ? "1" : "0", ...fields]);
     this.attached = true;
     this.output(`Debugging job ${this.job}\n`);
@@ -942,8 +958,41 @@ export class DebugSession {
     await this.watches.set_start(frame, main, is_new_call, is_called);
   }
 
+  /**
+   * If a job has a watch and another session with the same program starts or ends, IBM i can end the debugging of the
+   * job (seen on 7.5). The host program isn't told. So while the program runs, look into its job log, less and less often:
+   * the job is interrupted for a moment each time.
+   */
+  private watch_over(delay = this.env.lost_check ?? LOST_CHECK): void {
+    clearTimeout(this.lost_timer);
+    this.lost_timer = setTimeout(() => void this.check_debugging(delay), delay);
+    this.lost_timer.unref();
+  }
+
+  private async check_debugging(delay: number): Promise<void> {
+    const { stops, job } = this;
+    const is_over = () => !this.host || this.closing || this.ended || this.stops !== stops || this.job !== job;
+    if (is_over())
+      return;
+    try {
+      if (this.watches.is_active && await this.env.has_lost_debugging(job, (Date.now() - this.attached_at) / 1000)) {
+        if (!is_over())
+          this.event("output", { category: "important", output: `IBM i has ended the debugging of job ${job} (CPF1965). The program runs on, but it doesn't stop any more. `
+            + "This can happen with \"Break on Value Change\" if another debug session with the same program starts or ends. "
+            + "End this session, and attach to the job to debug it again.\n" });
+        return;
+      }
+    } catch (error) {
+      this.env.log(`Job log of ${job}: ${error}`);          // For example no authority to it
+      return;
+    }
+    if (!is_over())
+      this.watch_over(Math.min(2 * delay, Math.max(delay, LOST_CHECK_LIMIT)));
+  }
+
   private async close_host(end_job: boolean): Promise<void> {
     this.closing = true;
+    clearTimeout(this.lost_timer);
     const host = this.host;
     if (this.own_job && !this.attached && end_job)
       await this.env.end_job(this.job).catch(error => this.env.log(String(error)));
@@ -989,6 +1038,7 @@ export class DebugSession {
         break;
       case "STOP":
         this.stops++;
+        clearTimeout(this.lost_timer);
         forget_pending(this.segments, this.sql_modules, this.sql_sources, this.searches);
         this.variables.forget_pending();
         if (this.entry_stopped)
@@ -1383,7 +1433,9 @@ export class DebugSession {
     const is_first = !view || this.module_views(view.index)[0]?.index === view.index;
     const name = view?.module || program;
     const title = is_first ? name : `${name} (${(view.description || view.type).replace(/[\\/]/g, "-")})`;
-    return [title, view?.language].filter(part => part).join(".");
+    // The compiler of an SQL routine is the one of C, but its first view has the SQL source
+    const extension = view && this.routine_views().includes(view.index) ? "sql" : view?.language;
+    return [title, extension].filter(part => part).join(".");
   }
 
   private view_segments(view: number): Promise<Segment[]> {
@@ -2088,6 +2140,8 @@ export class DebugSession {
   private request(command: string, args: (string | number)[] = []) {
     if (!this.host)
       throw new Error("The debug session is not active");
+    if (["GO", "STEP", "SKIP"].includes(command))
+      this.watch_over();
     return this.host.request(command, args);
   }
 

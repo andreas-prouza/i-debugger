@@ -335,7 +335,7 @@ static void cmd_source(int id, char f[][MAX_FIELD])
   int          changed = 0;
   int          from_ccsid = 0;
   iconv_t      from;
-  char         text[160];
+  char         text[400];
   error_code_t ec;
   error_code_t ignored;
   line_t       line;
@@ -387,13 +387,22 @@ static void cmd_source(int id, char f[][MAX_FIELD])
     }
     start += returned;
   }
+  /* Two routines can use the same member. If it is too short now, it belongs to the other one */
+  if (is_sql_routine(index) && start <= g_views[index].lines)
+    changed = 1;
   free(buffer);
   if (from_ccsid != 0)
     iconv_close(from);
   set_own_ccsid(g_job_ccsid, &ignored);
   if (changed) {
-    sprintf(text, "The source of %s/%s, module %s, was changed after the compilation. Lines may not match, compile it again",
-            g_views[index].lib, g_views[index].pgm, g_views[index].module);
+    if (is_sql_routine(index))      /* the source member has the name of the routine, not the specific one (seen on 7.5) */
+      sprintf(text, "The source member of the SQL routine %s/%s was changed after it was created, so its source and lines can be wrong. "
+              "If there is another routine with this name and other parameters, both use the same member: it has the source of the last "
+              "one. Create this one again, or give each of them its own name with SPECIFIC",
+              g_views[index].lib, g_views[index].pgm);
+    else
+      sprintf(text, "The source of %s/%s, module %s, was changed after the compilation. Lines may not match, compile it again",
+              g_views[index].lib, g_views[index].pgm, g_views[index].module);
     send_log("", text);
   }
   send_ok(id);
@@ -486,6 +495,11 @@ typedef struct {
 
 static pending_t *g_pending = NULL;
 
+static int is_breakpoint_pending(void)
+{
+  return g_pending != NULL && !g_pending->is_answered;
+}
+
 /*
  * The answer has the line the breakpoint really is on, and its line in the statement view. If one with a hit
  * count was there before, also its number of hits.
@@ -532,14 +546,18 @@ static void answer_pending(int view, int statement_line)
 {
   pending_t *pending = g_pending;
   int        real_line;
+  int        first;
   int        is_skipped;
 
   if (pending == NULL || pending->is_answered || view < 0 || pending->statement < 0 || !same_module(&g_views[pending->view], &g_views[view]))
     return;
   real_line = line_with_code(pending->view, pending->line, pending->statement, &is_skipped);
-  if (real_line == 0 || map_line(pending->view, real_line, pending->statement) != statement_line)
+  if (real_line == 0)
     return;
-  finish_breakpoint(pending, real_line, statement_line);
+  first = map_line(pending->view, real_line, pending->statement);
+  if (!same_statement(pending->statement, first, statement_line))
+    return;
+  finish_breakpoint(pending, real_line, first);
 }
 
 /*
@@ -590,6 +608,7 @@ static void cmd_breakpoint(int id, char f[][MAX_FIELD], int add)
     }
     drop_condition(pending.statement, statement_line);
     drop_position(&g_user, pending.statement, statement_line);
+    drop_loop(pending.statement, statement_line);
     restore_renewal(pending.statement, statement_line);
     send_position(id, line_number, statement_line, drop_counter(pending.statement, statement_line));
     return;
@@ -637,6 +656,7 @@ static void cmd_breakpoint(int id, char f[][MAX_FIELD], int add)
   }
   finish_breakpoint(&pending, real_line, statement_line);
   g_pending = outer;
+  add_loop(index, real_line > 0 ? real_line : line_number, pending.statement, statement_line, f[4]);
   if (f[4][0] != '\0')
     restore_renewal(pending.statement, statement_line);
 }

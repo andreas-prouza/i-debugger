@@ -1,5 +1,25 @@
 # Changelog
 
+## [0.5.1]
+
+The host program on IBM i needs an update; the extension offers it.
+
+New:
+
+- *Break on Value Change*: IBM i can end the debugging of a job if another debug session with the same program starts or ends. The *Debug Console* now tells you, if the job runs on for at least 5 seconds
+- The source of an SQL routine from IBM i is opened as SQL, for example `MYPROC.sql`. Before, it was colored as C
+- A second session that waits for the same service entry point tells why it can't (CPF7102)
+- If the source member of an SQL routine was changed, the message explains that several routines with the same name share it
+
+Fixed:
+
+- SQL: a breakpoint on a `WHILE` stopped twice in the first pass, and not in the later ones. It now stops once in each pass, also with a condition, a hit count or a log point
+- C, C++ and RPG: a breakpoint at a condition over several lines, at `ENDFOR` or at `ENDDO` stopped several times in one pass. The same for a step
+- SQL: after a breakpoint behind a loop with a name, the line before was shown
+- C and C++: *Break on Value Change* only stopped once if the last statement of a function changed the variable
+- The host program ended if the first breakpoint of a module was set in its statement view
+- No session could be started if the environment variable `QIBM_MULTI_THREADED` is `Y` on IBM i, for example for the whole system (CPF1992)
+
 ## [0.5.0]
 
 The host program on IBM i needs an update; the extension offers it.

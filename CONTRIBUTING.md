@@ -20,6 +20,7 @@ GitHub runs the tests for every push and pull request ([test.yml](.github/workfl
 - [docs/host-program.md](docs/host-program.md): installing and testing the host program without VS Code
 - [docs/protocol.md](docs/protocol.md): lines between the extension and the host program
 - [docs/open-bugs.md](docs/open-bugs.md): known bugs that are not fixed yet
+- [docs/FAQ.md](docs/FAQ.md): problems that i-debugger can't fix, for example errors of IBM i
 - [docs/possible-features.md](docs/possible-features.md): ideas for later
 - [docs/not-possible.md](docs/not-possible.md): ideas that can't be implemented, and why
 - [CLAUDE.md](CLAUDE.md): architecture and rules

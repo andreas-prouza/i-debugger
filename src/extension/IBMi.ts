@@ -1,5 +1,5 @@
 import * as vscode from "vscode";
-import { ACTIVE_JOBS_SQL, ActiveJob, to_active_jobs } from "../shared/jobs";
+import { ACTIVE_JOBS_SQL, ActiveJob, lost_debugging_sql, to_active_jobs } from "../shared/jobs";
 import { host_check_command, host_state, host_state_sql, HostState, is_not_authorized } from "../shared/hostProgram";
 import { find_job_name, host_command, object_name, qualified_name } from "../shared/names";
 import { search_pattern } from "../shared/sourceMap";
@@ -170,5 +170,9 @@ export class IBMiEnvironment implements SessionEnvironment {
 
   async end_job(job: string): Promise<void> {
     await (await get_connection()).runCL(`ENDJOB JOB(${job}) OPTION(*IMMED)`);
+  }
+
+  async has_lost_debugging(job: string, seconds: number): Promise<boolean> {
+    return (await (await get_connection()).runSQL(lost_debugging_sql(job, seconds))).length > 0;
   }
 }

@@ -22,6 +22,8 @@ static void *list_with_room(void *list, int count, int *capacity, size_t size)
   return grown;
 }
 
+static int is_breakpoint_pending(void);
+
 static int find_position(const positions_t *list, int view, int line)
 {
   int i;
@@ -29,6 +31,27 @@ static int find_position(const positions_t *list, int view, int line)
     if (list->items[i].view == view && list->items[i].line == line)
       return i;
   return -1;
+}
+
+/*
+ * The line of a breakpoint in this list where the program has stopped: IBM i reports the last part of a statement, see
+ * same_statement. The given line if there is none.
+ */
+static int listed_line(const positions_t *list, int view, int line)
+{
+  int i;
+
+  if (find_position(list, view, line) >= 0)
+    return line;
+  for (i = 0; i < list->count; i++)
+    if (list->items[i].view == view && same_statement(view, list->items[i].line, line))
+      return list->items[i].line;
+  return line;
+}
+
+static int is_listed(const positions_t *list, int view, int line)
+{
+  return find_position(list, view, listed_line(list, view, line)) >= 0;
 }
 
 static void add_position(positions_t *list, int view, int line)
@@ -228,6 +251,40 @@ static int parse_hit_count(const char *text, counter_t *counter)
 }
 
 /*
+ * A jump label has a statement of its own without code, for example at the end of an SQL loop with a label. IBM i then
+ * reports it for a breakpoint at the next statement (seen on 7.5). Returns the line of the breakpoint in this case,
+ * otherwise the given one. Not if there can be a breakpoint at the given one, too.
+ */
+static int skip_label(int statement, int line)
+{
+  int          number;
+  int          type;
+  char         proc[MAX_NAME];
+  char         next[MAX_NAME];
+  error_code_t ec;
+
+  if (find_position(&g_user, statement, line + 1) < 0 || find_position(&g_user, statement, line) >= 0
+      || find_position(&g_temporary, statement, line) >= 0 || find_position(&g_renewals, statement, line) >= 0
+      || is_breakpoint_pending() || has_parts(statement, line) || load_statements(statement, &ec) != 0 || line < 1 || line >= statement_count(statement))
+    return line;
+  statement_info(statement, line, &number, &type, proc);
+  if (!is_code(type))
+    return line;
+  statement_info(statement, line + 1, &number, &type, next);
+  return strcmp(proc, next) == 0 ? line + 1 : line;
+}
+
+/* The loop of a breakpoint by its second check, or by another part of that statement. -1 = none */
+static int find_loop(int statement, int line)
+{
+  int i;
+  for (i = 0; i < g_loop_count; i++)
+    if (g_loops[i].statement == statement && same_statement(statement, g_loops[i].again, line))
+      return i;
+  return -1;
+}
+
+/*
  * The counter of a breakpoint where the program has stopped, -1 = none. In SQL, a line has many statements, and
  * it can stop at another one than IBM i has told for the breakpoint.
  */
@@ -235,19 +292,33 @@ static int find_stop_counter(int view, int statement_line, int view_line)
 {
   int          i;
   int          found;
+  int          loop;
   int          statement;
   error_code_t ec;
 
   if (g_counter_count == 0 || view < 0 || (statement = statement_view(view, &ec)) < 0)
     return -1;
+  if ((loop = find_loop(statement, statement_line)) >= 0)
+    statement_line = g_loops[loop].first;
   found = find_counter(statement, statement_line);
+  for (i = 0; i < g_counter_count && found < 0; i++)
+    if (g_counters[i].statement.view == statement && same_statement(statement, g_counters[i].statement.line, statement_line))
+      found = i;                    /* IBM i reports the last part of the statement */
   for (i = 0; i < g_counter_count && found < 0 && find_position(&g_user, statement, statement_line) < 0; i++)
     if (g_counters[i].view == view && g_counters[i].line == view_line)
       found = i;
   return found;
 }
 
-static void remove_statement_breakpoint(int view, int line)
+/* A breakpoint is removed that wake_watches could have set. The next change sets it again */
+static void drop_wake(int view, int line)
+{
+  g_wake_views.count = 0;
+  drop_position(&g_wakes, view, line);
+  drop_position(&g_woken, view, line);
+}
+
+static void remove_at(int view, int line)
 {
   int          column = 1;
   int          statement;
@@ -258,6 +329,165 @@ static void remove_statement_breakpoint(int view, int line)
     QteRemoveBreakpoint((void *) &g_views[view].id, (void *) &line, (void *) &column,
                         (void *) &statement, (void *) &ec);
   } while (try_again(&ec));
+}
+
+static void remove_statement_breakpoint(int view, int line)
+{
+  remove_at(view, line);
+  drop_wake(view, line);
+}
+
+/*
+ * SQL: is this the line of a WHILE, maybe with a label? IBM i formats the source, so a statement starts in a line of
+ * its own and its words are in upper case.
+ */
+static int is_loop_line(int view, int line)
+{
+  char         buffer[16 + TEXT_WIDTH + 1];
+  int          size = 16 + TEXT_WIDTH;
+  int          count = 1;
+  int          width = TEXT_WIDTH;
+  const char  *word;
+  const char  *end;
+  error_code_t ec;
+
+  if (!is_sql_routine(view))
+    return 0;
+  init_error(&ec);
+  memset(buffer, 0, sizeof(buffer));
+  do {
+    QteRetrieveViewText((void *) buffer, (void *) &size, (void *) &g_views[view].id, (void *) &line,
+                        (void *) &count, (void *) &width, (void *) &ec);
+  } while (try_again(&ec));
+  if (get_int(buffer + 8) < 1)              /* the text is also there with the error that the source was changed */
+    return 0;
+  word = buffer + 16 + 12;                  /* sequence number */
+  word += strspn(word, " ");
+  if (word[0] == '"' && (end = strchr(word + 1, '"')) != NULL)
+    end++;
+  else
+    end = word + strcspn(word, " :(");
+  end += strspn(end, " ");
+  if (end[0] == ':')
+    word = end + 1 + strspn(end + 1, " ");
+  return strncmp(word, "WHILE", 5) == 0 && (word[5] == ' ' || word[5] == '(' || word[5] == '\0');
+}
+
+/*
+ * A WHILE of SQL is a for loop in the generated C program. Its condition is checked at two places: before the first
+ * pass, and after the last statement of the loop. IBM i only sets a breakpoint at the first one (seen on 7.5).
+ * Returns the line of the other one in the statement view, 0 = there is none.
+ */
+static int second_check(int view, int view_line, int statement, int first)
+{
+  int          line;
+  int          number;
+  int          type;
+  int          is_left = 0;
+  char         proc[MAX_NAME];
+  char         other[MAX_NAME];
+  error_code_t ec;
+
+  if (statement < 0 || first < 1 || !is_loop_line(view, view_line) || load_statements(statement, &ec) != 0
+      || first > statement_count(statement))
+    return 0;
+  statement_info(statement, first, &number, &type, proc);
+  for (line = first + 1; line <= statement_count(statement); line++) {
+    statement_info(statement, line, &number, &type, other);
+    if (strcmp(proc, other) != 0)
+      return 0;
+    if (map_line(statement, line, view) != view_line)
+      is_left = 1;
+    else if (is_left)
+      return line;
+  }
+  return 0;
+}
+
+static void remove_second_check(int statement, int line)
+{
+  remove_statement_breakpoint(statement, line);
+  drop_condition(statement, line);
+  drop_position(&g_user, statement, line);
+}
+
+/* The breakpoint at the first check was removed */
+static void drop_loop(int statement, int first)
+{
+  int i;
+  for (i = 0; i < g_loop_count; i++) {
+    if (g_loops[i].statement == statement && g_loops[i].first == first) {
+      int again = g_loops[i].again;
+      g_loops[i] = g_loops[--g_loop_count];
+      g_list_changes++;
+      remove_second_check(statement, again);
+      return;
+    }
+  }
+}
+
+/* The client has set a breakpoint: if it is at a WHILE, also set the second one. Condition: empty = none */
+static void add_loop(int view, int view_line, int statement, int first, const char *condition)
+{
+  int          again = second_check(view, view_line, statement, first);
+  int          changes;
+  int          capacity;
+  int          column = 1;
+  int          line;
+  int          size;
+  int          i;
+  char         command[MAX_FIELD + 64];
+  char        *result;
+  void        *grown;
+  error_code_t ec;
+
+  if (again == 0)
+    return;
+  do {
+    changes = g_list_changes;
+    if (find_position(&g_user, statement, first) < 0)
+      return;                       /* the client has removed the breakpoint at a stop in the meantime */
+    for (i = 0; i < g_loop_count && (g_loops[i].statement != statement || g_loops[i].first != first); i++)
+      ;
+    if (i < g_loop_count)
+      break;
+    capacity = g_loop_capacity;
+    grown = list_with_room(g_loops, i, &capacity, sizeof(loop_t));
+    if (grown == NULL)
+      return;
+  } while (changes != g_list_changes);
+  if (i == g_loop_count) {
+    g_loops = (loop_t *) grown;
+    g_loop_capacity = capacity;
+    g_loops[i].statement = statement;
+    g_loops[i].first = first;
+    g_loops[i].again = again;
+    g_loop_count = i + 1;
+    g_list_changes++;
+  }
+
+  init_error(&ec);
+  if (condition[0] != '\0') {
+    sprintf(command, "BREAK %d WHEN %s", again, condition);
+    add_condition(statement, again, statement, command);
+  } else {
+    drop_condition(statement, again);
+  }
+  add_position(&g_user, statement, again);
+  if (condition[0] != '\0') {
+    result = submit_command(statement, command, &size, &ec);
+    free(result);
+  } else {
+    do {
+      QteAddBreakpoint((void *) &g_views[statement].id, (void *) &again, (void *) &column, (void *) &line, (void *) &ec);
+    } while (try_again(&ec));
+  }
+  if (ec.available > 0) {
+    drop_loop(statement, first);
+    log_api_error("The breakpoint at the WHILE only stops before the first pass", &ec);
+  } else if (find_position(&g_user, statement, first) < 0) {
+    remove_second_check(statement, again);      /* removed at a stop while the API was running */
+  }
 }
 
 /* A breakpoint of the client had no condition for some time. Set it again as the client wants it */
