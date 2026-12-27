@@ -1,14 +1,20 @@
 import * as crypto from "node:crypto";
 import * as vscode from "vscode";
-import { HOST_FILES, install_commands } from "../shared/hostProgram";
+import { HOST_FILES, host_checksum, install_commands } from "../shared/hostProgram";
 import { get_host_state, host_library, run_shell } from "./IBMi";
 
 const INSTALL = "Install";
 const UPDATE = "Update";
+const START = "Start Anyway";
 const DETAILS = "Show Details";
 
+/** The files of the host program that come with this extension, in the order of HOST_FILES */
+async function read_files(context: vscode.ExtensionContext): Promise<Uint8Array[]> {
+  return Promise.all(HOST_FILES.map(file => vscode.workspace.fs.readFile(vscode.Uri.joinPath(context.extensionUri, "host", file))));
+}
+
 /** Upload the source of the host program and build it. Returns true if it worked. */
-async function install(context: vscode.ExtensionContext, output: vscode.LogOutputChannel, library: string): Promise<boolean> {
+async function install(files: Uint8Array[], output: vscode.LogOutputChannel, library: string): Promise<boolean> {
   const commands = install_commands(library, crypto.randomBytes(8).toString("hex"));
   const run = async (command: string, input?: Uint8Array) => {
     const { code, text } = await run_shell(command, input);
@@ -23,16 +29,18 @@ async function install(context: vscode.ExtensionContext, output: vscode.LogOutpu
       progress.report({ message: "Copying the host program to IBM i..." });
       await run(commands.create);
       try {
-        for (const file of HOST_FILES)
-          await run(commands.write(file), await vscode.workspace.fs.readFile(vscode.Uri.joinPath(context.extensionUri, "host", file)));
+        for (const [index, file] of HOST_FILES.entries())
+          await run(commands.write(file), files[index]);
         progress.report({ message: `Building ${library}/IDBG...` });
         await run(commands.build);
       } finally {
         await run_shell(commands.remove).catch(error => output.warn(String(error)));
       }
     });
-    if (await get_host_state(library) !== "current")
-      throw new Error("The build has ended, but the program was not created");
+    const state = await get_host_state(library, host_checksum(files));
+    if (state !== "current")
+      throw new Error(state === "changed" ? "The build has ended, but the program was built from other sources"
+        : "The build has ended, but the program was not created");
     return true;
   } catch (error) {
     const text = error instanceof Error ? error.message : String(error);
@@ -49,9 +57,11 @@ async function install(context: vscode.ExtensionContext, output: vscode.LogOutpu
  */
 export async function ensure_host(context: vscode.ExtensionContext, output: vscode.LogOutputChannel, always = false): Promise<boolean> {
   const library = host_library();
+  let files;
   let state;
   try {
-    state = await get_host_state(library);
+    files = await read_files(context);
+    state = await get_host_state(library, host_checksum(files));
   } catch (error) {
     // Not connected, or no SQL. The start of the session shows what is wrong.
     output.warn(`Check of the host program: ${error instanceof Error ? error.message : String(error)}`);
@@ -62,6 +72,10 @@ export async function ensure_host(context: vscode.ExtensionContext, output: vsco
   }
   if (state === "current" && !always)
     return true;
+  if (state === "no authority") {
+    void vscode.window.showErrorMessage(`You have no authority to ${library}/IDBG on this IBM i. You need *USE for the library and the program. Or choose another library in the setting i-debugger.hostLibrary.`);
+    return false;
+  }
   if (state === "other program") {
     void vscode.window.showErrorMessage(`${library}/IDBG exists on this IBM i, but it is not the host program of i-debugger. Choose another library in the setting i-debugger.hostLibrary.`);
     return false;
@@ -74,20 +88,25 @@ export async function ensure_host(context: vscode.ExtensionContext, output: vsco
   }
 
   const button = state === "missing" ? INSTALL : UPDATE;
+  // Other users of the library can have another build of the same version. It must be possible to work with it.
+  const buttons = state === "changed" && !always ? [button, START] : [button];
   const choice = await vscode.window.showInformationMessage(
     state === "missing" ? "Install the host program of i-debugger on this IBM i?"
-      : state === "outdated" ? "Update the host program of i-debugger on this IBM i?"
+      : state === "outdated" || state === "changed" ? "Update the host program of i-debugger on this IBM i?"
       : "The host program of i-debugger is up to date. Build it again?",
     {
       modal: true,
       detail: (state === "missing"
         ? `Debugging needs the program ${library}/IDBG. i-debugger copies its source to IBM i and compiles it there. The library is created if it doesn't exist.`
-        : `${library}/IDBG is compiled again. Debug sessions that use it now, also those of other users, will fail.`)
+        : (state === "changed" ? `${library}/IDBG has the version of this extension, but it was built from other sources. ` : "")
+          + `${library}/IDBG is compiled again. Debug sessions that use it now, also those of other users, will fail.`)
         + " This needs the ILE C compiler and takes a few seconds.",
-    }, button);
+    }, ...buttons);
+  if (choice === START)
+    return true;
   if (choice !== button)
     return false;
-  const installed = await install(context, output, library);
+  const installed = await install(files, output, library);
   if (installed)
     void vscode.window.showInformationMessage(`${library}/IDBG is installed.`);
   return installed;

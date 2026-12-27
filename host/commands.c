@@ -75,7 +75,18 @@ static void append_list(char *command, const char *keyword, const char *list)
   strcat(command, ")");
 }
 
-/* ATTACH job held update-production programs service-programs */
+/* Keep the name of the first program of a list */
+static void first_program(const char *list)
+{
+  const char *name = strchr(list, '/');
+
+  name = name != NULL ? name + 1 : list;
+  sprintf(g_main_pgm, "%.*s", (int) (strcspn(name, ",") < 10 ? strcspn(name, ",") : 10), name);
+}
+
+static void restore_renewal(int view, int line);
+
+/* ATTACH job held update-production programs service-programs ccsid */
 static void cmd_attach(int id, char f[][MAX_FIELD])
 {
   char         command[2 * MAX_FIELD + 256];
@@ -91,6 +102,8 @@ static void cmd_attach(int id, char f[][MAX_FIELD])
   }
   strcpy(g_job, f[2]);
   g_held = f[3][0] == '1';
+  g_wanted_ccsid = atoi(f[7]);
+  first_program(f[5]);
 
   sprintf(command, "STRSRVJOB JOB(%s)", g_job);
   if (run_cl(command, &ec) != 0) {
@@ -112,6 +125,7 @@ static void cmd_attach(int id, char f[][MAX_FIELD])
     return;
   }
   g_attached = 1;
+  use_job_ccsid();                  /* not before STRDBG: that converts the listings */
 
   if (!g_held) {
     start_source_debug(1);
@@ -128,6 +142,29 @@ static void cmd_attach(int id, char f[][MAX_FIELD])
     return;
   }
   send_ok(id);
+}
+
+/* CCSID number: use another CCSID for the texts of the debugged job from now on, 0 = that of the job. The answer has it */
+static void cmd_ccsid(int id, char f[][MAX_FIELD])
+{
+  int          wanted = atoi(f[2]);
+  int          before = g_job_ccsid;
+  error_code_t ec;
+  error_code_t ignored;
+  line_t       line;
+
+  if (wanted > 0 && take_ccsid(wanted, &ec) != 0) {
+    take_ccsid(before, &ignored);
+    send_api_error(id, &ec);
+    return;
+  }
+  g_wanted_ccsid = wanted;
+  g_refused_ccsid = 0;
+  use_job_ccsid();
+  begin(&line, "R", id);
+  put(&line, "OK");
+  put_int(&line, g_job_ccsid);
+  send_line(&line);
 }
 
 /* Usual file extension for the language of a view. The compiler IDs are documented by IBM. */
@@ -160,8 +197,6 @@ static void cmd_views(int id)
 
   load_views();
   for (i = 0; i < g_view_count; i++) {
-    if (strcmp(g_views[i].view_type, "*STATEMENT") == 0)
-      continue;
     begin(&line, "D", id);
     put_int(&line, i);
     put(&line, g_views[i].pgm);
@@ -180,92 +215,33 @@ static void cmd_views(int id)
 static void cmd_files(int id, char f[][MAX_FIELD])
 {
   int          index;
-  char         small_text[8];
-  char         small_files[8];
-  char        *text;
-  char        *files;
-  int          text_size = 8;
-  int          files_size = 8;
-  int          count;
-  int          file_count;
   int          i;
   error_code_t ec;
-  line_t       line;
 
   if (!valid_view(id, f[2], &index))
     return;
-  if (register_view(index, &ec) != 0) {
-    send_api_error(id, &ec);
+  if (register_view(index, &ec) != 0 || load_files(index, &ec) != 0) {
+    if (ec.available > 0)
+      send_api_error(id, &ec);
+    else
+      send_error(id, "", "Not enough storage");
     return;
   }
-  init_error(&ec);
-  QteRetrieveViewFile((void *) small_text, (void *) &text_size, (void *) small_files, (void *) &files_size,
-                      (void *) "RVFN0100", (void *) &g_views[index].id, (void *) &ec);
-  if (ec.available > 0) {
-    send_api_error(id, &ec);
-    return;
-  }
-  text_size = get_int(small_text + 4);
-  files_size = get_int(small_files + 4);
-  if (text_size < 12)
-    text_size = 12;
-  if (files_size < 12)
-    files_size = 12;
-  text = (char *) calloc(1, (size_t) text_size);
-  files = (char *) calloc(1, (size_t) files_size);
-  if (text == NULL || files == NULL) {
-    free(text);
-    free(files);
-    send_error(id, "", "Not enough storage");
-    return;
-  }
-  init_error(&ec);
-  QteRetrieveViewFile((void *) text, (void *) &text_size, (void *) files, (void *) &files_size,
-                      (void *) "RVFN0100", (void *) &g_views[index].id, (void *) &ec);
-  if (ec.available > 0) {
-    send_api_error(id, &ec);
-    free(text);
-    free(files);
-    return;
-  }
+  for (i = 0; i < segment_count(index); i++) {
+    int    file;
+    int    first;
+    int    count;
+    char   name[MAX_PATH_NAME];
+    line_t line;
 
-  count = get_int(text + 8);
-  file_count = get_int(files + 8);
-  for (i = 0; i < count && 12 + (i + 1) * 12 <= text_size; i++) {
-    const char *segment = text + 12 + i * 12;
-    int         file = get_int(segment);
-    char        name[1024];
-
-    name[0] = '\0';
-    /* Index 0 is the first file, -1 is text without a file. The names follow the entries, */
-    /* and their offsets count from there.                                                  */
-    if (file >= 0 && file < file_count && 12 + file_count * 32 <= files_size) {
-      const char *entry = files + 12 + file * 32;
-      int         offset = 12 + file_count * 32 + get_int(entry);
-      int         len = get_int(entry + 4);
-      if (offset >= 0 && len >= 0 && offset + len <= files_size) {
-        if (memcmp(entry + 8, "RTVF0100", 8) == 0 && len >= 30) {
-          char file_name[11];
-          char lib[11];
-          char member[11];
-          from_api(file_name, files + offset, 10);
-          from_api(lib, files + offset + 10, 10);
-          from_api(member, files + offset + 20, 10);
-          sprintf(name, "%s/%s/%s", lib, file_name, member);
-        } else {
-          from_api(name, files + offset, len < (int) sizeof(name) - 1 ? len : (int) sizeof(name) - 1);
-        }
-      }
-    }
+    segment_info(index, i, &file, name, &first, &count);
     begin(&line, "D", id);
     put_int(&line, file);
     put(&line, name);
-    put_int(&line, get_int(segment + 4));
-    put_int(&line, get_int(segment + 8));
+    put_int(&line, first);
+    put_int(&line, count);
     send_line(&line);
   }
-  free(text);
-  free(files);
   send_ok(id);
 }
 
@@ -273,6 +249,79 @@ static void cmd_files(int id, char f[][MAX_FIELD])
 static int source_changed(const error_code_t *ec)
 {
   return memcmp(ec->msgid, "CPF9566", 7) == 0 || memcmp(ec->msgid, "CPF9597", 7) == 0;
+}
+
+static int count_missing(const char *buffer, int size)
+{
+  int len = get_int(buffer + 8) * get_int(buffer + 12);
+  int count = 0;
+  int i;
+
+  for (i = 16; i < 16 + len && i < size; i++)
+    count += buffer[i] == g_job_sub;
+  return count;
+}
+
+/* Read lines of a view while this job has a CCSID. Returns 0 if it worked. */
+static int read_lines(int index, int start, char *buffer, int size, int ccsid, error_code_t *ec)
+{
+  int count = TEXT_CHUNK;
+  int width = TEXT_WIDTH;
+  int tries;
+
+  for (tries = 0; tries < 5; tries++) {
+    if (set_own_ccsid(ccsid, ec) != 0)
+      return 1;
+    init_error(ec);
+    memset(buffer, 0, (size_t) size);
+    do {
+      QteRetrieveViewText((void *) buffer, (void *) &size, (void *) &g_views[index].id, (void *) &start,
+                          (void *) &count, (void *) &width, (void *) ec);
+    } while (try_again(ec));
+    if (g_own_ccsid == ccsid)       /* otherwise, a stop has changed it in the meantime */
+      return ec->available > 0 && !source_changed(ec);
+  }
+  return 1;
+}
+
+/*
+ * Read lines of a view, and return the CCSID of the text, 0 = error. IBM i converts a source to the CCSID of this job,
+ * and characters that this one doesn't have are lost. That of the user is most likely the best one, better than that of
+ * the debugged job. If there are characters missing, the CCSIDs with several bytes have more of them, also letters with
+ * accents. This doesn't help for a listing, because it was converted before, see register_view.
+ */
+static int read_text(int index, int start, char *buffer, int size, error_code_t *ec)
+{
+  int   ccsids[5];
+  int   best = g_first_ccsid;
+  int   missing;
+  int   i;
+  char *other;
+
+  ccsids[0] = g_job_ccsid;
+  ccsids[1] = 1399;
+  ccsids[2] = 1388;
+  ccsids[3] = 1364;
+  ccsids[4] = 1371;
+  if (read_lines(index, start, buffer, size, best, ec) != 0)
+    return 0;
+  missing = count_missing(buffer, size);
+  if (missing == 0 || (other = (char *) malloc((size_t) size)) == NULL)
+    return best;
+  for (i = 0; i < 5 && missing > 0; i++) {
+    error_code_t ignored;
+    int          count;
+    if (ccsids[i] == best || read_lines(index, start, other, size, ccsids[i], &ignored) != 0)
+      continue;
+    count = count_missing(other, size);
+    if (count < missing) {
+      missing = count;
+      best = ccsids[i];
+      memcpy(buffer, other, (size_t) size);
+    }
+  }
+  free(other);
+  return best;
 }
 
 /* SOURCE view: all lines of a view */
@@ -284,8 +333,11 @@ static void cmd_source(int id, char f[][MAX_FIELD])
   char        *buffer;
   int          skip;
   int          changed = 0;
+  int          from_ccsid = 0;
+  iconv_t      from;
   char         text[160];
   error_code_t ec;
+  error_code_t ignored;
   line_t       line;
 
   if (!valid_view(id, f[2], &index))
@@ -302,22 +354,23 @@ static void cmd_source(int id, char f[][MAX_FIELD])
   skip = strcmp(g_views[index].view_type, "*TEXT") == 0 ? 12 : 0;    /* sequence number */
 
   while (start <= g_views[index].lines) {
-    int count = TEXT_CHUNK;
-    int width = TEXT_WIDTH;
     int returned;
     int returned_width;
     int i;
+    int ccsid = read_text(index, start, buffer, size, &ec);
 
-    init_error(&ec);
-    memset(buffer, 0, (size_t) size);
-    QteRetrieveViewText((void *) buffer, (void *) &size, (void *) &g_views[index].id, (void *) &start,
-                        (void *) &count, (void *) &width, (void *) &ec);
-    if (ec.available > 0 && source_changed(&ec)) {
-      changed = 1;
-    } else if (ec.available > 0) {
+    if (ccsid == 0) {
+      set_own_ccsid(g_job_ccsid, &ignored);
       send_api_error(id, &ec);
       free(buffer);
       return;
+    }
+    changed |= ec.available > 0;
+    if (ccsid != from_ccsid) {
+      if (from_ccsid != 0)
+        iconv_close(from);
+      from = open_iconv(ccsid);
+      from_ccsid = ccsid;
     }
     returned = get_int(buffer + 8);
     returned_width = get_int(buffer + 12);
@@ -329,12 +382,15 @@ static void cmd_source(int id, char f[][MAX_FIELD])
       while (len > skip && (row[len - 1] == ' ' || row[len - 1] == '\0'))
         len--;
       begin(&line, "D", id);
-      put_n(&line, row + skip, len > skip ? len - skip : 0);
+      put_converted(&line, from, row + skip, len > skip ? len - skip : 0);
       send_line(&line);
     }
     start += returned;
   }
   free(buffer);
+  if (from_ccsid != 0)
+    iconv_close(from);
+  set_own_ccsid(g_job_ccsid, &ignored);
   if (changed) {
     sprintf(text, "The source of %s/%s, module %s, was changed after the compilation. Lines may not match, compile it again",
             g_views[index].lib, g_views[index].pgm, g_views[index].module);
@@ -365,7 +421,9 @@ static void cmd_map(int id, char f[][MAX_FIELD])
     send_api_error(id, &ec);
     return;
   }
-  statement_line = map_line(from, atoi(f[3]), statement);
+  statement_line = exact_line(f[3]);
+  if (statement_line <= 0)
+    statement_line = map_line(from, atoi(f[3]), statement);
   begin(&line, "R", id);
   put(&line, "OK");
   put_int(&line, statement_line > 0 ? map_line(statement, statement_line, to) : 0);
@@ -385,11 +443,16 @@ static char *debug_command(int id, int view, const char *command, int *size)
   return result;
 }
 
-/* The next line with code, starting with the given one. 0 = none */
-static int line_with_code(int view, int line, int statement)
+/*
+ * The next line with code, starting with the given one. 0 = none
+ * In C, the lines above the first statement of a function can map to the first statement of a header that this view
+ * doesn't have (seen on 7.5). They are skipped, and is_skipped tells it.
+ */
+static int line_with_code(int view, int line, int statement, int *is_skipped)
 {
   int last = line + 500;
 
+  *is_skipped = 0;
   if (last > g_views[view].lines)
     last = g_views[view].lines;
   for (; line <= last; line++) {
@@ -397,6 +460,10 @@ static int line_with_code(int view, int line, int statement)
     int statement_line = map_line(view, line, statement);
     if (statement_line > 0) {
       int real_line = map_line(statement, statement_line, view);
+      if (is_c(&g_views[view]) && is_in_other_file(view, real_line > 0 ? real_line : line, statement, statement_line)) {
+        *is_skipped = 1;
+        continue;
+      }
       return real_line > 0 ? real_line : line;
     }
   }
@@ -404,20 +471,93 @@ static int line_with_code(int view, int line, int statement)
 }
 
 /*
- * BREAK view line condition / CLEAR view line
- * The answer has the line the breakpoint really is on, and its line in the statement view:
- * breakpoints in several views can be the same one.
+ * The BREAK that runs at the moment. The job can come to the breakpoint before its answer is sent: then the
+ * stop handler runs inside of this command, and the answer would only follow when the program goes on.
+ */
+typedef struct {
+  int         id;
+  int         view;
+  int         line;
+  int         statement;            /* the statement view */
+  const char *command;              /* with a condition, otherwise NULL */
+  int         is_answered;
+  counter_t   counter;              /* kind HIT_NONE: no hit count */
+} pending_t;
+
+static pending_t *g_pending = NULL;
+
+/*
+ * The answer has the line the breakpoint really is on, and its line in the statement view. If one with a hit
+ * count was there before, also its number of hits.
+ */
+static void send_position(int id, int real_line, int statement_line, int hits)
+{
+  line_t line;
+
+  begin(&line, "R", id);
+  put(&line, "OK");
+  put_int(&line, real_line);
+  put_int(&line, statement_line);
+  if (hits >= 0)
+    put_int(&line, hits);
+  send_line(&line);
+}
+
+static void finish_breakpoint(pending_t *pending, int real_line, int statement_line)
+{
+  int hits;
+
+  if (pending->is_answered)         /* by the stop handler */
+    return;
+  if (pending->command != NULL)
+    add_condition(pending->statement, statement_line, pending->view, pending->command);
+  else
+    drop_condition(pending->statement, statement_line);
+  add_position(&g_user, pending->statement, statement_line);
+  hits = drop_counter(pending->statement, statement_line);
+  if (pending->counter.kind != HIT_NONE) {
+    pending->counter.statement.view = pending->statement;
+    pending->counter.statement.line = statement_line;
+    pending->counter.view = pending->view;
+    pending->counter.line = real_line > 0 ? real_line : pending->line;
+    add_counter(&pending->counter);
+  }
+  send_position(pending->id, real_line > 0 ? real_line : pending->line, statement_line, hits);
+  /* Not earlier: the handler can come right before the line is written. The client ignores a second answer. */
+  pending->is_answered = 1;
+}
+
+/* The program has stopped at the breakpoint that is set at the moment: answer now */
+static void answer_pending(int view, int statement_line)
+{
+  pending_t *pending = g_pending;
+  int        real_line;
+  int        is_skipped;
+
+  if (pending == NULL || pending->is_answered || view < 0 || pending->statement < 0 || !same_module(&g_views[pending->view], &g_views[view]))
+    return;
+  real_line = line_with_code(pending->view, pending->line, pending->statement, &is_skipped);
+  if (real_line == 0 || map_line(pending->view, real_line, pending->statement) != statement_line)
+    return;
+  finish_breakpoint(pending, real_line, statement_line);
+}
+
+/*
+ * BREAK view line condition hit-count hits / CLEAR view line
+ * Breakpoints in several views can be the same one, only the line in the statement view tells it.
  */
 static void cmd_breakpoint(int id, char f[][MAX_FIELD], int add)
 {
+  char         command[MAX_FIELD + 64];
   int          index;
   int          line_number;
   int          column = 1;
   int          statement_line = 0;
-  int          statement;
   int          real_line = 0;
+  int          is_skipped = 0;
+  pending_t    pending;
+  pending_t   *outer = g_pending;    /* the client can set others at the stop */
   error_code_t ec;
-  line_t       line;
 
   if (!valid_view(id, f[2], &index))
     return;
@@ -426,50 +566,99 @@ static void cmd_breakpoint(int id, char f[][MAX_FIELD], int add)
     send_api_error(id, &ec);
     return;
   }
-  statement = statement_view(index, &ec);
+  pending.id = id;
+  pending.view = index;
+  pending.line = line_number;
+  pending.statement = statement_view(index, &ec);
+  pending.command = NULL;
+  pending.is_answered = 0;
+  if (parse_hit_count(add ? f[5] : "", &pending.counter) != 0) {
+    send_error(id, "", "Wrong hit count");
+    return;
+  }
+  pending.counter.hits = atoi(f[6]);
 
-  if (add && f[4][0] != '\0') {
-    char  command[MAX_FIELD + 64];
-    char *result;
-    int   size;
-
-    if (statement >= 0)
-      real_line = line_with_code(index, line_number, statement);
-    if (real_line == 0) {
-      send_error(id, "", "There is no code at or after this line");
-      return;
-    }
-    sprintf(command, "BREAK %d WHEN %s", real_line, f[4]);
-    result = debug_command(id, index, command, &size);
-    if (result == NULL)
-      return;
-    free(result);
-    statement_line = map_line(index, real_line, statement);
-    add_condition(statement, statement_line, index, command);
-  } else {
-    init_error(&ec);
-    if (add)
-      QteAddBreakpoint((void *) &g_views[index].id, (void *) &line_number, (void *) &column,
-                       (void *) &statement_line, (void *) &ec);
-    else
+  init_error(&ec);
+  if (!add) {
+    do {
       QteRemoveBreakpoint((void *) &g_views[index].id, (void *) &line_number, (void *) &column,
                           (void *) &statement_line, (void *) &ec);
+    } while (try_again(&ec));
     if (ec.available > 0) {
       send_api_error(id, &ec);
       return;
     }
-    if (add && statement >= 0)
-      real_line = map_line(statement, statement_line, index);
-    drop_condition(statement, statement_line);
+    drop_condition(pending.statement, statement_line);
+    drop_position(&g_user, pending.statement, statement_line);
+    restore_renewal(pending.statement, statement_line);
+    send_position(id, line_number, statement_line, drop_counter(pending.statement, statement_line));
+    return;
   }
 
-  if (add)
-    add_position(&g_user, statement, statement_line);
-  else
-    drop_position(&g_user, statement, statement_line);
-  begin(&line, "R", id);
-  put(&line, "OK");
-  put_int(&line, real_line > 0 ? real_line : line_number);
-  put_int(&line, statement_line);
-  send_line(&line);
+  if (pending.statement >= 0 && (f[4][0] != '\0' || is_c(&g_views[index])))
+    real_line = line_with_code(index, line_number, pending.statement, &is_skipped);
+  if (real_line == 0 && (f[4][0] != '\0' || is_skipped)) {
+    send_error(id, "", "There is no code at or after this line");
+    return;
+  }
+  if (f[4][0] != '\0') {
+    char *result;
+    int   size;
+
+    sprintf(command, "BREAK %d WHEN %s", real_line, f[4]);
+    pending.command = command;
+    g_pending = &pending;
+    result = submit_command(index, command, &size, &ec);
+    if (result == NULL) {
+      g_pending = outer;
+      if (ec.available > 0)
+        send_api_error(id, &ec);
+      else
+        send_error(id, "", "Not enough storage");
+      return;
+    }
+    free(result);
+    statement_line = map_line(index, real_line, pending.statement);
+  } else {
+    if (is_skipped)
+      line_number = real_line;
+    g_pending = &pending;
+    do {
+      QteAddBreakpoint((void *) &g_views[index].id, (void *) &line_number, (void *) &column,
+                       (void *) &statement_line, (void *) &ec);
+    } while (try_again(&ec));
+    if (ec.available > 0) {
+      g_pending = outer;
+      send_api_error(id, &ec);
+      return;
+    }
+    if (pending.statement >= 0)
+      real_line = map_line(pending.statement, statement_line, index);
+  }
+  finish_breakpoint(&pending, real_line, statement_line);
+  g_pending = outer;
+  if (f[4][0] != '\0')
+    restore_renewal(pending.statement, statement_line);
+}
+
+/*
+ * COUNT view line hits: add hits to a breakpoint with a hit count. The client has counted them, because it had to
+ * check the condition. The answer is the new number.
+ */
+static void cmd_count(int id, char f[][MAX_FIELD])
+{
+  int    i;
+  line_t line;
+
+  for (i = 0; i < g_counter_count; i++) {
+    if (g_counters[i].view == atoi(f[2]) && g_counters[i].line == atoi(f[3])) {
+      g_counters[i].hits += atoi(f[4]);
+      begin(&line, "R", id);
+      put(&line, "OK");
+      put_int(&line, g_counters[i].hits);
+      send_line(&line);
+      return;
+    }
+  }
+  send_error(id, "", "There is no breakpoint with a hit count");
 }

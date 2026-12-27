@@ -1,19 +1,40 @@
-import { is_c } from "../shared/condition";
+import { check_condition, Comparison, Condition, debugger_condition, is_assignment, is_c, is_text, literal_value } from "../shared/condition";
 import { global_names } from "../shared/cSource";
-import { find_sql_variable, internal_variables, resolve_sql_names, SqlVariable, sql_variables } from "../shared/sqlRoutine";
-import { C_CHARACTER, debug_name, element_name, encoded_assignments, expression_parts, is_character, is_null, is_null_pointer, is_partial, join_values,
-  parse_variable, POINTER_TYPE, preview, quote, shown_value, structure_path, full_path, text_assignment, tree_level, unquote, value_level, value_path, Variable,
-  whole_value } from "../shared/variables";
+import { table_counters } from "../shared/cobolSource";
+import { copy_members, CopyMember, file_names, opm_names, opm_variables } from "../shared/opmSource";
+import { find_sql_variable, internal_variables, mark_nearest, resolve_sql_names, SqlVariable, sql_variables } from "../shared/sqlRoutine";
+import { decimal_format, is_number, is_same_packed, packed, packed_bytes } from "../shared/decimal";
+import { assignment_groups, c_text_assignment, CCSID_HEX, C_CHARACTER, debug_name, element_name, element_of, expression_parts, full_path, has_own_blank, hexadecimal, is_address, is_character, is_null,
+  is_null_pointer, is_partial, is_precompiler_field, join_values, length_bytes, length_field, LENGTH_STORAGE, nested_expression, other_character, parse_variable, part_assignments, POINTER_TYPE, preview, quote, readable_start, shown_value,
+  single_literal, structure_path, text_assignment, text_capacity, text_part, text_units, TextStorage, tree_level, unquote, value_level, value_path, Variable, whole_value } from "../shared/variables";
 import { HostAnswer, HostError } from "./HostClient";
-import { Frame, SessionContext } from "./sessionTypes";
+import { Frame, frame_position, SessionContext } from "./sessionTypes";
+
+interface ElementContainer {
+  expression: string;
+  array: string;
+  indexes: number;
+  path: string[];
+}
+
+/** Which elements of an array the program uses: the current occurrence of OCCURS, or the current number of elements */
+interface ArrayUse {
+  current?: number;
+  used?: number;
+}
 
 /** What VS Code can expand in the Variables view. Only valid until the program continues. */
 type Container = { frame: Frame } & (
   /** Hidden: global variables that have the name of a local one. The debugger only finds the local one. */
   | { kind: "structure", variables: Variable[], path: string, hidden?: Set<string> }
   | { kind: "array", variable: Variable, indexes: number[] }
-  /** Whatever EVAL returns: an element of an array of data structures, or a watched expression. Path: labels down to this entry */
-  | { kind: "element", expression: string, array: string, is_element: boolean, path: string[] }
+  /**
+   * Whatever EVAL returns: an element of an array of data structures, or a watched expression. Path: labels down to this
+   * entry. Indexes: number of those of the element, 0 = it is none
+   */
+  | ElementContainer & { kind: "element" }
+  /** An array of data structures inside of such an element. Last: its highest index */
+  | ElementContainer & { kind: "elements", last: number }
   | { kind: "sql", variables: SqlVariable[] }
   | { kind: "message", text: string }
   /** C: the global variables of a source, or what a pointer points to. Only read when it is expanded. */
@@ -36,10 +57,9 @@ interface Target {
   expression: string;
   type: number;
   is_partial: boolean;
-  /** The text has another CCSID, see encoded_assignments */
-  encoding?: { ccsid: number, size: number };
-  /** Of a variable in SQL: a negative number means NULL */
-  indicator?: string;
+  /** An array of characters in C, with its size */
+  c_text?: number;
+  sql?: SqlVariable;
 }
 
 /** Bytes of the text a pointer in C points to that are shown. The length of an array is known. */
@@ -47,20 +67,53 @@ const TEXT_LENGTH = 256;
 const MAX_TEXT_LENGTH = 65535;
 /** The debugger may return only this much of a text */
 const EVAL_LENGTH = 1024;
+/** Characters of a text in one request TEXT: a field has up to 2047 bytes */
+const TEXT_PART = 500;
 /** Length of the expressions in one request. The host program reads up to 2047 bytes per field. */
 const EXPRESSIONS_LENGTH = 1500;
+const NOT_USED = "(not used)";
+/** The messages of IBM i for an array without an index, and for a name that doesn't exist */
+const INDEX_MISSING = "CPF7E2C";
+const UNKNOWN_NAME = "CPF7E12";
 /** The message of IBM i for a value behind a pointer that is not set */
 const POINTER_NOT_SET = "CPF8E17";
+/** ... for a type that the debugger can't assign, for example decimal(9,2) in C. The second one if the value is a decimal, too */
+const WRONG_TYPE = ["CPF7E2B", "CPF8E03"];
+const text_parts = (text: string): string[] => text.match(new RegExp(`[\\s\\S]{1,${TEXT_PART}}`, "gu")) ?? [];
+
+/** The values of cached that are not loaded yet */
+const pending = new WeakSet<Promise<unknown>>();
+
 /** Load something once. After an error, the next one who needs it tries again. */
-function cached<K, T>(map: Map<K, Promise<T>>, key: K, load: () => Promise<T>): Promise<T> {
-  let value = map.get(key);
-  if (!value) {
-    value = load();
-    map.set(key, value);
-    value.catch(() => map.delete(key));
-  }
+export function cached<K, T>(map: Map<K, Promise<T>>, key: K, load: () => Promise<T>): Promise<T> {
+  const known = map.get(key);
+  if (known)
+    return known;
+  const value = load();
+  map.set(key, value);
+  pending.add(value);
+  const settled = () => { pending.delete(value); };
+  value.then(settled, settled);
+  value.catch(() => {
+    // The map can have been cleared, and can have a new value
+    if (map.get(key) === value)
+      map.delete(key);
+  });
   return value;
 }
+
+/**
+ * The program has stopped: a request on its way can be answered only after it goes on. So who needs the data at the
+ * stop has to load it again.
+ */
+export function forget_pending(...maps: Map<unknown, Promise<unknown>>[]): void {
+  for (const map of maps)
+    for (const [key, value] of map)
+      if (pending.has(value))
+        map.delete(key);
+}
+
+export const NULL_NEEDS_SQL = "IS NULL can only be used for the variables of an SQL routine";
 
 /** The Variables view: scopes, arrays, structures and what pointers point to */
 export class Variables {
@@ -71,18 +124,32 @@ export class Variables {
   private next_container = 1;
   private readonly variable_names = new Map<string, Promise<Variable[]>>();
   private readonly global_names = new Map<number, Promise<string[]>>();
+  /** COBOL: names of the tables with DEPENDING ON, and the variables with their number of elements */
+  private readonly table_counters = new Map<number, Promise<Map<string, string>>>();
+  /** What array_use has asked for and doesn't exist */
+  private readonly unknown_names = new Set<string>();
+  /** The SQL variable that has just changed: SQL sets its indicator only after the value, so it can still be NULL */
+  changed: string | undefined;
 
   constructor(private readonly context: SessionContext) { }
 
   /** The program goes on: the entries of VS Code are not valid any more */
   forget_stop(): void {
     this.containers.clear();
+    this.changed = undefined;
+  }
+
+  /** See forget_pending */
+  forget_pending(): void {
+    forget_pending(this.variable_names, this.global_names, this.table_counters);
   }
 
   /** Another job is debugged now */
   reset(): void {
     this.variable_names.clear();
     this.global_names.clear();
+    this.table_counters.clear();
+    this.unknown_names.clear();
   }
 
   /** The expression of an entry, for a watch */
@@ -115,7 +182,7 @@ export class Variables {
       scopes.push({ name: "Locals", expensive: false, variablesReference: this.add_container({ kind: "message", text, frame }) });
     }
     const in_c = is_c(this.context.language(frame.view));
-    const sql = in_c ? sql_variables(variables) : undefined;
+    const sql = await this.sql(frame);
     if (sql)
       return { scopes: [...scopes,
         { name: "Locals", presentationHint: "locals", expensive: false, variablesReference: this.add_container({ kind: "sql", variables: sql, frame }) },
@@ -140,9 +207,51 @@ export class Variables {
   /** Names of the variables that can be used in the procedure of a call stack entry */
   load_variables(frame: Frame): Promise<Variable[]> {
     // A block inside of a procedure in C has its own variables
-    const key = [frame.view, frame.procedure, is_c(this.context.language(frame.view)) ? frame.line : ""].join("|");
-    return cached(this.variable_names, key, async () =>
-      (await this.context.request("VARS", [frame.view, frame.procedure, frame.line, frame.thread])).data.map(parse_variable));
+    const key = [frame.view, frame.procedure, is_c(this.context.language(frame.view)) ? `${frame.line}:${frame.scope ?? 0}` : ""].join("|");
+    const [view, line] = frame_position(frame);
+    return cached(this.variable_names, key, async () => {
+      try {
+        const { data } = await this.context.request("VARS", [view, frame.procedure, line, frame.thread]);
+        return data.filter(fields => !is_precompiler_field(fields)).map(parse_variable);
+      } catch (error) {
+        if (!(error instanceof HostError) || error.message_id !== "CPF955F")
+          throw error;
+        return this.opm_variables(frame);
+      }
+    });
+  }
+
+  /** IBM i can't list the variables of an OPM program, so take the names in its source */
+  private async opm_variables(frame: Frame): Promise<Variable[]> {
+    const source = (await this.context.request("SOURCE", [frame.view])).data.map(([text = ""]) => text).join("\n");
+    const language = this.context.language(frame.view);
+    const [fields, ...members] = await Promise.all([
+      this.context.request("FIELDS", [frame.view]).then(({ data }) => data.map(([name = ""]) => name), error => {
+        this.context.log(`Fields of the files: ${error}`);
+        return [];
+      }),
+      ...copy_members(source, language).map(member => this.copied_source(member, frame.view)),
+    ]);
+    const names = [...new Set([source, ...members].flatMap(text => opm_names(text, language)).concat(file_names(fields, source, language)))];
+    return opm_variables(names, await this.describe(names, frame), language);
+  }
+
+  /** The text of a copybook of an OPM program, empty if it isn't found. It can be in the library of the source, too */
+  private async copied_source({ library, file, member }: CopyMember, view: number): Promise<string> {
+    const read = async (library: string) =>
+      (await this.context.request("MEMBER", [library, file, member])).data.map(([text = ""]) => text).join("\n");
+    try {
+      return await read(library).catch(async error => {
+        const [, source = ""] = library ? [] : (await this.context.request("FILES", [view])).data[0] ?? [];
+        const parts = source.split("/");
+        if (parts.length !== 3)
+          throw error;
+        return read(parts[0]);
+      });
+    } catch (error) {
+      this.context.log(`Copybook ${file}(${member}): ${error}`);
+      return "";
+    }
   }
 
   /** What C expressions are. Those that the debugger doesn't know are left out. */
@@ -155,7 +264,7 @@ export class Variables {
       else
         requests.push(expression);
     }
-    const answers = await Promise.all(requests.map(list => this.context.request("DESCRIBE", [frame.view, frame.line, frame.thread, list])));
+    const answers = await Promise.all(requests.map(list => this.context.request("DESCRIBE", [...frame_position(frame), frame.thread, list])));
     return answers.flatMap(answer => answer.data.map(parse_variable));
   }
 
@@ -180,7 +289,16 @@ export class Variables {
 
   /** The variables of an SQL source. Undefined if this is no SQL routine. */
   private async sql(frame: Frame): Promise<SqlVariable[] | undefined> {
-    return is_c(this.context.language(frame.view)) ? sql_variables(await this.load_variables(frame).catch(() => [])) : undefined;
+    const variables = is_c(this.context.language(frame.view)) ? sql_variables(await this.load_variables(frame).catch(() => [])) : undefined;
+    // The label has the name of the block if several blocks have a variable with this name
+    const is_ambiguous = variables?.some(({ label, name }) => label !== name);
+    return variables && is_ambiguous ? mark_nearest(variables, await this.context.sql_blocks(frame.view, frame.line)) : variables;
+  }
+
+  /** Names for suggestions in the Debug Console, with a dot between the parts */
+  async names(frame: Frame): Promise<string[]> {
+    const sql = await this.sql(frame);
+    return sql ? sql.map(({ label }) => label) : (await this.load_variables(frame).catch(() => [])).map(({ name }) => name);
   }
 
   /** An expression of the user as the debugger needs it: V_COUNT in SQL is SQLP_L2.V_COUNT */
@@ -238,9 +356,24 @@ export class Variables {
 
     if (container.kind === "element") {
       const data = await this.read(container.expression, frame);
-      return value_level(data.map(([name]) => name), container.array, container.is_element, container.path).map(({ label, path, index, elements }) =>
-        index !== undefined ? this.value_child(label, { expression: data[index][0], type: 0 }, data[index], settable)
-          : { name: label, value: elements ? `Array(${elements})` : "", variablesReference: this.add_container({ ...container, path }) });
+      return Promise.all(value_level(data.map(([name]) => name), container.array, container.indexes, container.path).map(async ({ label, path, index, elements, last }) => {
+        if (index !== undefined)
+          return this.with_text(this.value_child(label, { expression: data[index][0], type: 0 }, data[index], settable), frame);
+        if (last && !elements && await this.is_nested_array(container, path))
+          return { name: label, value: `Array(${last})`, indexedVariables: last, variablesReference: this.add_container({ ...container, kind: "elements", path, last }) };
+        return { name: label, value: elements ? `Array(${elements})` : "", variablesReference: this.add_container({ ...container, path }) };
+      }));
+    }
+
+    if (container.kind === "elements") {
+      const { expression, array, path, last } = container;
+      const first = 1 + (Number(args.start) || 0);
+      const count = Math.min(Number(args.count) || last, last - first + 1);
+      return Array.from({ length: Math.max(0, count) }, (_none, position) => first + position).map(index => {
+        const element = nested_expression(expression, path, language, index);
+        return { name: `(${index})`, value: "", evaluateName: element, variablesReference: this.add_container({ kind: "element", expression: element,
+          array: [value_path(array), ...path].join("."), indexes: container.indexes + 1, path: [], frame }) };
+      });
     }
 
     const { variable, indexes } = container;
@@ -256,10 +389,11 @@ export class Variables {
     if (indexes.length + 1 < variable.dimensions.length)
       return numbers.map(index =>
         this.array_child(label(index), { kind: "array", variable, indexes: [...indexes, index], frame }));
+    const { current, used = Infinity }: ArrayUse = indexes.length === 0 ? await this.array_use(variable, frame) : {};
     if (variable.kind === "STRUCTS")
-      return numbers.map(index => ({ name: label(index), value: "", evaluateName: element(index),
+      return numbers.map(index => ({ name: label(index), value: index > used ? NOT_USED : index === current ? "(current occurrence)" : "", evaluateName: element(index),
         variablesReference: this.add_container(in_c ? { kind: "target", expression: element(index), frame }
-          : { kind: "element", expression: element(index), array: variable.name, is_element: true, path: [], frame }) }));
+          : { kind: "element", expression: element(index), array: variable.name, indexes: indexes.length + 1, path: [], frame }) }));
     if (in_c && variable.type === POINTER_TYPE) {
       const pointers = await this.describe(numbers.map(element), frame);
       return Promise.all(numbers.map(index => this.variable_child(label(index),
@@ -272,78 +406,149 @@ export class Variables {
     const is_missing = range.length === 0 && !in_c && numbers.length > 0
       && is_null(await this.read_value(element_name(name, [...indexes.map((_index, level) => variable.dimensions[level][0]), low], in_c), frame));
     return Promise.all(numbers.map(async (index, position) =>
-      this.value_child(label(index), { expression: element(index), type: variable.type },
+      index > used ? { name: label(index), value: NOT_USED, evaluateName: element(index), variablesReference: 0, presentationHint: { attributes: ["readOnly"] } }
+      : this.value_child(label(index), { expression: element(index), type: variable.type },
         is_missing ? [element(index), "", "NULL"] : range.length === numbers.length ? range[position] : await this.read_value(element(index), frame), settable)));
   }
 
+  /**
+   * Is it an array of data structures? The names of the values are the same for a data structure of arrays: both have
+   * ITEMS.SUB.A(2,1). But only for the array, the debugger wants an index.
+   */
+  private async is_nested_array({ expression, indexes, frame }: ElementContainer & { frame: Frame }, path: string[]): Promise<boolean> {
+    const language = this.context.language(frame.view);
+    if (indexes === 0 || is_c(language))
+      return false;
+    return this.eval(nested_expression(expression, path, language), frame).then(() => false,
+      error => error instanceof HostError && error.message_id === INDEX_MISSING);
+  }
+
+  /**
+   * Which elements of an array does the program use? The compiler of RPG has variables for that, which EVAL knows, but
+   * which are in no list (seen on 7.5). In COBOL, the source has the name of the variable.
+   */
+  private async array_use(variable: Variable, frame: Frame): Promise<ArrayUse> {
+    const language = this.context.language(frame.view);
+    if (variable.dimensions.length !== 1)
+      return {};
+    const read = async (name: string) => {
+      const key = [this.context.module_key(frame.view), frame.procedure, name].join("|");
+      if (this.unknown_names.has(key))
+        return undefined;
+      try {
+        const value = Number((await this.eval(name, frame)).data[0]?.[1]);
+        return value >= 0 && value <= variable.dimensions[0][1] ? value : undefined;
+      } catch (error) {
+        if (error instanceof HostError && error.message_id === UNKNOWN_NAME)
+          this.unknown_names.add(key);
+        return undefined;
+      }
+    };
+    if (language === "rpgle") {
+      if (variable.name.includes("."))
+        return {};
+      const [current, used] = await Promise.all([variable.kind === "STRUCTS" ? read(`_QRNU_DSI_${variable.name}`) : undefined, read(`_QRNU_VARDIM_ELEMS_${variable.name}`)]);
+      return { current, used };
+    }
+    if (language !== "cblle" && language !== "cbl")
+      return {};
+    const counters = await cached(this.table_counters, frame.view, async () =>
+      table_counters((await this.context.request("SOURCE", [frame.view])).data.map(([text = ""]) => text).join("\n"))).catch(() => undefined);
+    const counter = counters?.get(variable.name.split(".").pop()!.toUpperCase());
+    return counter ? { used: await read(counter) } : {};
+  }
+
   /** Entry for a value that can be changed, if it is complete */
-  private value_child(label: string, target: { expression: string, type: number, indicator?: string }, entry: string[],
-      settable: Map<string, Target>): Child {
+  private value_child(label: string, target: Omit<Target, "is_partial">, entry: string[], settable: Map<string, Target>): Child {
     // Behind a pointer that is not set, there is nothing to change. A variable in SQL can get a value.
-    const has_storage = !is_null(entry) || target.indicator !== undefined;
+    const has_storage = !is_null(entry) || target.sql?.indicator !== undefined;
     if (has_storage)
-      settable.set(label, { ...target, is_partial: is_partial(entry), encoding: encoding(entry) });
+      settable.set(label, { ...target, is_partial: is_partial(entry) });
     return { name: label, value: shown_value(entry), evaluateName: target.expression, variablesReference: 0,
       ...(is_partial(entry) || !has_storage) && { presentationHint: { attributes: ["readOnly"] } } };
   }
 
+  /** An RPG pointer only has an address. If there is a text behind it, show it, too. */
+  private async with_text(child: Child, frame: Frame): Promise<Child> {
+    if (!child.evaluateName || !is_address(child.value) || is_c(this.context.language(frame.view)))
+      return child;
+    const [entry] = await this.eval(`${child.evaluateName} :C ${TEXT_LENGTH}`, frame).then(({ data }) => data, () => []);
+    const text = readable_start(entry?.[1] ?? "");
+    return text ? { ...child, value: `${child.value} "${text}"` } : child;
+  }
+
   /** Entry for a variable of an SQL source */
-  private async sql_child(label: string, variable: SqlVariable, frame: Frame, settable: Map<string, Target>): Promise<Child> {
-    const { path, kind, type, indicator } = variable;
+  private async sql_child(label: string, variable: SqlVariable, frame: Frame, settable: Map<string, Target>, with_all = false): Promise<Child> {
+    const { path, kind, type } = variable;
     if (kind === "other") {
       const variables = await this.load_variables(frame);
       const single = variables.find(({ name }) => name === path);
       return { ...single ? await this.variable_child(label, single, frame, settable)
         : { name: label, value: "", variablesReference: this.add_container({ kind: "structure", variables, path, frame }) }, evaluateName: variable.label };
     }
-    const entry = await this.sql_entry(variable, frame).catch(error => [path, `(${error instanceof Error ? error.message : String(error)})`]);
-    if (kind === "number")
-      return { ...this.value_child(label, { expression: path, type, indicator }, entry, settable), evaluateName: variable.label };
-    // The debugger can't assign a text in C
-    return { name: label, value: shown_value(entry), evaluateName: variable.label, variablesReference: 0, presentationHint: { attributes: ["readOnly"] } };
+    try {
+      const entry = await this.sql_entry(variable, frame, with_all);
+      return { ...this.value_child(label, { expression: path, type, sql: variable }, entry, settable), evaluateName: variable.label };
+    } catch (error) {
+      return { name: label, value: `(${error instanceof Error ? error.message : String(error)})`, evaluateName: variable.label, variablesReference: 0 };
+    }
+  }
+
+  /** The indicator of a variable that has just changed gets its value later. It isn't NULL any more */
+  private async is_sql_null({ path, indicator }: SqlVariable, frame: Frame): Promise<boolean> {
+    return indicator !== undefined && path !== this.changed && Number((await this.eval(indicator, frame)).data[0]?.[1]) < 0;
   }
 
   /** Name, value and state, as from EVAL */
-  private async sql_entry({ path, kind, size, indicator }: SqlVariable, frame: Frame): Promise<string[]> {
+  private async sql_entry(variable: SqlVariable, frame: Frame, with_all = false): Promise<string[]> {
+    const { path, kind, size } = variable;
     const read = async (expression: string) => (await this.eval(expression, frame)).data[0] ?? [expression, ""];
-    if (indicator && Number((await read(indicator))[1]) < 0)
+    if (await this.is_sql_null(variable, frame))
       return [path, "", "NULL"];
     if (kind === "number")
       return read(path);
     const length = kind === "varchar" ? Number((await read(`${path}.LEN`))[1]) : size;
     if (!(length > 0))
       return [path, ""];
-    const shown = Math.min(length, size, MAX_TEXT_LENGTH);
-    const [, text = "", state = ""] = await read(`*${path}${kind === "varchar" ? ".DAT" : ""} :s ${shown}`);
-    return [path, text.trimEnd(), state || (shown < Math.min(length, size) ? "CUT" : "")];
+    const all = Math.min(length, size);
+    const data = `${path}${kind === "varchar" ? ".DAT" : ""}`;
+    let [, text = "", state = ""] = await read(`*${data} :s ${Math.min(all, MAX_TEXT_LENGTH)}`);
+    let shown = MAX_TEXT_LENGTH;
+    for (; with_all && shown < all && !state; shown += MAX_TEXT_LENGTH) {
+      const [, more = "", more_state = ""] = await read(`*(${data}+${shown}) :s ${Math.min(all - shown, MAX_TEXT_LENGTH)}`);
+      text += more;
+      state = more_state;
+    }
+    return [path, text.trimEnd(), state || (shown < all ? "CUT" : "")];
   }
 
   /**
    * Entry for an expression of the user, for example in the Watch view. Data structures, arrays and
    * pointers can be expanded. Fails if the debugger doesn't know the expression.
+   * With all: also the rest of a text with more than 65535 characters.
    */
-  async expression_child(label: string, expression: string, frame: Frame, settable = new Map<string, Target>()): Promise<Child> {
+  async expression_child(label: string, expression: string, frame: Frame, settable = new Map<string, Target>(), with_all = false): Promise<Child> {
     const language = this.context.language(frame.view);
     const sql = await this.sql(frame);
     const sql_variable = sql && find_sql_variable(expression, sql);
     if (sql_variable)
-      return this.sql_child(label, sql_variable, frame, settable);
+      return this.sql_child(label, sql_variable, frame, settable, with_all);
     const name = sql ? resolve_sql_names(expression, sql) : expression;
 
     const in_c = is_c(language);
     const known = in_c ? await this.c_expression(label, name, frame, settable) : await this.named_child(label, name, frame, settable);
     if (known)
       return known;
-    const data = await this.read(name, frame);
+    const data = await this.read(name, frame, with_all);
     // An element of an array: the index is not repeated for each field
-    const [, array_name = name, index = ""] = /^(.*?)\(([^()]*)\)$/s.exec(name) ?? [];
-    const array = in_c ? array_name : full_path(array_name, await this.load_variables(frame).catch(() => []));
-    const is_element = index !== "" && !index.includes("..");
+    const element = in_c ? { array: name, indexes: 0 } : element_of(name);
+    const array = in_c ? name : full_path(element.array, await this.load_variables(frame).catch(() => []));
+    const { indexes } = element;
     // A data structure can have only one field
     if (data.length === 1 && !value_path(data[0][0]).toUpperCase().startsWith(`${value_path(array.toUpperCase())}.`))
-      return this.value_child(label, { expression: name, type: 0 }, data[0], settable);
-    return { name: label, value: preview(data.map(entry => entry[0]), data.map(shown_value), is_element ? array : name, is_element), evaluateName: name,
-      variablesReference: this.add_container({ kind: "element", expression: name, array: is_element ? array : name, is_element, path: [], frame }) };
+      return this.with_text(this.value_child(label, { expression: name, type: 0 }, data[0], settable), frame);
+    return { name: label, value: preview(data.map(entry => entry[0]), data.map(shown_value), indexes > 0 ? array : name, indexes), evaluateName: name,
+      variablesReference: this.add_container({ kind: "element", expression: name, array: indexes > 0 ? array : name, indexes, path: [], frame }) };
   }
 
   /** The name of a data structure or an array */
@@ -357,7 +562,7 @@ export class Variables {
         return variable.kind === "SCALAR" ? undefined : this.variable_child(label, variable, frame, settable);
       if (variables.some(entry => entry.name.startsWith(`${path}.`))) {
         const data = await this.read(name, frame).catch(() => []);
-        return { name: label, value: data.length > 0 ? preview(data.map(entry => entry[0]), data.map(shown_value), path, false) : "", evaluateName: name,
+        return { name: label, value: data.length > 0 ? preview(data.map(entry => entry[0]), data.map(shown_value), path, 0) : "", evaluateName: name,
           variablesReference: this.add_container({ kind: "structure", variables, path, frame }) };
       }
     }
@@ -397,9 +602,13 @@ export class Variables {
       const child = this.array_child(label, { kind: "array", variable, indexes: [], frame }, evaluateName);
       if (is_c(language) && variable.type === C_CHARACTER && variable.dimensions.length === 1) {
         const size = variable.dimensions[0][1] + 1;
-        child.value = await c_text(Math.min(MAX_TEXT_LENGTH, size), size)
-          ?? (size > TEXT_LENGTH ? await c_text(TEXT_LENGTH, size) : undefined) ?? child.value;
+        const text = await c_text(Math.min(MAX_TEXT_LENGTH, size), size) ?? (size > TEXT_LENGTH ? await c_text(TEXT_LENGTH, size) : undefined);
+        child.value = text ?? child.value;
+        if (text !== undefined)
+          settable.set(label, { expression: variable.name, type: 0, is_partial: !text.endsWith('"'), c_text: size });
       }
+      const { current, used } = await this.array_use(variable, frame);
+      child.value += `${used === undefined ? "" : `, ${used} used`}${current ? `, occurrence ${current}` : ""}`;
       return child;
     }
     if (variable.kind === "POINTER") {
@@ -410,7 +619,7 @@ export class Variables {
       return { name: label, value: text ?? shown_value(address), evaluateName,
         variablesReference: this.add_container({ kind: "target", expression: `*${variable.name}`, frame }) };
     }
-    return this.value_child(label, { expression: evaluateName, type: variable.type }, await this.read_value(evaluateName, frame), settable);
+    return this.with_text(this.value_child(label, { expression: evaluateName, type: variable.type }, await this.read_value(evaluateName, frame), settable), frame);
   }
 
   private array_child(name: string, container: Container & { kind: "array" }, evaluateName?: string): Child {
@@ -426,26 +635,50 @@ export class Variables {
     };
   }
 
-  /** Name, value and state of everything that the expression returns, see join_values */
-  async eval(expression: string, frame?: Frame): Promise<HostAnswer> {
+  /** Name, value and state of everything that the expression returns, see join_values. With all: a number is a limit in bytes */
+  async eval(expression: string, frame?: Frame, with_all: boolean | number = false): Promise<HostAnswer> {
     const parts = expression_parts(expression);
     const last = parts.pop() ?? "";
     // All at once, so that no other EVAL comes in between. If a part fails, EVAL fails, too.
     for (const part of parts)
       this.context.request("PART", [part]).catch(error => this.context.log(`Expression: ${error}`));
-    const answer = await this.context.request("EVAL", frame ? [last, frame.view, frame.line, frame.thread] : [last]);
+    const answer = await this.context.request("EVAL", [last, ...frame ? [...frame_position(frame), frame.thread] : with_all ? ["", "", ""] : [], ...with_all ? [with_all === true ? "ALL" : `ALL ${with_all}`] : []]);
     return { ...answer, data: join_values(answer.data) };
   }
 
   /** The values of an expression. Behind a pointer that is not set, that is one entry with the state NULL. */
-  private async read(expression: string, frame: Frame): Promise<string[][]> {
+  private async read(expression: string, frame: Frame, with_all = false): Promise<string[][]> {
     try {
-      return (await this.eval(expression, frame)).data;
+      const { data } = await this.eval(expression, frame, with_all);
+      return Promise.all(data.map(entry => is_partial(entry) || with_all ? this.large_object(entry, frame, with_all) : entry));
     } catch (error) {
       if (error instanceof HostError && error.message_id === POINTER_NOT_SET)
         return [[expression, "", "NULL"]];
       throw error;
     }
+  }
+
+  /**
+   * A CLOB in RPG has a field with its length: it can be complete, although the field has more bytes than can be
+   * read. The length counts bytes, so the host program has to cut off the rest before it converts the text.
+   */
+  private async large_object(entry: string[], frame: Frame, with_all: boolean): Promise<string[]> {
+    const name = length_field(entry[0]);
+    if (!name)
+      return entry;
+    const length = Number(await this.eval(name, frame).then(({ data }) => data[0]?.[1], () => undefined) || NaN);
+    if (!(length >= 0) || length > MAX_TEXT_LENGTH && !with_all)
+      return entry;
+    if (with_all) {
+      // Everything was read. A smaller field is shown as it is, as in the Variables view
+      const storage = await this.text_storage(entry[0], frame).catch(() => undefined);
+      if (!storage || storage.bytes <= MAX_TEXT_LENGTH || length > storage.bytes)
+        return entry;
+    }
+    if (length === 0)
+      return [entry[0], "", ""];
+    const [text] = await this.eval(entry[0], frame, length).then(({ data }) => data, () => []);
+    return text ? [entry[0], text[1], text[2]] : entry;
   }
 
   /** At the first line of an SQL routine, its parameters have no values yet */
@@ -455,44 +688,300 @@ export class Variables {
 
   /**
    * Value of an operand of a condition. Undefined: it is NULL in SQL, so no comparison is true.
-   * Changed: the variable that has just changed. SQL sets its indicator only after the value.
+   * Only null: any other value is returned as an empty text.
    */
-  async operand_value(operand: string, frame?: Frame, changed?: string): Promise<string | undefined> {
+  async operand_value(operand: string, frame?: Frame, only_null = false): Promise<string | undefined> {
     const sql = frame && await this.sql(frame);
     const variable = sql && find_sql_variable(operand, sql);
+    if (only_null) {
+      if (!variable)
+        throw new Error(NULL_NEEDS_SQL);
+      return await this.is_sql_null(variable, frame) ? undefined : "";
+    }
+    if (frame && !sql && is_c(this.context.language(frame.view))) {
+      const text = await this.c_operand_text(operand, frame).catch(() => undefined);
+      if (text)
+        return whole_value(operand, text);
+    }
     if (!variable || variable.kind === "other")
       return whole_value(operand, (await this.eval(sql ? resolve_sql_names(operand, sql) : operand, frame)).data);
-    const entry = await this.sql_entry(variable.path === changed ? { ...variable, indicator: undefined } : variable, frame);
+    const entry = await this.sql_entry(variable, frame);
     return is_null(entry) ? undefined : whole_value(operand, [entry]);
+  }
+
+  /** The text of an array of characters in C, or behind a pointer to characters. EVAL only returns the address. */
+  private async c_operand_text(operand: string, frame: Frame): Promise<string[][] | undefined> {
+    const [variable, ...others] = await this.describe([operand], frame);
+    const is_pointer = variable?.kind === "POINTER" && variable.type === C_CHARACTER && others.length === 0;
+    const size = is_pointer ? TEXT_LENGTH : await this.c_text_size(operand, frame);
+    if (!size)
+      return undefined;
+    const { data } = await this.eval(`*${operand} :s ${Math.min(size, MAX_TEXT_LENGTH)}`, frame);
+    return data.length === 1 && !is_null(data[0]) ? data : undefined;
+  }
+
+  /** Checks a condition that IBM i has not checked. Read: how to get the value of an operand */
+  is_met(condition: Condition, frame: Frame | undefined, read = (operand: string, only_null: boolean) => this.operand_value(operand, frame, only_null)): Promise<boolean> {
+    // The program is stopped, so a variable that is in several comparisons is only read once
+    const values = new Map<string, Promise<string | undefined>>();
+    return check_condition(condition, (operand, only_null) => cached(values, `${only_null}|${operand}`, () => read(operand, only_null)), {
+      result: comparison => this.compare_in_c(comparison, frame),
+      bytes: async text => (await this.context.request("CHECK", [text, 1])).fields[1],
+      is_text: operand => this.is_text_variable(operand, frame),
+    });
+  }
+
+  /** Is the operand of a condition a character variable? Its value doesn't tell it: 01 can be a text or a number */
+  private async is_text_variable(operand: string, frame: Frame | undefined): Promise<boolean> {
+    const sql = frame && await this.sql(frame);
+    if (sql) {
+      const kind = find_sql_variable(operand, sql)?.kind;
+      return kind === "char" || kind === "varchar";
+    }
+    if (frame && is_c(this.context.language(frame.view)))
+      return await this.c_operand_text(operand, frame).catch(() => undefined) !== undefined;
+    // As for the value: a watch can have been set at another place than the stop position
+    return await this.text_storage(operand, frame).catch(() => frame && this.text_storage(operand)).catch(() => undefined) !== undefined;
+  }
+
+  /**
+   * In C and C++, the debugger compares: a character is a number there, and a pointer can be 0. Undefined for an array
+   * of characters, because C only compares its address.
+   */
+  private async compare_in_c({ left, operator, right }: Comparison, frame: Frame | undefined): Promise<boolean | undefined> {
+    const language = frame ? this.context.language(frame.view) : "";
+    if (!frame || !is_c(language) || await this.sql(frame))
+      return undefined;
+    const expression = debugger_condition(`${left} ${operator} ${right}`, language);
+    try {
+      if (literal_value(left) === undefined && literal_value(right) === undefined && await this.c_text_size(left, frame).catch(() => undefined))
+        return undefined;
+      return await this.is_true(expression, frame);
+    } catch (error) {
+      // An array and a text, or the reason is the same for the shown values
+      this.context.log(`${expression}: ${error}`);
+      return undefined;
+    }
+  }
+
+  /** A condition in C that is no comparison of two values, for example  flags & 4 . The debugger has a value for it. */
+  async is_true(expression: string, frame: Frame): Promise<boolean> {
+    const language = this.context.language(frame.view);
+    if (!is_c(language) || is_assignment(expression, language))
+      throw new Error("It is no simple comparison, and IBM i can't check it here");
+    const value = whole_value(expression, (await this.eval(expression, frame)).data);
+    return !is_null_pointer(value) && Number(value) !== 0;
   }
 
   /** An assignment in the Debug Console, for example  NAME = 'ABC' . Returns the new values. */
   async assign(expression: string, frame?: Frame): Promise<string[][]> {
     const sql = frame && await this.sql(frame);
     if (sql) {
-      const name = /^\s*([^=<>!]+?)\s*=(?!=)/.exec(expression)?.[1];
-      const variable = name === undefined ? undefined : find_sql_variable(name, sql);
-      if (variable?.kind === "char" || variable?.kind === "varchar")
-        throw new Error(`${variable.label} can't be changed: the debugger of IBM i has no function for a text in SQL`);
-      const { data } = await this.eval(resolve_sql_names(expression, sql), frame);
-      if (variable?.indicator)
-        await this.eval(`${variable.indicator} = 0`, frame);
-      return data;
+      const [, name = "", value = ""] = /^\s*([^=<>!]+?)\s*=(?!=)\s*(.*?)\s*$/s.exec(expression) ?? [];
+      const variable = name ? find_sql_variable(name, sql) : undefined;
+      if (variable)
+        return [await this.assign_sql(variable, value, frame)];
+      return (await this.eval(resolve_sql_names(expression, sql), frame)).data;
     }
-    const text = is_c(frame ? this.context.language(frame.view) : "") ? undefined : text_assignment(expression);
-    if (text) {
-      const [entry] = await this.eval(text.name, frame).then(({ data }) => data, () => []);
-      const encoded = entry && encoding(entry);
-      if (encoded)
-        return [await this.assign_encoded(text.name, unquote(text.literal), encoded, frame)];
+    if (is_c(frame ? this.context.language(frame.view) : "")) {
+      const text = frame && c_text_assignment(expression);
+      const size = text && await this.c_text_size(text.name, frame);
+      if (text && size)
+        return [await this.assign_c_text(text.name, text.parts, size, frame)];
+      const [, name, value] = /^\s*([\w.()[\]*>-]+?)\s*(?<![-*>])=(?!=)\s*(.+?)\s*$/s.exec(expression) ?? [];
+      return name && frame ? this.assign_c(name, value, frame) : (await this.eval(expression, frame)).data;
     }
-    return (await this.eval(expression, frame)).data;
+    const text = text_assignment(expression);
+    return text ? this.assign_text(text.name, unquote(text.literal), frame) : (await this.eval(expression, frame)).data;
   }
 
-  private async assign_encoded(name: string, value: string, { ccsid, size }: { ccsid: number, size: number }, frame?: Frame): Promise<string[]> {
-    for (const assignment of encoded_assignments(name, value, ccsid, size))
-      await this.eval(assignment, frame);
-    return (await this.eval(name, frame)).data[0] ?? [name, ""];
+  /** What is needed to assign a text to a variable. Undefined if it is no text. */
+  private async text_storage(name: string, frame?: Frame): Promise<TextStorage | undefined> {
+    const { fields: [kind, bytes, ccsid] } = await this.context.request("SIZE", [name, ...frame ? [...frame_position(frame), frame.thread] : []]);
+    return kind ? { is_varying: kind === "VARYING", bytes: Number(bytes), ccsid: Number(ccsid) } : undefined;
+  }
+
+  /**
+   * Assign any text to a variable of RPG, COBOL or CL. The debugger has an assignment for it, but it can't
+   * do everything: no empty text, not more than 8000 characters, only the characters of the job, and
+   * the wrong blanks behind a text in UTF-8. Then the characters are assigned in parts with %SUBSTR.
+   */
+  private async assign_text(name: string, value: string, frame?: Frame): Promise<string[][]> {
+    const part = text_part(name);
+    const variable = part?.name ?? name;
+    const storage = await this.text_storage(variable, frame);
+    if (!storage)
+      return (await this.eval(`${name} = ${quote(value)}`, frame)).data;
+
+    const { is_varying, ccsid } = storage;
+    const units = text_units(value, ccsid);
+    // The debugger counts bytes. In a double-byte CCSID, a character has several, and only the host program knows them
+    const is_mixed = ccsid === 0 && /[^\0-\x7f]/.test(value) && await this.check_text(value) !== units.length;
+    const check_length = (capacity: number, length = units.length) => {
+      if (length > capacity)
+        throw new Error(`The value is too long, ${name} has ${capacity} ${is_mixed || ccsid && has_own_blank(ccsid) ? "bytes" : "characters"}`);
+    };
+    let length_size: Promise<2 | 4> | undefined;
+    const get_length_size = () => length_size ??= this.length_size(variable, ccsid, frame);
+    // The debugger doesn't check the end of a text with a varying length
+    const capacity_for = async (length: number) =>
+      text_capacity(storage, is_varying && length > text_capacity(storage, 4) ? await get_length_size() : 2);
+    if (part && (part.position < 1 || part.position + part.length - 1 > await capacity_for(part.position + part.length - 1)))
+      throw new Error(`${name} is not inside of ${variable}`);
+    const fill = (length: number) => [...units, ...Array<string>(length - units.length).fill(" ")];
+    const run = async (assignments: string[]) => {
+      // Many short ones for a text in Unicode, so don't wait for each of them
+      for (const group of assignment_groups(assignments))
+        await Promise.all(group.map(assignment => this.eval(assignment, frame)));
+    };
+    // All others are the same in every CCSID, or are assigned in hexadecimal
+    const check_characters = () => this.check_text(units.filter(unit => typeof unit === "string" && unit > "\x7f").join(""));
+    if ((ccsid === CCSID_HEX || is_mixed) && frame) {
+      const { position, length: count } = part ?? { position: 1, length: await capacity_for(Infinity) };
+      const length = await this.check_text(value);
+      check_length(count, length);
+      if (is_varying && !part)
+        await run([`${name} = X'${hexadecimal(length, await get_length_size())}'`]);
+      await this.write_characters(variable, is_varying && !part ? value : value + " ".repeat(count - length), position + count - 1, frame, position - 1);
+      return (await this.eval(name, frame)).data;
+    }
+    if (part) {
+      const { position, length } = part;
+      check_length(length);
+      await check_characters();
+      await run(part_assignments(variable, fill(length), storage, position));
+      return (await this.eval(name, frame)).data;
+    }
+
+    check_length(await capacity_for(units.length));
+    const literal = single_literal(units, ccsid);
+    if (literal && (is_varying || !has_own_blank(ccsid)))
+      return (await this.eval(`${name} = ${literal}`, frame)).data;
+    await check_characters();
+    if (is_varying) {
+      // A literal in hexadecimal starts at the length. Only then nothing but the length is changed
+      await run([`${name} = X'${hexadecimal(units.length, await get_length_size())}'`, ...part_assignments(name, units, storage)]);
+    } else if (has_own_blank(ccsid)) {
+      await run(part_assignments(name, fill(storage.bytes), storage));
+    } else {
+      await run([`${name} = ' '`, ...part_assignments(name, units, storage)]);
+    }
+    return (await this.eval(name, frame)).data;
+  }
+
+  /** Bytes of the current length of a varying text, see other_character. The value is the same afterwards. */
+  private async length_size(name: string, ccsid: number, frame?: Frame): Promise<2 | 4> {
+    const first = `%SUBSTR(${name} 1 1)`;
+    const read = async (expression: string, bytes: number) => (await this.eval(`${expression} :X ${bytes}`, frame)).data[0]?.[1] ?? "";
+    const write = (character: string) => this.eval(`${first} = X'${character}'`, frame);
+    const [before, character] = await Promise.all([read(name, LENGTH_STORAGE), read(first, 2)]);
+    const other = other_character(before, ccsid);
+    // All at once: whatever fails or ends in between, the program must not go on with the wrong character
+    const [, after] = await Promise.all([write(other), read(name, LENGTH_STORAGE), write(character.slice(0, other.length))]);
+    return length_bytes(before, after);
+  }
+
+  /**
+   * Assign a number or a character in C. The debugger can't assign to a packed number, for example decimal(9,2),
+   * but it can write every byte of it. Its format is known from the value: all digits are shown.
+   */
+  private async assign_c(name: string, value: string, frame: Frame): Promise<string[][]> {
+    try {
+      return (await this.eval(`${name} = ${value}`, frame)).data;
+    } catch (error) {
+      if (!(error instanceof HostError) || !WRONG_TYPE.includes(error.message_id) || is_assignment(value, "c"))
+        throw error;
+      const read = async (expression: string) => (await this.eval(expression, frame)).data[0]?.[1]?.trim() ?? "";
+      const old = await read(name);
+      const format = decimal_format(old);
+      // Better no assignment than one to something else
+      if (!format || !is_same_packed(await read(`*(char *)&${name} :x ${packed_bytes(format)}`), packed(old, format)))
+        throw error;
+      const bytes = packed(is_number(value) ? value : await read(value), format).match(/../g) ?? [];
+      await Promise.all(bytes.map((byte, index) => this.eval(`*((char *)&${name}+${index}) = 0x${byte}`, frame)));
+      return (await this.eval(name, frame)).data;
+    }
+  }
+
+  /** Size of an array of characters in C. Undefined for everything else. */
+  private async c_text_size(name: string, frame: Frame): Promise<number | undefined> {
+    const [variable, ...others] = await this.describe([name], frame);
+    return variable?.kind === "ARRAY" && variable.type === C_CHARACTER && variable.dimensions.length === 1 && others.length === 0
+      ? variable.dimensions[0][1] + 1 : undefined;
+  }
+
+  /**
+   * Before a text is assigned in several parts: does the job have all its characters? An error in the middle
+   * would leave the variable with a mix of the old and the new text. Returns the number of bytes in the job.
+   */
+  private async check_text(text: string): Promise<number> {
+    const answers = await Promise.all(text_parts(text).map(part => this.context.request("CHECK", [part])));
+    return answers.reduce((bytes, { fields }) => bytes + Number(fields[0]), 0);
+  }
+
+  /** The debugger can't assign a text in C, but the host program writes its bytes. Returns the position behind them. */
+  private async write_characters(array: string, text: string, size: number, frame: Frame, offset = 0): Promise<number> {
+    const parts = text_parts(text);
+    if (parts.length > 1 && offset + await this.check_text(text) > size)
+      throw new Error("The text is too long for this variable");
+    for (const part of parts) {
+      const { fields } = await this.context.request("TEXT", [array, ...frame_position(frame), frame.thread, `${offset} ${size}`, part]);
+      offset += Number(fields[0]);
+    }
+    return offset;
+  }
+
+  /** Parts: texts, and numbers of single bytes */
+  private async assign_c_text(array: string, parts: (string | number)[], size: number, frame: Frame): Promise<string[]> {
+    // Check all of it before the first part is written
+    let length = 0;
+    for (const part of parts)
+      length += typeof part === "number" ? 1 : parts.length > 1 ? await this.check_text(part) : part.length;
+    if (length >= size)
+      throw new Error(`The value is too long, ${array} has ${size} bytes, and one is needed for its end`);
+    let end = 0;
+    for (const part of [...parts, 0]) {
+      if (typeof part === "string")
+        end = await this.write_characters(array, part, size - 1, frame, end);
+      else
+        await this.eval(`*(char *)(${array}+${end++}) = ${part}`, frame);
+    }
+    const [entry] = (await this.eval(`*${array} :s ${size}`, frame)).data;
+    return [array, `"${entry?.[1] ?? ""}"`, entry?.[2] ?? ""];
+  }
+
+  /** Assign to a variable of an SQL source: NULL, a text in quotes, a number, or another variable */
+  private async assign_sql(variable: SqlVariable, value: string, frame: Frame): Promise<string[]> {
+    const { path, kind, size, indicator, label } = variable;
+    const set_indicator = async (number: number) => { if (indicator) await this.eval(`${indicator} = ${number}`, frame); };
+    if (/^null$/i.test(value)) {
+      if (!indicator)
+        throw new Error(`${label} can't be NULL`);
+      await set_indicator(-1);
+      if (this.changed === path)
+        this.changed = undefined;
+      return [path, "", "NULL"];
+    }
+    if (kind === "char" || kind === "varchar") {
+      const text = is_text(value) ? literal_value(value) : await this.operand_value(value, frame);
+      if (text === undefined)
+        return this.assign_sql(variable, "NULL", frame);
+      if (text.length > size)
+        throw new Error(`The value is too long, ${label} has ${size} characters`);
+      const length = await this.write_characters(kind === "char" ? path : `${path}.DAT`, text, size, frame);
+      if (kind === "char")
+        await this.write_characters(path, " ".repeat(size - length), size, frame, length);
+      else
+        await this.eval(`${path}.LEN = ${length}`, frame);
+    } else {
+      const variables = await this.sql(frame) ?? [];
+      const source = find_sql_variable(value, variables);
+      if (source && source.kind !== "other" && is_null(await this.sql_entry(source, frame)))
+        return this.assign_sql(variable, "NULL", frame);
+      await this.assign_c(path, resolve_sql_names(value, variables), frame);
+    }
+    await set_indicator(0);
+    return this.sql_entry(variable, frame);
   }
 
   /** A variable that can't be read must not hide the others */
@@ -518,17 +1007,19 @@ export class Variables {
       throw new Error(`The value of ${target.expression} is not shown completely, so the rest would be lost. Change a part of it in the Debug Console${example}`);
     }
     const value = String(args.value ?? "");
-    if (target.encoding)
-      return { value: shown_value(await this.assign_encoded(target.expression, unquote(value), target.encoding, container.frame)) };
-    if (target.indicator) {
-      const is_empty = /^\s*null\s*$/i.test(value);
-      const { data } = await this.eval(is_empty ? `${target.indicator} = -1` : `${target.expression} = ${value}`, container.frame);
-      if (!is_empty)
-        await this.eval(`${target.indicator} = 0`, container.frame);
-      return { value: is_empty || !data[0] ? "NULL" : shown_value(data[0]) };
+    const { frame } = container;
+    if (target.sql) {
+      const { kind } = target.sql;
+      const is_null_text = /^\s*null\s*$/i.test(value);
+      return { value: shown_value(await this.assign_sql(target.sql, is_null_text ? "NULL" : kind === "number" ? value : quote(value), frame)) };
     }
+    if (target.c_text)
+      return { value: shown_value(await this.assign_c_text(target.expression, [/^".*"$/s.test(value) ? value.slice(1, -1) : value], target.c_text, frame)) };
+    if (!is_c(this.context.language(frame.view)) && await this.text_storage(target.expression, frame).catch(() => undefined))
+      return { value: (await this.assign_text(target.expression, unquote(value), frame)).map(shown_value)[0] ?? "" };
     const assign = async (text: string) => {
-      const { data } = await this.eval(`${target.expression} = ${text}`, container.frame);
+      const data = is_c(this.context.language(frame.view)) ? await this.assign_c(target.expression, text, frame)
+        : (await this.eval(`${target.expression} = ${text}`, frame)).data;
       return { value: data[0] ? shown_value(data[0]) : "" };
     };
     if (is_character(target.type))
@@ -542,9 +1033,4 @@ export class Variables {
       return assign(quote(value));
     }
   }
-}
-
-/** CCSID and size of a text, if the host program has sent them */
-function encoding([, , , ccsid, size]: string[]): Target["encoding"] {
-  return ccsid ? { ccsid: Number(ccsid), size: Number(size) } : undefined;
 }

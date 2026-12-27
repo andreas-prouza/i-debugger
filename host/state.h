@@ -7,6 +7,9 @@
 #define U_PERCENT  0x25
 #define U_BLANK    0x20
 #define U_AT       0x40
+#define U_SUB      0x1A     /* stands for a character that another CCSID doesn't have */
+#define U_SO       0x0E     /* around a GRAPH value */
+#define U_SI       0x0F
 
 #define MAX_FIELDS     8
 #define MAX_FIELD      2048
@@ -17,13 +20,16 @@
 #define TEXT_CHUNK     200
 #define MAX_FRAMES     200
 #define MAX_NAME       256
+#define MAX_PATH_NAME  1024     /* source file of a view */
 #define MAX_PROCEDURES 500
 #define MAX_DIMENSIONS 8
 #define MAX_WATCHES    256
+#define MAX_RENEWALS   100      /* procedures of a module, see renew_watches */
 #define MAX_STOP_LINES 3
 #define WATCH_LENGTH   128      /* IBM i can't watch more bytes */
 #define MAX_EXPRESSION 512
 #define MAX_VALUE      65535    /* longest value that is read */
+#define MAX_ALL        4000000  /* the same if the client wants all of it */
 #define MAX_COMMAND    8000     /* longest expression. A little more damages the debugger of IBM i, see docs/protocol.md */
 #define VALUE_PART     2048     /* bytes of a value in one line */
 #define EVAL_LENGTH    1024     /* EVAL returns only this much of a character variable */
@@ -37,12 +43,17 @@
 #define CLASS_UNICODE  31       /* UCS-2, only in the result of EVAL */
 #define CCSID_HEX      65535    /* never converted */
 #define CCSID_UTF8     1208
+#define CCSID_UTF16    1200
 #define CLASS_VARYING  42       /* character variable with a varying length, only in the result of ATTR */
 
-/* Statement types of a statement view */
+/* Statement types of a statement view (seen on 7.5, no documentation has them) */
 #define STMT_PROC_ENTRY 2
 #define STMT_PROC_EXIT  3
 #define STMT_NORMAL     5
+#define STMT_BLOCK      6      /* start of a block: PGM in CL, a subroutine in RPG, a paragraph in COBOL */
+#define STMT_BLOCK_END  7      /* ENDPGM in ILE CL */
+#define STMT_END        8      /* STOP RUN and GOBACK in COBOL */
+#define STMT_CALL       10     /* only calls something. In C and OPM CL, these are normal ones */
 
 /* ------------------------------------------------------------------ */
 /* Program APIs                                                        */
@@ -50,13 +61,27 @@
 
 #pragma linkage(QCAPCMD, OS)
 #pragma linkage(QMHRTVM, OS)
+#pragma linkage(QMHRCVPM, OS)
 #pragma linkage(QUSRJOBI, OS)
 #pragma linkage(QWVRCSTK, OS)
+#pragma linkage(QUSROBJD, OS)
+#pragma linkage(QUSCRTUS, OS)
+#pragma linkage(QUSPTRUS, OS)
+#pragma linkage(QBNLPGMI, OS)
+#pragma linkage(QBNLSPGM, OS)
+#pragma linkage(QUSLFLD, OS)
 
 void QCAPCMD(char *, int *, void *, int *, char *, char *, int *, int *, void *);
 void QMHRTVM(void *, int *, char *, char *, char *, char *, int *, char *, char *, void *);
+void QMHRCVPM(void *, int *, char *, char *, int *, char *, char *, int *, char *, void *);
 void QUSRJOBI(void *, int *, char *, char *, char *, void *);
 void QWVRCSTK(void *, int *, char *, void *, char *, void *);
+void QUSROBJD(void *, int *, char *, char *, char *, void *);
+void QUSCRTUS(char *, char *, int *, char *, char *, char *, char *, void *);
+void QUSPTRUS(char *, void *, void *);
+void QBNLPGMI(char *, char *, char *, void *);
+void QBNLSPGM(char *, char *, char *, void *);
+void QUSLFLD(char *, char *, char *, char *, char *, void *);
 
 typedef struct {
   int  provided;
@@ -64,6 +89,7 @@ typedef struct {
   char msgid[7];
   char reserved;
   char data[512];
+  int  tries;                       /* not part of the API, see try_again */
 } error_code_t;
 
 /* ------------------------------------------------------------------ */
@@ -84,6 +110,11 @@ typedef struct {
   int  id;            /* view ID, 0 = not registered yet */
   int  lines;
   char *statements;   /* only for a statement view: result of QteRetrieveStatementView */
+  char *segments;     /* files of the view: results of QteRetrieveViewFile, NULL = not read yet */
+  int   segments_size;
+  char *files;
+  int   files_size;
+  int   is_warned;    /* only for a statement view, see warn_wrong_line */
 } view_t;
 
 typedef struct {
@@ -91,7 +122,9 @@ typedef struct {
   char lib[11];
   char type[11];
   int  loaded;
-  int  optional;      /* found in the call stack: no messages if it has no debug data */
+  int  optional;      /* found in the call stack, or bound: no messages if it has no debug data */
+  int  bound;         /* its service programs were added */
+  int  called;        /* the programs it calls were added */
 } program_t;
 
 /* A line of a view, given by the index of the view */
@@ -102,6 +135,7 @@ typedef struct {
 
 typedef struct {
   position_t *items;
+  int         capacity;
   int         count;
 } positions_t;
 
@@ -110,15 +144,38 @@ typedef struct {
   char id[8];
 } thread_t;
 
+/* Hit counts of breakpoints and watches */
+typedef enum { HIT_NONE, HIT_EQ, HIT_NE, HIT_LT, HIT_LE, HIT_GT, HIT_GE, HIT_MOD } hit_t;
+
+/* A breakpoint with a hit count: it only stops the program if this number of hits is met. For a watch, see watch_t */
+typedef struct {
+  position_t statement;   /* line of the statement view */
+  int        view;        /* view and line of the client */
+  int        line;
+  hit_t      kind;
+  int        number;
+  int        hits;
+} counter_t;
+
 /* A variable that stops the program when it changes */
 typedef struct {
   int      number;        /* number of IBM i, 0 = this entry is free */
+  int      client;        /* number for the client: it stays the same if IBM i gets another one, see renew_watches */
   int      view;
+  int      line;          /* its scope */
+  char    *command;       /* debug command that sets it */
+  position_t start;       /* first line with code of the procedure of its scope, in the statement view. Line 0 = not known */
+  int      uses_local;    /* its expression has the name of a local variable of this procedure, for example an index */
+  int      is_old;        /* the program was called again since then: the variable can be at another place */
+  int      own_line;      /* its scope in the statement view, 0 = not known. The variable was there when the watch was set */
+  int      failures;      /* it could not be set again so often since then, for example because a pointer is not set yet */
+  int      is_told;       /* the user knows about that */
   int      is_local;      /* its storage is used for something else when the procedure has ended */
   thread_t thread;        /* the procedure it belongs to */
   int      depth;
   char     module[11];
   char     proc[MAX_NAME];
+  counter_t counter;      /* its hit count, only the kind and the numbers. It counts the changes */
 } watch_t;
 
 /* What ATTR returns */
@@ -142,15 +199,18 @@ typedef struct {
   char module[11];
   char proc[MAX_NAME];
   int  statement;     /* statement number */
+  int  instruction;   /* OPM: number of the machine instruction */
   int  depth;         /* number of call stack entries up to this one */
   int  view;          /* view and line of the position, view -1 = no debug data */
   int  line;
   int  statement_view;
+  int  statement_line; /* line of the statement view, 0 = not known */
   int  is_position;   /* the entry where the program has stopped */
 } frame_t;
 
 static char      g_own_lib[11] = "*LIBL";
 static char      g_job[29] = "";          /* number/user/name of the debugged job */
+static char      g_main_pgm[11] = "";     /* program that the client debugs: the first one of ATTACH */
 static state_t   g_state = ST_RUNNING;
 static int       g_attached = 0;
 static int       g_started = 0;           /* QteStartSourceDebug was successful */
@@ -168,6 +228,7 @@ static int       g_program_count = 0;
 
 static int       g_stop_view = -1;        /* view that shows the current stop position */
 static int       g_stop_line = 0;         /* line of this view */
+static int       g_stop_scope = 0;        /* line of its statement view for this position, 0 = not known */
 static int       g_stop_statement = 0;    /* line of its statement view, 0 = not known */
 
 static char      g_stop_pgm[11] = "";     /* program and module of the stop position */
@@ -176,10 +237,15 @@ static char      g_stop_module[11] = "";
 static frame_t   g_frames[MAX_FRAMES];
 static int       g_frame_count = 0;
 
-static positions_t g_user = { NULL, 0 };  /* breakpoints of the client, as lines of statement views */
-static positions_t g_temporary = { NULL, 0 };  /* breakpoints of a step out */
+static positions_t g_user = { NULL, 0, 0 };  /* breakpoints of the client, as lines of statement views */
+static positions_t g_temporary = { NULL, 0, 0 };  /* breakpoints of a step out */
 static condition_t *g_conditions = NULL;  /* breakpoints of the client that have a condition */
 static int       g_condition_count = 0;
+static int       g_condition_capacity = 0;
+static counter_t *g_counters = NULL;      /* breakpoints of the client that have a hit count */
+static int       g_counter_count = 0;
+static int       g_counter_capacity = 0;
+static volatile int g_list_changes = 0;  /* number of changes of these lists, see list_with_room */
 static int       g_stop_frame = 0;        /* call stack entry of the stop position */
 static int       g_out_depth = 0;         /* a step out ends at this depth of the call stack, 0 = none */
 
@@ -189,23 +255,49 @@ static thread_t  g_stop_thread;           /* thread that has stopped */
 static thread_t  g_thread;                /* thread that EVAL, STEP and WATCH use at the moment */
 
 static watch_t   g_watches[MAX_WATCHES];
+static positions_t g_renewals = { NULL, 0, 0 };  /* breakpoints that only set old watches again */
+static int       g_watch_count = 0;       /* watches that were set, for their number */
 
 static int       g_step_active = 0;       /* a step has not ended yet, maybe because of another stop */
 static int       g_step_dropped = 0;      /* the client has chosen GO since then: it is no stop when it ends */
+
+/* STEP with LINE: it goes on until the program is in another line */
+typedef struct {
+  int      is_active;
+  int      is_open;     /* at this stop, a statement has ended, but the program is still in the line */
+  int      view;
+  int      line;
+  char     type[10];
+  thread_t thread;
+} line_step_t;
+static line_step_t g_line_step;
+typedef enum { PAUSE_NONE, PAUSE_WANTED, PAUSE_SENT } pause_t;
+static pause_t   g_pause = PAUSE_NONE;    /* the client wants to pause, and the program has not stopped since then */
+static struct timeval g_last_stop;        /* end of the last stop */
+#define PAUSE_DELAY 500                   /* milliseconds without a stop, see send_pause */
 static int       g_skipped = 0;           /* steps through generated code */
 
 static int       g_service_entry = 0;     /* this program waits for a service entry point */
 static int       g_caught = 0;            /* a job was caught, let all others run */
 
-static iconv_t   g_to_utf8;
+static int       g_wanted_ccsid = 0;      /* CCSID that the client wants instead of that of the debugged job, 0 = none */
+static int       g_first_ccsid = 0;       /* CCSID of this job at its start: that of the SSH connection */
+static int       g_job_ccsid = 0;         /* CCSID of the debugged job, as far as this job could take it over */
+static int       g_own_ccsid = 0;         /* CCSID of this job at the moment: another one while a source is read */
+static int       g_refused_ccsid = 0;     /* CCSID of the debugged job that this job could not take over */
+static iconv_t   g_to_utf8;               /* never closed: a handler can change them while they are used */
 static iconv_t   g_from_utf8;
+static char      g_job_sub;                /* U_SUB in the CCSID of the job */
 static iconv_t   g_from_ccsid;      /* from the CCSID of the last variable that had an own one to UTF-8 */
 static int       g_ccsid = 0;       /* this CCSID, 0 = none */
 static int       g_ccsid_ascii;     /* is a blank 0x20 in it? */
 
 /* First parts of a long expression, for the next EVAL. Length -1 = one of them is missing */
 static char     *g_expression = NULL;
-static int       g_expression_len = 0;
+static int       g_expression_len = 0;    /* or one of these: a part was refused */
+#define TOO_LONG     -1
+#define NO_CHARACTER -2
+#define NO_CHARACTER_TEXT "The CCSID of the job does not have all characters of this text"
 
 /* Input that was read but not processed yet */
 static char      g_ring[RING_SIZE];

@@ -1,11 +1,15 @@
 import * as vscode from "vscode";
 import { DapMessage, DebugSession } from "./extension/DebugSession";
-import { get_current_user, IBMiEnvironment, list_active_jobs } from "./extension/IBMi";
+import { History } from "./extension/history";
+import { browser_object, get_current_user, IBMiEnvironment, list_active_jobs } from "./extension/IBMi";
 import { ensure_host } from "./extension/installHost";
+import { move_breakpoints } from "./extension/moveBreakpoints";
 import { pick_job } from "./extension/pickJob";
+import { change_ccsid } from "./extension/changeCcsid";
 import { switch_debug_view } from "./extension/pickView";
-import { all_profiles, delete_profile, pick_profile, profile_configuration, ProfileView, restore_breakpoints, save_profile } from "./extension/profiles";
+import { all_profiles, delete_profile, pick_profile, profile_configuration, ProfileView, restore_breakpoints, save_profile, session_profile } from "./extension/profiles";
 import { object_name, qualified_name } from "./shared/names";
+import { HOVER_NAMES, hover_range } from "./shared/variables";
 
 const DEBUG_TYPE = "i-debugger";
 
@@ -14,8 +18,8 @@ class InlineAdapter implements vscode.DebugAdapter {
   readonly onDidSendMessage = this.emitter.event;
   readonly session: DebugSession;
 
-  constructor(output: vscode.LogOutputChannel) {
-    this.session = new DebugSession(new IBMiEnvironment(output), message => this.emitter.fire(message));
+  constructor(output: vscode.LogOutputChannel, views_loaded: (references: number[]) => void, session_number: number) {
+    this.session = new DebugSession(new IBMiEnvironment(output, views_loaded, session_number), message => this.emitter.fire(message));
   }
 
   handleMessage(message: vscode.DebugProtocolMessage): void {
@@ -43,8 +47,9 @@ function check(validate: (value: string) => unknown): (value: string) => string 
 export function activate(context: vscode.ExtensionContext): void {
   const output = vscode.window.createOutputChannel("i-debugger", { log: true });
 
-  const ask_program = async (): Promise<string | undefined> => {
-    const program = await vscode.window.showInputBox({
+  /** Node: the program in the Object Browser, if the command was started there */
+  const ask_program = async (node: unknown): Promise<string | undefined> => {
+    const program = browser_object(node)?.name ?? await vscode.window.showInputBox({
       title: "Program to debug",
       prompt: "LIBRARY/PROGRAM, compiled with DBGVIEW(*SOURCE)",
       value: context.workspaceState.get<string>("program"),
@@ -56,8 +61,8 @@ export function activate(context: vscode.ExtensionContext): void {
     return program;
   };
 
-  const debug_batch = async (): Promise<vscode.DebugConfiguration | undefined> => {
-    const program = await ask_program();
+  const debug_batch = async (node?: unknown): Promise<vscode.DebugConfiguration | undefined> => {
+    const program = await ask_program(node);
     if (!program)
       return undefined;
     const key = `command:${program.toUpperCase()}`;
@@ -73,8 +78,8 @@ export function activate(context: vscode.ExtensionContext): void {
     return { type: DEBUG_TYPE, request: "launch", name: `Debug ${program} in batch`, program, command };
   };
 
-  const attach = async (): Promise<vscode.DebugConfiguration | undefined> => {
-    const program = await ask_program();
+  const attach = async (node?: unknown): Promise<vscode.DebugConfiguration | undefined> => {
+    const program = await ask_program(node);
     if (!program)
       return undefined;
     const job = await pick_job(list_active_jobs);
@@ -82,9 +87,19 @@ export function activate(context: vscode.ExtensionContext): void {
   };
 
   /** The first job that calls a program is debugged: a service entry point */
-  const wait_for_call = async (): Promise<vscode.DebugConfiguration | undefined> => {
-    const program = await ask_program();
+  const wait_for_call = async (node?: unknown): Promise<vscode.DebugConfiguration | undefined> => {
+    const object = browser_object(node);
+    const service_program = object?.is_service_program ? object.name : undefined;
+    const program = service_program ?? await ask_program(node);
     if (!program)
+      return undefined;
+    const procedure = service_program && (await vscode.window.showInputBox({
+      title: "Procedure",
+      prompt: `The first job that calls this procedure of ${service_program} is debugged`,
+      ignoreFocusOut: true,
+      validateInput: value => value.trim() ? undefined : "Enter the name of the procedure",
+    }))?.trim();
+    if (service_program && !procedure)
       return undefined;
     const user = await vscode.window.showInputBox({
       title: "User profile",
@@ -94,8 +109,9 @@ export function activate(context: vscode.ExtensionContext): void {
       validateInput: check(value => object_name(value, "The user profile")),
     });
     return user ? {
-      type: DEBUG_TYPE, request: "attach", name: `Wait for a call of ${program}`, program,
-      serviceEntryPoint: { user: user.trim().toUpperCase() },
+      type: DEBUG_TYPE, request: "attach", name: `Wait for a call of ${procedure ? `${procedure} in ` : ""}${program}`,
+      ...!service_program && { program },
+      serviceEntryPoint: { user: user.trim().toUpperCase(), ...service_program && { serviceProgram: service_program, procedure } },
     } : undefined;
   };
 
@@ -108,6 +124,11 @@ export function activate(context: vscode.ExtensionContext): void {
   // For "Save Debug Profile", also after the session has ended
   let last_configuration: vscode.DebugConfiguration | undefined;
   let last_session: DebugSession | undefined;
+  /** By the ID of VS Code */
+  const sessions = new Map<string, DebugSession>();
+  /** See source_reference */
+  const session_numbers = new Map<string, number>();
+  const history = new History(context);
 
   const start = async (configuration: vscode.DebugConfiguration | undefined) => {
     if (configuration)
@@ -121,12 +142,27 @@ export function activate(context: vscode.ExtensionContext): void {
   context.subscriptions.push(
     output,
     profile_view,
+    history,
+    vscode.window.registerTreeDataProvider("i-debugger.history", history),
+    vscode.debug.onDidTerminateDebugSession(async session => {
+      const ended = sessions.get(session.id);
+      if (!ended)
+        return;
+      sessions.delete(session.id);
+      // Again: now with the breakpoints and watches of the end
+      await history.add(session.name, session_profile(session.configuration, ended), ended.has_stopped);
+    }),
     vscode.window.registerTreeDataProvider("i-debugger.profiles", profile_view),
     vscode.debug.registerDebugAdapterDescriptorFactory(DEBUG_TYPE, {
       createDebugAdapterDescriptor: session => {
-        const adapter = new InlineAdapter(output);
+        // A session that is restarted has the same ID, so its sources stay the same
+        const number = session_numbers.get(session.id) ?? session_numbers.size;
+        session_numbers.set(session.id, number);
+        const adapter = new InlineAdapter(output, references => move_breakpoints(session.id, references, new Set(sessions.keys())), number);
         last_configuration = session.configuration;
         last_session = adapter.session;
+        sessions.set(session.id, adapter.session);
+        void history.add(session.name, session_profile(session.configuration, undefined), false);
         return new vscode.DebugAdapterInlineImplementation(adapter);
       },
     }),
@@ -139,21 +175,33 @@ export function activate(context: vscode.ExtensionContext): void {
           return undefined;
         if (typeof configuration.profile === "string" && !restore_breakpoints(configuration.profile))
           return undefined;
-        return configuration;
+        return history.set_breakpoints(configuration);
       },
     }),
     // The profiles are in the list of the view Run and Debug
     vscode.debug.registerDebugConfigurationProvider(DEBUG_TYPE, {
       provideDebugConfigurations: () => [...all_profiles()].map(([name, profile]) => profile_configuration(DEBUG_TYPE, name, profile)),
     }, vscode.DebugConfigurationProviderTriggerKind.Dynamic),
-    vscode.commands.registerCommand("i-debugger.debugBatch", async () => start(await debug_batch())),
-    vscode.commands.registerCommand("i-debugger.attach", async () => start(await attach())),
-    vscode.commands.registerCommand("i-debugger.waitForCall", async () => start(await wait_for_call())),
+    ...HOVER_NAMES.map(({ languages, extensions, name }) => vscode.languages.registerEvaluatableExpressionProvider(
+      [...languages.map(language => ({ language })), { pattern: `**/*.{${[...extensions, ...extensions.map(text => text.toUpperCase())].join(",")}}` }], {
+        provideEvaluatableExpression: (document, { line, character }) => {
+          const [start, end] = hover_range(document.lineAt(line).text, character, name) ?? [];
+          return start === undefined || end === undefined ? undefined : new vscode.EvaluatableExpression(new vscode.Range(line, start, line, end));
+        },
+      })),
+    vscode.commands.registerCommand("i-debugger.debugBatch", async (node: unknown) => start(await debug_batch(node))),
+    vscode.commands.registerCommand("i-debugger.attach", async (node: unknown) => start(await attach(node))),
+    vscode.commands.registerCommand("i-debugger.waitForCall", async (node: unknown) => start(await wait_for_call(node))),
     vscode.commands.registerCommand("i-debugger.startProfile", async (element: unknown) => start(await start_profile(selected_name(element)))),
-    vscode.commands.registerCommand("i-debugger.saveProfile", () => save_profile(context, last_configuration, last_session?.watched_expressions ?? [])),
+    vscode.commands.registerCommand("i-debugger.saveProfile", () => save_profile(context, last_configuration, last_session)),
     vscode.commands.registerCommand("i-debugger.deleteProfile", (element: unknown) => delete_profile(selected_name(element))),
+    vscode.commands.registerCommand("i-debugger.startHistory", async (element: unknown) => start(await history.start(DEBUG_TYPE, element))),
+    vscode.commands.registerCommand("i-debugger.saveHistory", (element: unknown) => history.save_profile(element)),
+    vscode.commands.registerCommand("i-debugger.deleteHistory", (element: unknown) => history.delete(element)),
+    vscode.commands.registerCommand("i-debugger.clearHistory", () => history.clear()),
     vscode.commands.registerCommand("i-debugger.installHost", () => ensure_host(context, output, true)),
     vscode.commands.registerCommand("i-debugger.switchView", () => switch_debug_view(DEBUG_TYPE)),
+    vscode.commands.registerCommand("i-debugger.changeCcsid", () => change_ccsid(DEBUG_TYPE)),
     // For launch.json: "job": "${command:pickJob}"
     vscode.commands.registerCommand("i-debugger.pickJob", () => pick_job(list_active_jobs)),
   );

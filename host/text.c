@@ -30,19 +30,8 @@ static int get_int(const char *from)
   return value;
 }
 
-static void init_iconv(void)
-{
-  QtqCode_T job;
-  QtqCode_T utf8;
-
-  memset(&job, 0, sizeof(job));     /* CCSID 0 = CCSID of the job */
-  memset(&utf8, 0, sizeof(utf8));
-  utf8.CCSID = 1208;
-  g_to_utf8 = QtqIconvOpen(&utf8, &job);
-  g_from_utf8 = QtqIconvOpen(&job, &utf8);
-}
-
-static int convert(iconv_t cd, const char *from, int from_len, char *to, int to_size)
+/* Complete: 0 if a part of the text could not be converted. Returns the length of the result. */
+static int convert_all(iconv_t cd, const char *from, int from_len, char *to, int to_size, int *is_complete)
 {
   char   *in = (char *) from;
   char   *out = to;
@@ -50,7 +39,47 @@ static int convert(iconv_t cd, const char *from, int from_len, char *to, int to_
   size_t  out_left = (size_t) to_size;
 
   iconv(cd, &in, &in_left, &out, &out_left);
+  *is_complete = in_left == 0;
   return to_size - (int) out_left;
+}
+
+static int convert(iconv_t cd, const char *from, int from_len, char *to, int to_size)
+{
+  int is_complete;
+
+  return convert_all(cd, from, from_len, to, to_size, &is_complete);
+}
+
+/*
+ * Conversion from a CCSID to UTF-8. Shift alternative: each text starts with single-byte characters. Otherwise, a text
+ * that ends inside of double-byte characters changes the meaning of all later ones, also of the output lines.
+ */
+static iconv_t open_iconv(int ccsid)
+{
+  QtqCode_T from;
+  QtqCode_T utf8;
+
+  memset(&from, 0, sizeof(from));
+  memset(&utf8, 0, sizeof(utf8));
+  from.CCSID = ccsid;
+  from.shift_alternative = 1;
+  utf8.CCSID = CCSID_UTF8;
+  return QtqIconvOpen(&utf8, &from);
+}
+
+static void init_iconv(void)
+{
+  char      sub = U_SUB;
+  QtqCode_T job;
+  QtqCode_T utf8;
+
+  memset(&job, 0, sizeof(job));     /* CCSID 0 = CCSID of the job */
+  job.shift_alternative = 1;        /* see open_iconv */
+  memset(&utf8, 0, sizeof(utf8));
+  utf8.CCSID = CCSID_UTF8;
+  g_to_utf8 = QtqIconvOpen(&utf8, &job);
+  g_from_utf8 = QtqIconvOpen(&job, &utf8);
+  convert(g_from_utf8, &sub, 1, &g_job_sub, 1);
 }
 
 /* Prepare the conversion from the CCSID of a variable. Returns 0 if there is none, so the one of the job is used. */
@@ -72,6 +101,7 @@ static int use_ccsid(int ccsid)
   memset(&from, 0, sizeof(from));
   memset(&utf8, 0, sizeof(utf8));
   from.CCSID = ccsid;
+  from.shift_alternative = 1;        /* see open_iconv */
   utf8.CCSID = CCSID_UTF8;
   g_from_ccsid = QtqIconvOpen(&utf8, &from);
   memcpy(&result, &g_from_ccsid, sizeof(result));     /* -1 = error, whatever iconv_t is */
@@ -195,6 +225,14 @@ static void put_n(line_t *line, const char *text, int len)
   put_utf8(line, utf8, convert(g_to_utf8, text, len, utf8, (int) sizeof(utf8)));
 }
 
+/* The same for a text with another CCSID */
+static void put_converted(line_t *line, iconv_t from, const char *text, int len)
+{
+  char utf8[MAX_FIELD * 3];
+
+  put_utf8(line, utf8, convert(from, text, len < MAX_FIELD ? len : MAX_FIELD, utf8, (int) sizeof(utf8)));
+}
+
 static void put(line_t *line, const char *text)
 {
   put_n(line, text, (int) strlen(text));
@@ -232,7 +270,8 @@ static void event(line_t *line, const char *name)
  * Send a value of any length: name, text and state. All lines but the last one have the state MORE.
  * The state of the last one is the given one, or CUT if a part of the text can't be converted.
  * CCSID: the one of the text, 0 = that of the job. Size: bytes of a variable with a fixed length,
- * 0 = it is varying, -1 = unknown. If it is known, the last line has both, for an assignment.
+ * 0 = it is varying, -1 = unknown. If it is known, the last line has both: the extension up to 0.4.0
+ * needs them for an assignment.
  */
 static void send_value(int id, const char *name, const char *text, int len, const char *state, int ccsid, int size_of)
 {
@@ -257,6 +296,11 @@ static void send_value(int id, const char *name, const char *text, int len, cons
   }
   if (in_left > 0)
     state = "CUT";
+  if (n > 1 && utf8[0] == U_SO && utf8[n - 1] == U_SI) {      /* GRAPH */
+    from = 1;
+    for (n--; n > from && utf8[n - 1] == U_BLANK; n--)
+      ;
+  }
   do {
     part = n - from;
     if (part > VALUE_PART) {
@@ -315,7 +359,27 @@ static void send_log(const char *msgid, const char *text)
 static void init_error(error_code_t *ec)
 {
   memset(ec, 0, sizeof(*ec));
-  ec->provided = (int) sizeof(*ec);
+  ec->provided = (int) (sizeof(*ec) - sizeof(ec->tries));
+}
+
+/*
+ * After a call of the debugger. CPF8E2F, "temporarily unavailable": another debug session with the same program
+ * starts or ends at this moment, and nothing was done. Then this waits a little and returns 1 to repeat the call,
+ * up to 2 seconds. Otherwise the client would lose a breakpoint, or a part of a new value.
+ */
+static int try_again(error_code_t *ec)
+{
+  int            tries = ec->tries;
+  struct timeval timeout;
+
+  if (ec->available == 0 || memcmp(ec->msgid, "CPF8E2F", 7) != 0 || tries >= 40)
+    return 0;
+  timeout.tv_sec = 0;
+  timeout.tv_usec = 50000;
+  select(0, NULL, NULL, NULL, &timeout);
+  init_error(ec);
+  ec->tries = tries + 1;
+  return 1;
 }
 
 /* Text of a message, with its replacement data filled in */
@@ -376,15 +440,27 @@ static void log_api_error(const char *what, const error_code_t *ec)
   send_log(msgid, full);
 }
 
+/* Does this message only tell that a command has failed? The reason is in an earlier one */
+static int is_general_message(const char *msgid)
+{
+  return memcmp(msgid, "CPF0001", 7) == 0 || memcmp(msgid, "CPF0006", 7) == 0 || memcmp(msgid, "CPF1999", 7) == 0;
+}
+
 /* Run a CL command. Returns 0 if it worked. */
 static int run_cl(const char *command, error_code_t *ec)
 {
-  char control[20];     /* CPOP0100, all zero except the three options */
-  char changed[1];
-  int  command_len = (int) strlen(command);
-  int  control_len = (int) sizeof(control);
-  int  changed_size = 0;
-  int  changed_len = 0;
+  char         control[20];     /* CPOP0100, all zero except the three options */
+  char         changed[1];
+  char         message[48 + sizeof(ec->data)];
+  char         key[4];
+  int          command_len = (int) strlen(command);
+  int          control_len = (int) sizeof(control);
+  int          message_len = (int) sizeof(message);
+  int          changed_size = 0;
+  int          changed_len = 0;
+  int          none = 0;
+  int          len;
+  error_code_t receive;
 
   init_error(ec);
   memset(control, 0, sizeof(control));
@@ -393,5 +469,64 @@ static int run_cl(const char *command, error_code_t *ec)
   control[6] = '0';     /* IBM i syntax */
   QCAPCMD((char *) command, &command_len, control, &control_len, "CPOP0100",
           changed, &changed_size, &changed_len, ec);
-  return ec->available > 0;
+  if (ec->available <= 0)
+    return 0;
+  if (!is_general_message(ec->msgid))
+    return 1;
+
+  /* The first diagnostic message has the reason, for example CPD0032, not authorized. Only this procedure can receive */
+  /* it: the command sends its messages to the call stack entry that has run it.                                     */
+  init_error(&receive);
+  memset(message, 0, sizeof(message));
+  memset(key, ' ', sizeof(key));
+  QMHRCVPM(message, &message_len, "RCVM0100", "*         ", &none, "*DIAG     ", key, &none, "*SAME     ", &receive);
+  if (receive.available > 0 || get_int(message + 4) <= 8)       /* there is none */
+    return 1;
+  len = get_int(message + 40);
+  if (len < 0 || len > (int) sizeof(ec->data))
+    len = 0;
+  memcpy(ec->msgid, message + 12, 7);
+  memcpy(ec->data, message + 48, (size_t) len);
+  ec->available = 16 + len;
+  return 1;
+}
+
+/* CCSID of a job: the default one if it is 65535. 0 = not known */
+static int job_ccsid(char *qualified)
+{
+  char         buffer[376];
+  int          size = (int) sizeof(buffer);
+  int          ccsid;
+  error_code_t ec;
+
+  init_error(&ec);
+  memset(buffer, 0, sizeof(buffer));
+  QUSRJOBI(buffer, &size, "JOBI0400", qualified, "                ", &ec);
+  if (ec.available > 0)
+    return 0;
+  ccsid = get_int(buffer + 300);
+  return ccsid == CCSID_HEX ? get_int(buffer + 372) : ccsid;
+}
+
+/* Returns 0 if it worked */
+static int set_own_ccsid(int ccsid, error_code_t *ec)
+{
+  char command[40];
+
+  init_error(ec);
+  if (ccsid == g_own_ccsid)
+    return 0;
+  sprintf(command, "CHGJOB CCSID(%d)", ccsid);
+  if (run_cl(command, ec) != 0)
+    return 1;
+  g_own_ccsid = ccsid;
+  return 0;
+}
+
+static void init_ccsid(void)
+{
+  char own[26];
+
+  to_api(own, "*", 26);
+  g_first_ccsid = g_job_ccsid = g_own_ccsid = job_ccsid(own);
 }

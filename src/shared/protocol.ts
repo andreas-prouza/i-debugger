@@ -25,6 +25,14 @@ export interface StopInfo {
   thread: string;
   /** Number of the watch whose variable has changed, 0 = none */
   watch: number;
+  /** The host program has checked the hit count of a breakpoint: the number of hits. Undefined: there is none */
+  hits?: number;
+  /** IBM i has not checked the condition of the breakpoint, because the host program needed a stop there */
+  is_unchecked: boolean;
+  /** The same as hits, for the watch */
+  watch_hits?: number;
+  /** A step with LINE has not left its line yet */
+  is_same_line: boolean;
 }
 
 export const StopReason = {
@@ -69,12 +77,16 @@ export function parse_line(line: string): HostLine | undefined {
 }
 
 export function parse_stop(fields: string[]): StopInfo {
-  const [flags = "", program = "", library = "", type = "", module = "", statement, view, line, message_id = "", message = "", thread = "", watch] = fields;
+  const [flags = "", program = "", library = "", type = "", module = "", statement, view, line, message_id = "", message = "", thread = "", watch, hits, unchecked, watch_hits, same_line] = fields;
   return {
     flags, program, library, type, module, message_id, message, thread,
     statement: Number(statement ?? 0),
     view: Number(view ?? -1),
     line: Number(line ?? 0),
     watch: Number(watch ?? 0),
+    hits: hits ? Number(hits) : undefined,
+    is_unchecked: unchecked === "1",
+    watch_hits: watch_hits ? Number(watch_hits) : undefined,
+    is_same_line: same_line === "1",
   };
 }

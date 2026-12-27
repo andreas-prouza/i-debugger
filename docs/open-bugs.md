@@ -2,21 +2,28 @@
 
 Bugs that are known and not fixed yet. When one is fixed, remove it here and add it to the [changelog](../CHANGELOG.md). Ideas for new features are in [possible-features.md](possible-features.md).
 
-## Variables
+## Watches and a second debug session with the same program
 
-- **A text can't be cleared.** An empty value in the *Variables* view fails with CPF7E15, because the debugger of IBM i doesn't accept `''`. One blank works, but gives a `VARCHAR` the length 1.
-- **`GRAPH` variables are shown with control characters.** The value has the shift-out and shift-in characters of DBCS around it, also if it is blank.
-- **A part of a UTF-8 text is filled up with `@`.** `%SUBSTR(NAME 1 5) = 'ab'` in the *Debug Console* still uses the wrong blanks of the debugger if the text is shorter than the part. An assignment to the whole variable is correct.
-- **Characters that the CCSID of the job doesn't have are replaced** when a value is assigned to a variable without an own CCSID, or to a `UCS2` variable. There is no message.
+If a job has a watch (*Break on Value Change*) and another debug session with the same program starts or ends, IBM i can end the debugging of the first job. The program then runs on without stopping, also at breakpoints. Its job log has CPF1965, "This job is no longer being debugged". Less often, only a few changes of the variable are missed, so a hit count stops too late. A watch can also fail with CPF8E2B, "Watch cannot overlap another active watch".
 
-## SQL procedures, functions and triggers
+This is an error of IBM i (seen on 7.5), not of i-debugger: `IDBG` isn't called any more and gets no message. In a test of 30 seconds, three sessions with a watch lost their job 12 times while three others started and ended sessions all the time. It never happened if the others debugged a copy of the program, if the three only had breakpoints, or if other jobs ran the program without a debugger. Without a second session on the same program, 32 of 32 sessions with a watch stopped at exactly the right change.
 
-- **A text can't be changed.** The debugger of IBM i has no assignment for a `char` array in C. i-debugger shows a message.
-- **Break on Value Change stops before the variable is ready.** SQL sets the null indicator after the value. If the variable was `NULL` before, it is still shown as `NULL` at this stop, until the next step.
-- **`NULL` in the condition of a breakpoint is a number.** IBM i compares the value in storage, usually 0. In the condition of a watch, `NULL` is never equal to anything.
-- **The condition of a service entry point isn't checked.** At the first line, the parameters have no values yet. The first job is debugged, with a message.
+**What helps:** one session at a time per program if it has a watch, or an own copy of the program.
 
-## Debug views and breakpoints
+## SQL: a breakpoint on a `WHILE` line stops twice at first, and not in the later passes
 
-- **Old breakpoints in a source from IBM i can hide each other.** This happens if the same source without a local file has breakpoints from several debug sessions. VS Code keeps them as different sources, for i-debugger they are the same one. Only the breakpoints that VS Code sends last are active.
-- **The call stack selection is lost.** After *Switch Debug View* for a caller, VS Code selects the top of the call stack again.
+If a procedure, function or trigger comes to a line with `WHILE`, IBM i reports the breakpoint there twice (seen on 7.5). So the program stops twice, a log point is written twice, and a hit count counts 2. In the later passes, it doesn't stop at all: the generated C program checks the condition again in another statement of the same line, and the breakpoint is only at the first one.
+
+**What helps:** set the breakpoint on the first statement in the loop. A step isn't stopped twice.
+
+## SQL: two procedures with the same name and different parameters
+
+IBM i makes a program for each of them, but both use the same source member, for example `QSQDSRC/MYPROC` (seen on 7.5). It has the source of the one that was created last. For the other one, the shown source and the breakpoints in your own `.sql` file are wrong. i-debugger shows the message that the source was changed after the compilation. This also happens if you change the parameters of a procedure and run `CREATE OR REPLACE` again: that creates a second procedure, and the first one stays.
+
+**What helps:** give each of them its own name with `SPECIFIC`, or drop the old one.
+
+## Service entry points: two sessions for the same program and user
+
+Only one session at a time can wait for a call of the same procedure by the same user profile. For the second one, IBM i returns CPF7102, "Unable to add breakpoint or trace" (seen on 7.5). i-debugger shows this message, but it doesn't tell the reason.
+
+**What helps:** end the other session first, or wait for another user profile.

@@ -3,7 +3,7 @@
   "displayName": "i-debugger: Debugger for IBM i",
   "description": "Debug batch and interactive jobs on IBM i over your SSH connection",
   "publisher": "andreas-prouza",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "preview": true,
   "icon": "images/i-debugger-logo.png",
   "keywords": [
@@ -87,6 +87,30 @@
         "icon": "$(trash)"
       },
       {
+        "command": "i-debugger.startHistory",
+        "title": "Start a Session of the History",
+        "category": "i-debugger",
+        "icon": "$(debug-start)"
+      },
+      {
+        "command": "i-debugger.saveHistory",
+        "title": "Save a Session of the History as Debug Profile",
+        "category": "i-debugger",
+        "icon": "$(save)"
+      },
+      {
+        "command": "i-debugger.deleteHistory",
+        "title": "Remove a Session from the History",
+        "category": "i-debugger",
+        "icon": "$(trash)"
+      },
+      {
+        "command": "i-debugger.clearHistory",
+        "title": "Clear the History",
+        "category": "i-debugger",
+        "icon": "$(clear-all)"
+      },
+      {
         "command": "i-debugger.installHost",
         "title": "Install Host Program on IBM i",
         "category": "i-debugger",
@@ -98,6 +122,12 @@
         "category": "i-debugger",
         "icon": "$(versions)",
         "enablement": "debugType == 'i-debugger' && debugState == 'stopped'"
+      },
+      {
+        "command": "i-debugger.changeCcsid",
+        "title": "Change CCSID",
+        "category": "i-debugger",
+        "enablement": "debugType == 'i-debugger'"
       }
     ],
     "viewsContainers": {
@@ -115,6 +145,11 @@
           "id": "i-debugger.profiles",
           "name": "Profiles",
           "icon": "images/i-debugger-activitybar.svg"
+        },
+        {
+          "id": "i-debugger.history",
+          "name": "History",
+          "icon": "images/i-debugger-activitybar.svg"
         }
       ]
     },
@@ -122,6 +157,16 @@
       {
         "view": "i-debugger.profiles",
         "contents": "Debug a program on IBM i:\n[Debug Program in Batch](command:i-debugger.debugBatch)\n[Attach to Job](command:i-debugger.attach)\n[Wait for a Program Call](command:i-debugger.waitForCall)\nA debug profile saves how a session is started, its breakpoints and the watched variables. There is none yet. Start a session, then save it:\n[Save Debug Profile](command:i-debugger.saveProfile)"
+      },
+      {
+        "view": "i-debugger.history",
+        "contents": "The last debug sessions of this workspace. They can be started again, with their breakpoints, or saved as a debug profile."
+      }
+    ],
+    "submenus": [
+      {
+        "id": "i-debugger.object",
+        "label": "Debug with i-debugger"
       }
     ],
     "menus": {
@@ -157,9 +202,36 @@
           "command": "i-debugger.installHost",
           "when": "view == i-debugger.profiles",
           "group": "host"
+        },
+        {
+          "command": "i-debugger.clearHistory",
+          "when": "view == i-debugger.history",
+          "group": "history"
+        }
+      ],
+      "i-debugger.object": [
+        {
+          "command": "i-debugger.debugBatch",
+          "when": "viewItem =~ /^object\\.pgm/",
+          "group": "1@1"
+        },
+        {
+          "command": "i-debugger.attach",
+          "when": "viewItem =~ /^object\\.pgm/",
+          "group": "1@2"
+        },
+        {
+          "command": "i-debugger.waitForCall",
+          "group": "1@3",
+          "when": "viewItem =~ /^object\\.(srvpgm|pgm\\.\\w*LE)/"
         }
       ],
       "view/item/context": [
+        {
+          "submenu": "i-debugger.object",
+          "when": "view == objectBrowser && !listMultiSelection && viewItem =~ /^object\\.(pgm|srvpgm)/",
+          "group": "2_debug@2"
+        },
         {
           "command": "i-debugger.startProfile",
           "when": "view == i-debugger.profiles && viewItem == profile",
@@ -169,6 +241,21 @@
           "command": "i-debugger.deleteProfile",
           "when": "view == i-debugger.profiles && viewItem == profile",
           "group": "inline@2"
+        },
+        {
+          "command": "i-debugger.startHistory",
+          "when": "view == i-debugger.history && viewItem == history",
+          "group": "inline@1"
+        },
+        {
+          "command": "i-debugger.saveHistory",
+          "when": "view == i-debugger.history && viewItem == history",
+          "group": "inline@2"
+        },
+        {
+          "command": "i-debugger.deleteHistory",
+          "when": "view == i-debugger.history && viewItem == history",
+          "group": "inline@3"
         }
       ]
     },
@@ -206,10 +293,6 @@
                 "type": "array",
                 "items": {
                   "type": "object",
-                  "required": [
-                    "source",
-                    "line"
-                  ],
                   "properties": {
                     "source": {
                       "type": "string",
@@ -219,13 +302,38 @@
                       "type": "integer",
                       "minimum": 1
                     },
+                    "function": {
+                      "type": "string",
+                      "description": "Name of a procedure, instead of source and line."
+                    },
                     "condition": {
                       "type": "string"
+                    },
+                    "hitCondition": {
+                      "type": "string",
+                      "description": "Number of hits, for example 10, >= 10 or % 10."
+                    },
+                    "logMessage": {
+                      "type": "string",
+                      "description": "Text for the Debug Console, for example COUNT is {COUNT}. The program doesn't stop."
                     },
                     "enabled": {
                       "type": "boolean"
                     }
-                  }
+                  },
+                  "anyOf": [
+                    {
+                      "required": [
+                        "source",
+                        "line"
+                      ]
+                    },
+                    {
+                      "required": [
+                        "function"
+                      ]
+                    }
+                  ]
                 }
               },
               "watch": {
@@ -234,6 +342,42 @@
                   "type": "string"
                 },
                 "description": "Variables that are shown under Watched in the Variables view."
+              },
+              "breakOnChange": {
+                "type": "array",
+                "description": "Variables that stop the program when they change. They are set when their procedure is called.",
+                "items": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": [
+                        "variable"
+                      ],
+                      "properties": {
+                        "variable": {
+                          "type": "string",
+                          "description": "For example TOTAL or ORDER.ID."
+                        },
+                        "procedure": {
+                          "type": "string",
+                          "description": "The procedure of a local variable. Default: the main procedure."
+                        },
+                        "condition": {
+                          "type": "string",
+                          "description": "Only stop if it is met, for example TOTAL > 500."
+                        },
+                        "hitCondition": {
+                          "type": "string",
+                          "description": "Only stop at some of the changes, for example 10, >= 10 or % 10."
+                        }
+                      }
+                    }
+                  ]
+                }
               }
             }
           }
@@ -249,6 +393,9 @@
       },
       {
         "language": "sqlrpgle"
+      },
+      {
+        "language": "sql"
       },
       {
         "language": "cl"
@@ -299,7 +446,7 @@
                 "items": {
                   "type": "string"
                 },
-                "description": "Service programs to debug, for example [\"MYLIB/MYSRVPGM\"]."
+                "description": "Service programs to debug, for example [\"MYLIB/MYSRVPGM\"]. Not needed for those the program is bound to."
               },
               "jobQueue": {
                 "type": "string",
@@ -321,6 +468,60 @@
                   "type": "string"
                 },
                 "description": "Variables that are shown under Watched in the Variables view, for example [\"COUNT\", \"ORDER.ID\"]."
+              },
+              "breakOnChange": {
+                "type": "array",
+                "description": "Variables that stop the program when they change. They are set when their procedure is called.",
+                "items": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": [
+                        "variable"
+                      ],
+                      "properties": {
+                        "variable": {
+                          "type": "string",
+                          "description": "For example TOTAL or ORDER.ID."
+                        },
+                        "procedure": {
+                          "type": "string",
+                          "description": "The procedure of a local variable. Default: the main procedure."
+                        },
+                        "condition": {
+                          "type": "string",
+                          "description": "Only stop if it is met, for example TOTAL > 500."
+                        },
+                        "hitCondition": {
+                          "type": "string",
+                          "description": "Only stop at some of the changes, for example 10, >= 10 or % 10."
+                        }
+                      }
+                    }
+                  ]
+                }
+              },
+              "ccsid": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 65534,
+                "description": "CCSID of the texts in the variables, for example 1141. Default: that of the debugged job. Only needed if the program works with data in another CCSID.",
+                "examples": [
+                  1141
+                ]
+              },
+              "debugView": {
+                "type": "string",
+                "description": "Debug view that is shown first: source, listing, or a part of its description, for example copy. Default: source. Switch Debug View changes it for one module.",
+                "examples": [
+                  "source",
+                  "listing",
+                  "copy"
+                ]
               },
               "profile": {
                 "type": "string",
@@ -350,7 +551,7 @@
                 "items": {
                   "type": "string"
                 },
-                "description": "Service programs to debug."
+                "description": "Service programs to debug. Not needed for those the program is bound to."
               },
               "updateProductionFiles": {
                 "type": "boolean",
@@ -363,6 +564,60 @@
                   "type": "string"
                 },
                 "description": "Variables that are shown under Watched in the Variables view, for example [\"COUNT\", \"ORDER.ID\"]."
+              },
+              "breakOnChange": {
+                "type": "array",
+                "description": "Variables that stop the program when they change. They are set when their procedure is called.",
+                "items": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": [
+                        "variable"
+                      ],
+                      "properties": {
+                        "variable": {
+                          "type": "string",
+                          "description": "For example TOTAL or ORDER.ID."
+                        },
+                        "procedure": {
+                          "type": "string",
+                          "description": "The procedure of a local variable. Default: the main procedure."
+                        },
+                        "condition": {
+                          "type": "string",
+                          "description": "Only stop if it is met, for example TOTAL > 500."
+                        },
+                        "hitCondition": {
+                          "type": "string",
+                          "description": "Only stop at some of the changes, for example 10, >= 10 or % 10."
+                        }
+                      }
+                    }
+                  ]
+                }
+              },
+              "ccsid": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 65534,
+                "description": "CCSID of the texts in the variables, for example 1141. Default: that of the debugged job. Only needed if the program works with data in another CCSID.",
+                "examples": [
+                  1141
+                ]
+              },
+              "debugView": {
+                "type": "string",
+                "description": "Debug view that is shown first: source, listing, or a part of its description, for example copy. Default: source. Switch Debug View changes it for one module.",
+                "examples": [
+                  "source",
+                  "listing",
+                  "copy"
+                ]
               },
               "profile": {
                 "type": "string",

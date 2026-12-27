@@ -5,12 +5,25 @@
 
 export interface SavedBreakpoint {
   /** Path in the workspace folder, or a complete URI */
-  source: string;
+  source?: string;
   /** First line is 1 */
-  line: number;
+  line?: number;
+  /** Name of a procedure, instead of source and line */
+  function?: string;
   condition?: string;
+  hitCondition?: string;
+  logMessage?: string;
   /** Only saved if it is false */
   enabled?: boolean;
+}
+
+/** A variable that stops the program when it changes. It is set when its procedure is called. */
+export interface StartWatch {
+  variable: string;
+  /** Default: the main procedure */
+  procedure?: string;
+  condition?: string;
+  hitCondition?: string;
 }
 
 export interface Profile {
@@ -18,6 +31,7 @@ export interface Profile {
   configuration: Record<string, unknown>;
   breakpoints: SavedBreakpoint[];
   watch: string[];
+  breakOnChange?: StartWatch[];
 }
 
 const is_object = (value: unknown): value is Record<string, unknown> =>
@@ -25,6 +39,26 @@ const is_object = (value: unknown): value is Record<string, unknown> =>
 
 export function string_list(value: unknown): string[] {
   return Array.isArray(value) ? value.filter((entry): entry is string => typeof entry === "string" && entry.trim() !== "") : [];
+}
+
+/** The setting and launch.json can be edited by hand. A single name is enough. */
+export function start_watches(value: unknown): StartWatch[] {
+  const text = (part: unknown) => typeof part === "string" && part.trim() ? part.trim() : undefined;
+  return (Array.isArray(value) ? value : []).flatMap(entry => {
+    const values: Record<string, unknown> = is_object(entry) ? entry : { variable: entry };
+    const variable = text(values.variable);
+    const others = (["procedure", "condition", "hitCondition"] as const).flatMap(field => text(values[field]) ? [[field, text(values[field])]] : []);
+    return variable ? [{ variable, ...Object.fromEntries(others) }] : [];
+  });
+}
+
+/** The same with the watches of an earlier session that are not in it. The same variable can have another condition now */
+export function with_watches(profile: Profile, earlier: Profile): Profile {
+  const current = profile.breakOnChange ?? [];
+  const old = earlier.breakOnChange ?? [];
+  const find = (watches: StartWatch[], { variable, procedure }: StartWatch) => watches.find(other => variable === other.variable && procedure === other.procedure);
+  const watches = [...old.map(watch => find(current, watch) ?? watch), ...current.filter(watch => !find(old, watch))];
+  return { ...profile, watch: [...new Set([...earlier.watch, ...profile.watch])], ...watches.length > 0 && { breakOnChange: watches } };
 }
 
 /** A profile of the workspace replaces the one of the user. VS Code would mix the settings of both. */
@@ -39,9 +73,10 @@ export function read_profiles(setting: unknown): Map<string, Profile> {
     if (!is_object(value) || !is_object(value.configuration))
       continue;
     const breakpoints = (Array.isArray(value.breakpoints) ? value.breakpoints : [])
-      .filter((entry): entry is SavedBreakpoint => is_object(entry) && typeof entry.source === "string"
-        && Number.isInteger(entry.line) && Number(entry.line) > 0);
-    profiles.set(name, { configuration: value.configuration, breakpoints, watch: string_list(value.watch) });
+      .filter((entry): entry is SavedBreakpoint => is_object(entry) && (typeof entry.function === "string" && entry.function.trim() !== ""
+        || typeof entry.source === "string" && Number.isInteger(entry.line) && Number(entry.line) > 0));
+    const watches = start_watches(value.breakOnChange);
+    profiles.set(name, { configuration: value.configuration, breakpoints, watch: string_list(value.watch), ...watches.length > 0 && { breakOnChange: watches } });
   }
   return profiles;
 }
@@ -50,7 +85,7 @@ export function read_profiles(setting: unknown): Map<string, Profile> {
 export function saved_configuration(configuration: Record<string, unknown>): Record<string, unknown> {
   const saved: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(configuration))
-    if (!["name", "type", "profile", "watch"].includes(key) && !key.startsWith("__"))
+    if (!["name", "type", "profile", "watch", "breakOnChange"].includes(key) && !key.startsWith("__"))
       saved[key] = value;
   // The number of a job is different every time
   if (typeof saved.job === "string")
@@ -58,7 +93,7 @@ export function saved_configuration(configuration: Record<string, unknown>): Rec
   return saved;
 }
 
-const key = ({ source, line }: SavedBreakpoint) => `${source}|${line}`;
+const key = (breakpoint: SavedBreakpoint) => breakpoint.function ? `${breakpoint.function}()` : `${breakpoint.source}|${breakpoint.line}`;
 
 /**
  * What has to change before a profile starts. Breakpoints of other profiles are removed, because
@@ -72,8 +107,8 @@ export function breakpoint_changes(name: string, profiles: Map<string, Profile>,
   const own = new Map((profiles.get(name)?.breakpoints ?? []).map(breakpoint => [key(breakpoint), breakpoint]));
   const others = new Set([...profiles].filter(([other]) => other !== name)
     .flatMap(([, profile]) => profile.breakpoints.map(key)));
-  const same = (a: SavedBreakpoint, b: SavedBreakpoint) =>
-    (a.condition ?? "") === (b.condition ?? "") && (a.enabled ?? true) === (b.enabled ?? true);
+  const same = (a: SavedBreakpoint, b: SavedBreakpoint) => (a.enabled ?? true) === (b.enabled ?? true)
+    && (["condition", "hitCondition", "logMessage"] as const).every(field => (a[field] ?? "") === (b[field] ?? ""));
 
   const remove = current.filter(breakpoint => {
     const wanted = own.get(key(breakpoint));

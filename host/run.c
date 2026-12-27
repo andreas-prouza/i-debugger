@@ -60,6 +60,7 @@ static void cmd_stack(int id, char f[][MAX_FIELD])
     put_int(&line, frame->statement);
     put_int(&line, frame->view);
     put_int(&line, frame->line);
+    put_int(&line, frame->view >= 0 ? frame->statement_line : 0);
     send_line(&line);
   }
   send_ok(id);
@@ -87,6 +88,8 @@ static void cmd_step_out(int id, int position)
       continue;
     locate_frame(&g_frames[i]);
     if (g_frames[i].view >= 0 && start_step_out(&g_frames[i]) > 0) {
+      g_step_dropped = g_step_active;
+      g_pause = PAUSE_NONE;
       send_ok(id);
       g_resume = 1;
       return;
@@ -95,11 +98,42 @@ static void cmd_step_out(int id, int position)
   send_error(id, "", "No caller has debug data, so there is nothing to step out to");
 }
 
-/* STEP type [thread] */
+/* One statement. Type: *OVER or *INTO */
+static int step_statement(int view, const char *type, error_code_t *ec)
+{
+  int count = 1;
+
+  init_error(ec);
+  do {
+    QteStep((void *) &g_views[view].id, (void *) &count, (void *) type, (void *) ec);
+  } while (try_again(ec));
+  if (ec->available > 0)
+    return 1;
+  g_step_active = 1;                /* it replaces one that has not ended */
+  return 0;
+}
+
+static void end_line_step(void)
+{
+  g_line_step.is_active = g_line_step.is_open = 0;
+}
+
+/* The program is still in the line of a STEP with LINE */
+static void step_on(void)
+{
+  error_code_t ec;
+
+  if (use_thread(&g_line_step.thread, &ec) != 0 || step_statement(g_line_step.view, g_line_step.type, &ec) != 0) {
+    end_line_step();
+    log_api_error("The step could not go on", &ec);
+  }
+}
+
+/* STEP type [thread] [LINE] */
 static void cmd_step(int id, char f[][MAX_FIELD])
 {
-  int          count = 1;
   int          view = g_stop_view;
+  int          view_line = g_stop_line;
   int          position = g_stop_frame;
   int          is_out = strcmp(f[2], "OUT") == 0;
   char         type[10];
@@ -120,28 +154,277 @@ static void cmd_step(int id, char f[][MAX_FIELD])
     if (!same_thread(&thread, &g_stop_thread)) {
       position = find_position_frame();
       view = position >= 0 ? g_frames[position].view : -1;
+      view_line = position >= 0 ? g_frames[position].line : 0;
     }
   }
   if (view < 0) {
     send_error(id, "", "The program is not stopped at a source line");
     return;
   }
-  end_step_out();                   /* one that a watch has interrupted */
+  end_step_out();                   /* one that a watch or a breakpoint has interrupted */
+  end_line_step();
   if (is_out) {
     cmd_step_out(id, position);
     return;
   }
   to_api(type, strcmp(f[2], "INTO") == 0 ? "*INTO" : "*OVER", 10);
-  init_error(&ec);
-  QteStep((void *) &g_views[view].id, (void *) &count, (void *) type, (void *) &ec);
-  if (ec.available > 0) {
+  if (step_statement(view, type, &ec) != 0) {
     send_api_error(id, &ec);
     return;
   }
-  g_step_active = 1;                /* it replaces one that has not ended */
+  if (strcmp(f[4], "LINE") == 0) {
+    g_line_step.is_active = 1;
+    g_line_step.view = view;
+    g_line_step.line = view_line;
+    g_line_step.thread = thread;
+    memcpy(g_line_step.type, type, 10);
+  }
+  g_pause = PAUSE_NONE;
   g_step_dropped = 0;
   send_ok(id);
   g_resume = 1;
+}
+
+/* Has the program at the stop position just been called? Then this is the first line with code of its main procedure */
+static int is_program_start(int view, int statement_line)
+{
+  int          statement;
+  int          line;
+  int          number;
+  int          type;
+  int          i;
+  char         proc[MAX_NAME];
+  char         other[MAX_NAME];
+  error_code_t ec;
+
+  if (view < 0 || strcmp(g_views[view].type, "*PGM") != 0 || (statement = statement_view(view, &ec)) < 0
+      || load_statements(statement, &ec) != 0 || statement_line < 1 || statement_line > statement_count(statement))
+    return 0;
+  statement_info(statement, statement_line, &number, &type, proc);
+  for (line = 1; line < statement_line; line++) {
+    statement_info(statement, line, &number, &type, other);
+    if (is_code(type) && strcmp(proc, other) == 0)
+      return 0;
+  }
+  if (read_stack(&g_stop_thread, &ec) != 0)
+    return 0;
+  for (i = 1; i < g_frame_count && strcmp(g_frames[i].pgm, g_views[view].pgm) == 0
+              && strcmp(g_frames[i].lib, g_views[view].lib) == 0; i++) {
+    locate_frame(&g_frames[i]);
+    if (g_frames[i].view >= 0)
+      return 0;
+  }
+  return 1;
+}
+
+/* Set a watch again at the place where its variable is now, with this scope. Returns 0 if it is right then. */
+static int renew_watch(watch_t *watch, int view, int line, error_code_t *ec)
+{
+  char         command[40];
+  char        *result;
+  int          size;
+  int          number;
+  int          watched;
+
+  if (set_scope(view, line, ec) != 0)
+    return 1;
+  result = submit_command(view, watch->command, &size, ec);
+  if (result == NULL)               /* Overlaps: the variable is still at the same place, and the old watch stays */
+    return memcmp(ec->msgid, "CPF8E2B", 7) != 0;
+  number = watch_number(result, size, &watched);
+  free(result);
+  if (number == 0)
+    return 1;
+  sprintf(command, "CLEAR WATCH %d", watch->number);
+  watch->number = number;
+  free(submit_command(watch->view, command, &size, ec));
+  return 0;
+}
+
+static int is_same_procedure(int statement, int line, int other_line)
+{
+  int  number;
+  int  type;
+  char proc[MAX_NAME];
+  char other[MAX_NAME];
+
+  statement_info(statement, line, &number, &type, proc);
+  statement_info(statement, other_line, &number, &type, other);
+  return strcmp(proc, other) == 0;
+}
+
+/*
+ * A breakpoint that only sets old watches again. One of the client with a condition may not stop, so it is replaced
+ * until the watches are set again. Until then, the client checks its condition.
+ */
+static void add_renewal(int view, int line)
+{
+  int          has_condition = find_condition(view, line) >= 0;
+  int          column = 1;
+  int          statement;
+  error_code_t ec;
+
+  if ((find_position(&g_user, view, line) >= 0 && !has_condition) || find_position(&g_renewals, view, line) >= 0)
+    return;
+  if (has_condition)
+    remove_statement_breakpoint(view, line);
+  init_error(&ec);
+  do {
+    QteAddBreakpoint((void *) &g_views[view].id, (void *) &line, (void *) &column, (void *) &statement, (void *) &ec);
+  } while (try_again(&ec));
+  if (ec.available == 0)
+    add_position(&g_renewals, view, line);
+  else if (has_condition)
+    restore_condition(view, line);
+}
+
+/* The first line with code of the procedures of a module, but not of all if there are very many */
+static void add_renewals(int view)
+{
+  char *known = (char *) calloc(MAX_RENEWALS, MAX_NAME);
+  int   count = 0;
+  int   line;
+  int   number;
+  int   type;
+  int   i;
+  char  proc[MAX_NAME];
+
+  for (line = 1; line <= statement_count(view) && known != NULL && count < MAX_RENEWALS; line++) {
+    statement_info(view, line, &number, &type, proc);
+    if (!is_code(type) || strncmp(proc, "_QRN", 4) == 0 || is_hidden_procedure(proc))
+      continue;
+    for (i = count - 1; i >= 0 && strcmp(known + i * MAX_NAME, proc) != 0; i--)
+      ;
+    if (i >= 0)
+      continue;
+    strcpy(known + count++ * MAX_NAME, proc);
+    add_renewal(view, line);
+  }
+  free(known);
+}
+
+/* Where an old watch can be set again */
+static void add_watch_renewals(const watch_t *watch)
+{
+  add_renewal(watch->start.view, watch->start.line);
+  if (!watch->uses_local)
+    add_renewals(watch->start.view);
+  if (watch->failures > 0 && watch->own_line > 0)
+    add_renewal(watch->start.view, watch->own_line);
+}
+
+/* The client has removed or changed its breakpoint at a statement, but an old watch can still need one there */
+static void restore_renewal(int view, int line)
+{
+  int i;
+
+  drop_position(&g_renewals, view, line);
+  for (i = 0; i < MAX_WATCHES; i++)
+    if (g_watches[i].number != 0 && g_watches[i].is_old && g_watches[i].start.view == view)
+      add_watch_renewals(&g_watches[i]);
+}
+
+/*
+ * An old watch in a call of its procedure, or of another one of its module. If it fails, for example because the
+ * variable is based on a pointer that is not set yet, the next breakpoint tries it again. One of them is where the
+ * user has set the watch. But not for ever: each one costs time.
+ */
+static void try_renewal(watch_t *watch, int view, int line, int is_own_line)
+{
+  char         text[100];
+  error_code_t ec;
+
+  watch->is_old = renew_watch(watch, view, line, &ec);
+  if (!watch->is_old) {
+    watch->failures = 0;
+    return;
+  }
+  if (++watch->failures >= MAX_RENEWALS)
+    watch->is_old = 0;
+  if (!watch->is_told && (is_own_line || !watch->is_old)) {
+    watch->is_told = 1;
+    sprintf(text, "%.40s is not watched in this call so far", watch->command + 6);
+    log_api_error(text, &ec);
+  }
+}
+
+/* Remove those that no old watch needs any more */
+static void drop_renewals(void)
+{
+  int i;
+  int k;
+
+  for (i = g_renewals.count - 1; i >= 0; i--) {
+    position_t item = g_renewals.items[i];
+    int        is_needed = 0;
+
+    for (k = 0; k < MAX_WATCHES && !is_needed; k++) {
+      const watch_t *watch = &g_watches[k];
+      is_needed = watch->number != 0 && watch->is_old && watch->start.view == item.view
+               && (!watch->uses_local || watch->start.line == item.line
+                   || (watch->failures > 0 && watch->own_line == item.line));
+    }
+    if (is_needed)
+      continue;
+    if (find_position(&g_temporary, item.view, item.line) < 0) {
+      if (find_position(&g_user, item.view, item.line) < 0)
+        remove_statement_breakpoint(item.view, item.line);
+      else
+        restore_condition(item.view, item.line);
+    }
+    drop_position(&g_renewals, item.view, item.line);
+  }
+}
+
+/*
+ * If the activation group of a program has ended, its global variables are at another place in the next call, but IBM i
+ * still watches the old one (seen on 7.5). So they are watched again as soon as a procedure of their module runs: the
+ * debugger only knows the variables of modules in the call stack. Until then, these procedures have a breakpoint.
+ * Returns 1 if the program has only stopped for that. Is unchecked: it has stopped at a breakpoint of the client, but
+ * its condition was replaced.
+ */
+static int renew_watches(int view, int statement_line, int is_breakpoint, int *is_unchecked)
+{
+  int          statement;
+  int          is_start = -1;
+  int          is_renewal;
+  int          i;
+  error_code_t ec;
+
+  *is_unchecked = 0;
+  if (view < 0 || statement_line < 1 || (statement = statement_view(view, &ec)) < 0
+      || load_statements(statement, &ec) != 0 || statement_line > statement_count(statement))
+    return 0;
+  is_renewal = is_breakpoint && find_position(&g_renewals, statement, statement_line) >= 0;
+  *is_unchecked = is_renewal && find_condition(statement, statement_line) >= 0;
+  is_renewal = is_renewal && find_position(&g_user, statement, statement_line) < 0 && find_position(&g_temporary, statement, statement_line) < 0;
+  for (i = 0; i < MAX_WATCHES; i++) {
+    watch_t *watch = &g_watches[i];
+    view_t  *own = &g_views[watch->view];
+
+    if (watch->number == 0 || watch->is_local || watch->command == NULL || watch->start.line == 0)
+      continue;
+    if (is_breakpoint && (strcmp(own->type, "*SRVPGM") == 0
+                          || (strcmp(own->pgm, g_views[view].pgm) == 0 && strcmp(own->lib, g_views[view].lib) == 0))) {
+      if (is_start < 0)
+        is_start = is_program_start(view, statement_line);
+      watch->is_old |= is_start;
+      if (is_start)
+        watch->failures = 0;
+    }
+    if (watch->is_old && watch->start.view == statement) {
+      if (is_same_procedure(statement, watch->start.line, statement_line)) {
+        try_renewal(watch, watch->view, watch->line, statement_line == watch->own_line);
+      } else if (!watch->uses_local && !uses_local(statement, statement_line, watch->command + 6)) {
+        try_renewal(watch, statement, statement_line, 0);
+      }
+    }
+    if (watch->is_old)
+      add_watch_renewals(watch);
+  }
+  if (g_renewals.count > 0)
+    drop_renewals();
+  return is_renewal;
 }
 
 /*
@@ -155,11 +438,13 @@ static void cmd_watch(int id, char f[][MAX_FIELD])
   char         proc[MAX_NAME];
   char        *result;
   int          index;
+  int          scope;
   int          statement;
   int          number;
+  int          number_of;
   int          kind;
+  int          position;
   int          size;
-  int          count;
   int          bytes = 0;
   int          watched = 0;
   int          i;
@@ -181,7 +466,13 @@ static void cmd_watch(int id, char f[][MAX_FIELD])
   }
   if (!valid_thread(id, f[5], &thread))
     return;
-  if (register_view(index, &ec) != 0 || set_scope(index, atoi(f[4]), &ec) != 0) {
+  if (register_view(index, &ec) != 0) {
+    send_api_error(id, &ec);
+    return;
+  }
+  scope = atoi(f[4]);
+  exact_scope(&index, &scope, f[4]);
+  if (set_scope(index, scope, &ec) != 0) {
     send_api_error(id, &ec);
     return;
   }
@@ -207,27 +498,34 @@ static void cmd_watch(int id, char f[][MAX_FIELD])
     return;
   }
 
-  number = 0;
-  count = get_int(result + 8);
-  for (i = 0; i < count && 12 + (i + 1) * 12 <= size; i++) {
-    const char *record = result + 12 + i * 12;
-    if ((unsigned char) record[0] == 17) {
-      number = get_int(record + 4);
-      watched = get_int(record + 8);
-    }
-  }
+  number = watch_number(result, size, &watched);
   free(result);
   if (number == 0) {
     send_error(id, "", "The debugger did not return the number of the watch");
     return;
   }
 
+  free(watch->command);
   memset(watch, 0, sizeof(*watch));
+  watch->client = ++g_watch_count;
   watch->view = index;
+  watch->line = scope;
+  watch->command = (char *) malloc(strlen(command) + 1);
+  if (watch->command != NULL)
+    strcpy(watch->command, command);
   watch->thread = thread;
-  if (f[6][0] == '1' && (statement = statement_view(index, &ec)) >= 0 && load_statements(statement, &ec) == 0
-      && (i = map_line(index, atoi(f[4]), statement)) > 0 && read_stack(&thread, &ec) == 0) {
-    statement_info(statement, i, &kind, &kind, proc);
+  position = (statement = statement_view(index, &ec)) >= 0 && load_statements(statement, &ec) == 0
+             ? map_line(index, scope, statement) : 0;
+  for (i = 1; i <= position && watch->start.line == 0; i++) {
+    statement_info(statement, i, &number_of, &kind, proc);
+    if (is_code(kind) && is_same_procedure(statement, i, position)) {
+      watch->start.view = statement;
+      watch->start.line = i;
+      watch->own_line = position;
+    }
+  }
+  if (f[6][0] == '1' && position > 0 && read_stack(&thread, &ec) == 0) {
+    statement_info(statement, position, &kind, &kind, proc);
     for (i = 0; i < g_frame_count && !watch->is_local; i++) {
       /* Functions of C++ can have the same name, only the statement tells which one it is */
       frame_t frame = g_frames[i];
@@ -242,29 +540,68 @@ static void cmd_watch(int id, char f[][MAX_FIELD])
       }
     }
   }
+  /* With a local index, for example, the expression means something else in another procedure */
+  watch->uses_local = watch->start.line == 0 || (!watch->is_local && uses_local(watch->start.view, position, watch->command != NULL ? watch->command + 6 : ""));
   watch->number = number;
   begin(&line, "R", id);
   put(&line, "OK");
-  put_int(&line, number);
+  put_int(&line, watch->client);
   put_int(&line, watched);
   put_int(&line, bytes > watched ? bytes : watched);
   send_line(&line);
 }
 
-/* UNWATCH number */
+static void send_number(int id, int number)
+{
+  line_t line;
+
+  begin(&line, "R", id);
+  put(&line, "OK");
+  put_int(&line, number);
+  send_line(&line);
+}
+
+/* UNWATCH number. The answer is the number of hits, if it had a hit count */
 static void cmd_unwatch(int id, char f[][MAX_FIELD])
 {
   int          number = atoi(f[2]);
-  watch_t     *watch = number > 0 ? find_watch(number) : NULL;
+  watch_t     *watch = number > 0 ? find_client_watch(number) : NULL;
+  int          hits = watch != NULL && watch->counter.kind != HIT_NONE ? watch->counter.hits : -1;
   error_code_t ec;
 
   if (watch != NULL && clear_watch(watch, &ec) != 0)
     send_api_error(id, &ec);
+  else if (hits >= 0)
+    send_number(id, hits);
   else
     send_ok(id);
 }
 
-/* SKIP: go on as if the watch had not stopped the program. A step goes on by itself. */
+/*
+ * WCOUNT number count hits: the hit count of a watch as for BREAK, empty = none. The answer is the number of hits
+ * of the last one.
+ */
+static void cmd_count_watch(int id, char f[][MAX_FIELD])
+{
+  watch_t  *watch = atoi(f[2]) > 0 ? find_client_watch(atoi(f[2])) : NULL;
+  counter_t counter;
+  int       hits;
+
+  if (watch == NULL) {
+    send_error(id, "", "There is no such watch");
+    return;
+  }
+  if (parse_hit_count(f[3], &counter) != 0) {
+    send_error(id, "", "Wrong hit count");
+    return;
+  }
+  counter.hits = atoi(f[4]);
+  hits = watch->counter.hits;
+  watch->counter = counter;
+  send_number(id, hits);
+}
+
+/* SKIP: go on as if the watch or breakpoint had not stopped the program. A step goes on by itself. */
 static void cmd_skip(int id)
 {
   if (g_state != ST_STOPPED) {
@@ -275,18 +612,46 @@ static void cmd_skip(int id)
   g_resume = 1;
 }
 
-static void cmd_pause(int id)
+static int is_stopping_often(void)
+{
+  struct timeval now;
+  long           passed;
+
+  gettimeofday(&now, NULL);
+  passed = (long) (now.tv_sec - g_last_stop.tv_sec);
+  if (passed < 0 || passed > PAUSE_DELAY / 1000 + 1)
+    return 0;
+  return passed * 1000 + (long) (now.tv_usec - g_last_stop.tv_usec) / 1000 < PAUSE_DELAY;
+}
+
+/*
+ * Stop the program for a PAUSE. If a breakpoint calls the stop handler inside of QteStopDebuggedJob, IBM i holds
+ * the job for ever, and nothing can release it (seen on 7.5). So if the program always comes to breakpoints and
+ * goes on, the stop handler makes a pause of the next one, and this only runs when there was none for a while.
+ */
+static void send_pause(void)
 {
   error_code_t ec;
 
-  if (g_state != ST_RUNNING) {
-    send_ok(id);
+  if (g_pause != PAUSE_WANTED || g_state != ST_RUNNING || is_stopping_often())
     return;
-  }
+  g_pause = PAUSE_SENT;
   init_error(&ec);
-  QteStopDebuggedJob((void *) &ec);
-  if (ec.available > 0)
-    send_api_error(id, &ec);
-  else
-    send_ok(id);
+  do {
+    if (g_pause != PAUSE_SENT)      /* while try_again has waited, another stop was the pause */
+      return;
+    QteStopDebuggedJob((void *) &ec);
+  } while (try_again(&ec));
+  if (ec.available > 0) {
+    g_pause = PAUSE_NONE;
+    log_api_error("The program could not be paused", &ec);
+  }
+}
+
+static void cmd_pause(int id)
+{
+  if (g_state == ST_RUNNING)
+    g_pause = PAUSE_WANTED;         /* before the answer: a stop in between is the pause */
+  send_ok(id);                      /* before the API: from then on, the program can stop at any time */
+  send_pause();
 }

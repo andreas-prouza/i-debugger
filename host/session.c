@@ -14,7 +14,9 @@ static void start_source_debug(int report)
   to_api(handler, PROGRAM_NAME, 10);
   to_api(handler + 10, g_own_lib, 10);
   init_error(&ec);
-  QteStartSourceDebug((void *) handler, (void *) &ec);
+  do {
+    QteStartSourceDebug((void *) handler, (void *) &ec);
+  } while (try_again(&ec));
   if (ec.available == 0)
     g_started = 1;
   else if (report)
@@ -45,7 +47,9 @@ static void remove_breakpoints(void)
           && strcmp(g_views[k].lib, g_views[i].lib) == 0 && strcmp(g_views[k].type, g_views[i].type) == 0;
     if (!done) {
       init_error(&ec);
-      QteRemoveAllBreakpoints((void *) &g_views[i].id, (void *) "*PGM      ", (void *) &ec);
+      do {
+        QteRemoveAllBreakpoints((void *) &g_views[i].id, (void *) "*PGM      ", (void *) &ec);
+      } while (try_again(&ec));
     }
   }
   for (i = 0; i < MAX_WATCHES; i++)
@@ -70,6 +74,45 @@ static void end_session(void)
     log_api_error("ENDDBG", &ec);
   if (run_cl("ENDSRVJOB", &ec) != 0)
     log_api_error("ENDSRVJOB", &ec);
+}
+
+/* Use a CCSID for the texts of the debugged job. Returns 0 if it worked */
+static int take_ccsid(int ccsid, error_code_t *ec)
+{
+  if (set_own_ccsid(ccsid, ec) != 0)
+    return 1;
+  if (ccsid != g_job_ccsid) {
+    g_job_ccsid = ccsid;
+    init_iconv();
+  }
+  return 0;
+}
+
+/*
+ * The debugged job can have another CCSID than this one, and its variables have the characters of that. So this job
+ * takes it over: then all texts, commands and values are converted in the same way. The job can change it at any time.
+ */
+static void use_job_ccsid(void)
+{
+  char         qualified[26];
+  int          ccsid;
+  error_code_t ec;
+
+  if (g_wanted_ccsid > 0) {
+    if (take_ccsid(g_wanted_ccsid, &ec) == 0)
+      return;
+    g_wanted_ccsid = 0;
+    log_api_error("The CCSID of the configuration can't be used, so that of the job is taken", &ec);
+  }
+  if (api_job(qualified) != 0)
+    return;
+  ccsid = job_ccsid(qualified);
+  if (ccsid <= 0 || ccsid == g_refused_ccsid)
+    ccsid = g_job_ccsid;
+  if (take_ccsid(ccsid, &ec) != 0) {
+    g_refused_ccsid = ccsid;
+    log_api_error("The CCSID of the job can't be used, so its texts can be wrong", &ec);
+  }
 }
 
 /* Status of the debugged job: *JOBQ, *ACTIVE, *OUTQ or empty if it is gone */

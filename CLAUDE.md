@@ -17,8 +17,16 @@ npm run package:vsix
 - `src/extension/DebugSession.ts`: debug adapter (DAP). `Variables.ts` has the *Variables* view, `Watches.ts` the watches; both use the session through `SessionContext`. None of them may import `vscode`; everything outside comes through `SessionEnvironment`.
 - Debug views: `Frame.view` and `Frame.line` are always the position of the host program, also for variables. Only `shown_position` in `DebugSession.ts` converts it to the view the user has chosen.
 - SQL routines are C programs. `src/shared/sqlRoutine.ts` finds the variables of the SQL source and translates their names; the host program knows nothing about it.
+- A step in the source of an SQL routine runs all statements of its line: `STEP ... LINE`, `g_line_step` in `host/run.c`, `sql_step` in `DebugSession.ts`. Not in the listing of the C program.
+- There can be thousands of views: `set_views` in `DebugSession.ts` keeps them by index and by module, so never search all of them for each view.
+- IBM i formats the source of SQL routines: `src/shared/sqlSource.ts` maps the lines of the user's `.sql` file, which can have several routines. `client_sources` in `DebugSession.ts` has the mapping (`lines`).
+- Conditions that IBM i can't check, and log points: the program really stops, `check_stop` in `DebugSession.ts` decides and lets it run on. Hit counts are counted by the host program (`g_counters`), but by the extension if it has to check the condition or if several breakpoints are at one statement. The same for watches (`WCOUNT`).
+- OPM programs (RPG III, CL, COBOL) have no module and no procedure. No API lists their variables: `src/shared/opmSource.ts` finds the names in the source and its `/COPY` members, `FIELDS` of the host program those of the files.
+- Arrays: `array_use` in `Variables.ts` finds the current occurrence and the number of used elements, in RPG from variables of the compiler (`_QRNU_...`), in COBOL with `src/shared/cobolSource.ts`.
+- `host/bound.c`: other programs. `BOUND` finds bound service programs, `CALLED` called programs (slow, so only if a breakpoint isn't found otherwise).
+- `src/extension/history.ts`: the *History* view. `moveBreakpoints.ts`: breakpoints in sources without a local file, taken over from an ended session. The number of such a source (`source_reference`) contains the session; compare it with `is_same_source`.
 - `src/extension/HostClient.ts`: requests, answers and events of the host program.
-- `src/extension/IBMi.ts`: the only file that uses the Code for IBM i API.
+- `src/extension/IBMi.ts`: the only file that uses the Code for IBM i API, also the entries of its *Object Browser* (`browser_object`).
 - `host/idbg.c`: one program, four entry points (main, debug session handler, program-stop handler, service entry point handler), told apart by `argc`. It includes the other files of `host/` (`HOST_FILES` in `src/shared/hostProgram.ts`), so they stay one module. The entry points share static variables, so the program needs its named activation group.
 - `host/test/fake_api.c`: simulated APIs. It follows the IBM documentation; it proves nothing where the documentation is silent.
 
@@ -27,16 +35,28 @@ npm run package:vsix
 - `host/*.c`, `host/*.h`: C89 style (declarations first, `/* */` comments), as ILE C compiles it.
 - Never use characters that depend on the EBCDIC code page in C string literals: `[ ] { } \ ^ ~ | # @ $ !`. This also excludes scan sets like `%[^/]`.
 - Input is read without waiting (`O_NONBLOCK`): a handler can take the data between `select()` and `read()`.
-- `HOST_VERSION` in `host/idbg.c` and `src/shared/hostProgram.ts` must be equal. Raise it with every change of the host program that is released; the extension then offers the update.
+- `HOST_VERSION` in `host/idbg.c` and `src/shared/hostProgram.ts` must be equal. Raise it with every change of the host program that is released; the extension then offers the update. During development it also notices other sources with the same version: `build.sh` writes a checksum of `HOST_FILES` into the text of the program. The list in `build.sh` must have the same order.
 - Bytes of the protocol are UTF-8: compare them with the `U_` constants, never with character literals.
-- A handler can interrupt the host program at any time: build output lines in local variables and write them with one call.
+- Put every call of a debugger API into `do { ... } while (try_again(&ec));`: it fails for a moment when another session with the same program starts or ends.
+- A handler can interrupt the host program at any time: build output lines in local variables and write them with one call. It can also add programs and views, so keep the index of an entry and never a pointer to it. Add entries only with `add_program` and `append_view`. The lists of breakpoints work the same way: take the room for a new entry from `list_with_room`, start again if `g_list_changes` is another number afterwards, and raise it with every change.
+- At a stop, the answer of an earlier command can be missing until the program goes on ([docs/protocol.md](docs/protocol.md)). Never wait for it in the extension. Data that is loaded only once goes through `cached`, and its map belongs into `forget_pending` at a stop.
 - Names that go into CL or shell commands pass the checks in `src/shared/names.ts`.
 - No runtime npm packages.
 - User-visible changes go into [CHANGELOG.md](CHANGELOG.md) under `[Unreleased]`.
+
+## Implementation
+
+- After implementation of a feature 
+  1. Do a review
+  2. Run all tests 
+  3. Fix detected bugs
+  4. If a bug has been fixed, start again from 1.
+- When all work has been finished do a deep review before commit
 
 
 ## Documentation
 
 - Update, delete, create or restructure documentation
 - Possible new features put into `docs/possible-features.md`
+- Ideas that are not possible to implement move to `docs/not-possible.md`, with the reason
 - Possible or founded bugs document in `docs/open-bugs`. Remove them from there when they got fixed

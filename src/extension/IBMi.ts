@@ -1,8 +1,9 @@
 import * as vscode from "vscode";
 import { ACTIVE_JOBS_SQL, ActiveJob, to_active_jobs } from "../shared/jobs";
-import { host_state, host_state_sql, HostState } from "../shared/hostProgram";
+import { host_check_command, host_state, host_state_sql, HostState, is_not_authorized } from "../shared/hostProgram";
 import { find_job_name, host_command, object_name, qualified_name } from "../shared/names";
 import { search_pattern } from "../shared/sourceMap";
+import { SQL_EXTENSIONS } from "../shared/sqlSource";
 import { JobRequest, SessionEnvironment } from "./DebugSession";
 import { HostChannel } from "./HostClient";
 
@@ -47,12 +48,26 @@ export async function list_active_jobs(): Promise<ActiveJob[]> {
   return to_active_jobs(await (await get_connection()).runSQL(ACTIVE_JOBS_SQL));
 }
 
+/** An entry of the Object Browser of Code for IBM i that was right-clicked */
+export function browser_object(node: unknown): { name: string, is_service_program: boolean } | undefined {
+  const { library, name, type } = (node as { object?: Record<string, unknown> } | undefined)?.object ?? {};
+  const is_service_program = type === "*SRVPGM";
+  if (type !== "*PGM" && !is_service_program)
+    return undefined;
+  return { name: qualified_name(`${library}/${name}`, "The object"), is_service_program };
+}
+
 export function host_library(): string {
   return object_name(vscode.workspace.getConfiguration("i-debugger").get("hostLibrary", "IDEBUGGER"), "The host library");
 }
 
-export async function get_host_state(library: string): Promise<HostState> {
-  return host_state(await (await get_connection()).runSQL(host_state_sql(library)));
+export async function get_host_state(library: string, checksum: string): Promise<HostState> {
+  const connection = await get_connection();
+  const state = host_state(await connection.runSQL(host_state_sql(library)), checksum);
+  if (state !== "missing" && state !== "other program")
+    return state;
+  const { data } = await connection.runCL(host_check_command(library));
+  return is_not_authorized(data.map(({ id }) => id)) ? "no authority" : state;
 }
 
 export async function get_current_user(): Promise<string> {
@@ -80,9 +95,21 @@ export async function run_shell(command: string, input?: Uint8Array): Promise<{ 
   });
 }
 
+/** They are all read to find a routine */
+const MAX_SQL_FILES = 1000;
+
+async function find_paths(pattern: string, limit?: number): Promise<string[]> {
+  // Folders like .git or .obi contain copies and build results with the names of the sources
+  const files = await vscode.workspace.findFiles(pattern, "{**/.*/**,**/node_modules/**}", limit);
+  return files.map(uri => uri.scheme === "file" ? uri.fsPath : uri.toString());
+}
+
 /** Runs everything over the SSH connection of Code for IBM i: no own password, port or certificate */
 export class IBMiEnvironment implements SessionEnvironment {
-  constructor(private readonly output: vscode.LogOutputChannel) { }
+  constructor(private readonly output: vscode.LogOutputChannel,
+    /** The debug views of a program are known, by their source references */
+    readonly views_loaded: (references: number[]) => void,
+    readonly session_number: number) { }
 
   log(text: string): void {
     this.output.debug(text);
@@ -122,10 +149,19 @@ export class IBMiEnvironment implements SessionEnvironment {
     return job;
   }
 
-  async find_files(host_file: string): Promise<string[]> {
-    // Folders like .git or .obi contain copies and build results with the names of the sources
-    const files = await vscode.workspace.findFiles(search_pattern(host_file), "{**/.*/**,**/node_modules/**}");
-    return files.map(uri => uri.scheme === "file" ? uri.fsPath : uri.toString());
+  find_files(host_file: string): Promise<string[]> {
+    return find_paths(search_pattern(host_file));
+  }
+
+  find_sql_files(): Promise<string[]> {
+    return find_paths(`**/*.{${SQL_EXTENSIONS.flatMap(extension => [extension, extension.toUpperCase()]).join(",")}}`, MAX_SQL_FILES);
+  }
+
+  async read_file(path: string): Promise<string> {
+    // c: is a drive
+    const uri = /^[A-Za-z][A-Za-z0-9+.-]+:/.test(path) ? vscode.Uri.parse(path) : vscode.Uri.file(path);
+    const editor = vscode.workspace.textDocuments.find(document => document.uri.toString() === uri.toString());
+    return editor ? editor.getText() : new TextDecoder().decode(await vscode.workspace.fs.readFile(uri));
   }
 
   current_user(): Promise<string> {

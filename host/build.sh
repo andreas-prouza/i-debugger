@@ -12,7 +12,14 @@ DIR=$(cd "$(dirname "$0")" && pwd)
 LISTING="$DIR/idbg.lst"
 # The extension reads the version from the text of the program
 VERSION=$(sed -n 's/^#define HOST_VERSION *"\([0-9.]*\)".*/\1/p' "$DIR/idbg.c")
-TEXT="i-debugger host program $VERSION"
+# ... and a checksum of the sources, in the order of HOST_FILES in src/shared/hostProgram.ts. So it notices a program
+# with the same version that was built from other sources.
+CHECKSUM=$(cd "$DIR" && cat idbg.c state.h text.c views.c breaks.c session.c commands.c variables.c run.c entries.c bound.c build.sh | cksum | cut -d ' ' -f 1)
+if [ -z "$VERSION" ] || [ -z "$CHECKSUM" ]; then
+  echo "The version or the checksum of the sources in $DIR could not be read"
+  exit 1
+fi
+TEXT="i-debugger host program $VERSION $CHECKSUM"
 
 cl() {
   echo "> $1"

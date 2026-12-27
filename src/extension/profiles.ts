@@ -1,5 +1,5 @@
 import * as vscode from "vscode";
-import { breakpoint_changes, merge_profiles, Profile, saved_configuration, SavedBreakpoint, string_list } from "../shared/profiles";
+import { breakpoint_changes, merge_profiles, Profile, saved_configuration, SavedBreakpoint, start_watches, StartWatch, string_list } from "../shared/profiles";
 
 const SECTION = "i-debugger";
 const LAST_PROFILE = "profile";
@@ -23,16 +23,28 @@ async function store(name: string, profile: Profile | undefined): Promise<void> 
   }
 }
 
+type ProfileBreakpoint = vscode.SourceBreakpoint | vscode.FunctionBreakpoint;
+
 /** Paths in the workspace are saved without the folder, so others can use the profile, too */
-function to_saved(breakpoint: vscode.SourceBreakpoint): SavedBreakpoint {
+function to_saved(breakpoint: ProfileBreakpoint): SavedBreakpoint {
+  const { condition, hitCondition, logMessage, enabled } = breakpoint;
+  const options = { ...condition && { condition }, ...hitCondition && { hitCondition }, ...logMessage && { logMessage }, ...!enabled && { enabled } };
+  if (breakpoint instanceof vscode.FunctionBreakpoint)
+    return { function: breakpoint.functionName, ...options };
   const { uri, range } = breakpoint.location;
   const folder = vscode.workspace.getWorkspaceFolder(uri);
   return {
     source: folder ? vscode.workspace.asRelativePath(uri, (vscode.workspace.workspaceFolders?.length ?? 0) > 1) : uri.toString(),
     line: range.start.line + 1,
-    ...breakpoint.condition ? { condition: breakpoint.condition } : {},
-    ...breakpoint.enabled ? {} : { enabled: false },
+    ...options,
   };
+}
+
+function to_breakpoint({ source = "", line = 1, function: name, condition, hitCondition, logMessage, enabled = true }: SavedBreakpoint): ProfileBreakpoint | undefined {
+  if (name)
+    return new vscode.FunctionBreakpoint(name, enabled, condition, hitCondition, logMessage);
+  const uri = to_uri(source);
+  return uri && new vscode.SourceBreakpoint(new vscode.Location(uri, new vscode.Position(line - 1, 0)), enabled, condition, hitCondition, logMessage);
 }
 
 function to_uri(source: string): vscode.Uri | undefined {
@@ -45,59 +57,92 @@ function to_uri(source: string): vscode.Uri | undefined {
   return base && vscode.Uri.joinPath(base.uri, ...named ? rest : [source]);
 }
 
-function source_breakpoints(): vscode.SourceBreakpoint[] {
-  return vscode.debug.breakpoints.filter((entry): entry is vscode.SourceBreakpoint => entry instanceof vscode.SourceBreakpoint);
+function current_breakpoints(): ProfileBreakpoint[] {
+  return vscode.debug.breakpoints.filter((entry): entry is ProfileBreakpoint =>
+    entry instanceof vscode.SourceBreakpoint || entry instanceof vscode.FunctionBreakpoint);
+}
+
+/** What a debug session tells about its watches, see DebugSession */
+export interface SessionState {
+  watched_expressions: string[];
+  saved_watches: StartWatch[];
+  changed_ccsid?: number;
+}
+
+/** Everything that is needed to start a session again */
+export function session_profile(configuration: vscode.DebugConfiguration, session: SessionState | undefined): Profile {
+  const watches = start_watches(session?.saved_watches ?? configuration.breakOnChange);
+  const { ccsid, ...others } = configuration;
+  const used_ccsid = session?.changed_ccsid === undefined ? ccsid : session.changed_ccsid || undefined;
+  return {
+    configuration: saved_configuration({ ...others, ...used_ccsid !== undefined && { ccsid: used_ccsid } }),
+    breakpoints: current_breakpoints().map(to_saved),
+    watch: [...new Set([...string_list(configuration.watch), ...session?.watched_expressions ?? []])],
+    ...watches.length > 0 && { breakOnChange: watches },
+  };
 }
 
 /** Set the breakpoints of a profile before its session starts. Returns false if there is no such profile. */
-export function restore_breakpoints(name: string): boolean {
-  if (!all_profiles().has(name)) {
+export function restore_breakpoints(name: string, profiles = all_profiles()): boolean {
+  if (!profiles.has(name)) {
     void vscode.window.showErrorMessage(`There is no debug profile "${name}". Check the name in launch.json, or remove "profile" there.`);
     return false;
   }
-  const current = source_breakpoints().map(breakpoint => ({ breakpoint, ...to_saved(breakpoint) }));
-  const { add, remove } = breakpoint_changes(name, all_profiles(), current);
+  const current = current_breakpoints().map(breakpoint => ({ breakpoint, ...to_saved(breakpoint) }));
+  const { add, remove } = breakpoint_changes(name, profiles, current);
   vscode.debug.removeBreakpoints(current.filter(entry => remove.includes(entry)).map(entry => entry.breakpoint));
-  vscode.debug.addBreakpoints(add.flatMap(({ source, line, condition, enabled }) => {
-    const uri = to_uri(source);
-    return uri ? [new vscode.SourceBreakpoint(new vscode.Location(uri, new vscode.Position(line - 1, 0)), enabled ?? true, condition)] : [];
-  }));
+  vscode.debug.addBreakpoints(add.flatMap(saved => to_breakpoint(saved) ?? []));
   return true;
 }
 
 /** Debug configuration that starts a profile */
 export function profile_configuration(type: string, name: string, profile: Profile): vscode.DebugConfiguration {
-  return { request: "launch", ...profile.configuration, type, name, profile: name, watch: profile.watch };
+  return { ...start_configuration(type, name, profile), profile: name };
+}
+
+/** The same without the name of a profile, for example for a session of the history */
+export function start_configuration(type: string, name: string, { configuration, watch, breakOnChange }: Profile): vscode.DebugConfiguration {
+  return { request: "launch", ...configuration, type, name, watch, ...breakOnChange && { breakOnChange } };
 }
 
 /** Save the last session: how it was started, the breakpoints and the watched variables */
 export async function save_profile(context: vscode.ExtensionContext, configuration: vscode.DebugConfiguration | undefined,
-    watched: string[]): Promise<void> {
+    session: SessionState | undefined): Promise<void> {
   if (!configuration) {
     void vscode.window.showInformationMessage("Start a debug session first. The profile saves how it was started, its breakpoints and the watched variables.");
     return;
   }
+  await save_as_profile(context, String(configuration.profile ?? context.workspaceState.get(LAST_PROFILE) ?? configuration.name),
+    () => session_profile(configuration, session));
+}
+
+export async function save_as_profile(context: vscode.ExtensionContext, default_name: string, content: () => Profile): Promise<void> {
   const name = (await vscode.window.showInputBox({
     title: "Save Debug Profile",
     prompt: "Name of the profile. An existing profile with this name is replaced.",
-    value: String(configuration.profile ?? context.workspaceState.get(LAST_PROFILE) ?? configuration.name),
+    value: default_name,
     ignoreFocusOut: true,
     validateInput: value => value.trim() ? undefined : "Enter a name",
   }))?.trim();
   if (!name)
     return;
-  const breakpoints = source_breakpoints().map(to_saved);
-  const watch = [...new Set([...string_list(configuration.watch), ...watched])];
-  await store(name, { configuration: saved_configuration(configuration), breakpoints, watch });
+  const profile = content();
+  await store(name, profile);
   await context.workspaceState.update(LAST_PROFILE, name);
-  void vscode.window.showInformationMessage(`Profile "${name}" is saved: ${breakpoints.length} breakpoints, ${watch.length} watched variables.`);
+  void vscode.window.showInformationMessage(`Profile "${name}" is saved: ${counts(profile).join(", ")}.`);
+}
+
+function counts({ breakpoints, watch, breakOnChange = [] }: Profile): string[] {
+  return [`${breakpoints.length} breakpoints`, `${watch.length} watched variables`,
+    ...breakOnChange.length > 0 ? [`${breakOnChange.length} breaks on value change`] : []];
 }
 
 /** Texts for the lists of profiles */
-function profile_texts({ configuration, breakpoints, watch }: Profile): { description: string, detail: string } {
+export function profile_texts(profile: Profile): { description: string, detail: string } {
+  const { configuration } = profile;
   return {
     description: String(configuration.program ?? ""),
-    detail: [configuration.command, `${breakpoints.length} breakpoints`, `${watch.length} watched variables`].filter(text => text).join("  ·  "),
+    detail: [configuration.command, ...counts(profile)].filter(text => text).join("  ·  "),
   };
 }
 

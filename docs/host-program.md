@@ -6,7 +6,9 @@ i-debugger needs a program on IBM i that sets the breakpoints and reads the vari
 
 When you start a debug session, i-debugger checks if the program is there. If not, it asks you first. Then it copies the source to IBM i, compiles it and removes the copied files. The library is created if it doesn't exist.
 
-It asks again when a new version of the extension needs a new host program.
+It asks again when a new version of the extension needs a new host program, or when the program has the same version but was built from other sources. In the second case you can also start without the update, for example because other users of the library need that program. For this check, the text of the program contains the version and a checksum of the sources (`DSPOBJD OBJ(IDEBUGGER/IDBG) OBJTYPE(*PGM)`).
+
+If the program can't be used because you have no authority to it or to its library, i-debugger tells you and doesn't offer the installation.
 
 - **Another library:** change the setting `i-debugger.hostLibrary` before the installation.
 - **Install it at any time:** run the command *i-debugger: Install Host Program on IBM i*.
@@ -26,7 +28,7 @@ The program must run without parameters. If a result is NO:
 | Result | Reason |
 |---|---|
 | 1. The host program runs over SSH | See the messages above the result, for example a missing library |
-| 2. It is attached to the job | Usually authority: `STRSRVJOB` or the program |
+| 2. It is attached to the job | Usually authority: you need `*USE` for the commands `STRSRVJOB`, `STRDBG` and `ENDSRVJOB`, and for the program. CPD0032 names the command. For the job of another user, you also need authority to that user profile (CPF3676) |
 | 3. The system reports the released job (`*RLSJOB`) | The program starts before breakpoints are set |
 | 4. The breakpoint is set | `DBGVIEW` is missing, or there is no code after that line |
 | 5. The stop handler is called while the host program waits | Please open an issue |

@@ -33,6 +33,17 @@ export function job_name(value: unknown): string {
   return parts.join("/");
 }
 
+/** CCSID of the texts of a job, empty = that of the job. The value of an input variable of launch.json is a text. */
+export function ccsid_number(value: unknown): string {
+  if (value === undefined || value === null || value === "")
+    return "";
+  const number = typeof value === "string" && /^\s*\d+\s*$/.test(value) ? Number(value) : value;
+  // 65535 means no conversion
+  if (typeof number !== "number" || !Number.isInteger(number) || number < 1 || number > 65534)
+    throw new Error(`ccsid must be a number from 1 to 65534, for example 1141: ${JSON.stringify(value)}`);
+  return String(number);
+}
+
 /** Find the qualified job name in a message like CPC1221, in any language */
 export function find_job_name(text: string): string | undefined {
   return /(?<!\d)\d{6}\/[^\s/]{1,10}\/[^\s/]{1,10}/.exec(text)?.[0];

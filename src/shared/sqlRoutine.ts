@@ -11,6 +11,7 @@
  *   SQLP_L2.V_NAME.DAT
  */
 
+import { Condition, condition_operands, is_null_check, is_text, null_operands } from "./condition";
 import { C_CHARACTER, Variable } from "./variables";
 
 export interface SqlVariable {
@@ -26,6 +27,8 @@ export interface SqlVariable {
   size: number;
   indicator?: string;
   type: number;
+  /** Several blocks have a variable with this name, and the position in the source is in this block */
+  is_nearest?: boolean;
 }
 
 const INDICATOR = /^SQLP_I\d+$/;
@@ -58,7 +61,9 @@ export function sql_variables(variables: Variable[]): SqlVariable[] | undefined 
   const result = list.flatMap(([path, { block, name, parts }], index): SqlVariable[] => {
     const next = list[index + 1];
     const indicator = next && next[1].block === block && INDICATOR.test(next[1].name) ? next[0] : undefined;
-    if (INDICATOR.test(name) || !indicator && COMPILER_MEMBER.test(name))
+    // SQLP_V_NUM: the buffer of the NUMERIC variable V_NUM
+    const is_buffer = name.startsWith("SQLP_") && members.has(`${block}.${name.slice(5)}`);
+    if (INDICATOR.test(name) || is_buffer || !indicator && COMPILER_MEMBER.test(name))
       return [];
     const shown = !indicator && RENAMED.exec(name)?.[1] || name;
     return [{ label: shown, name: shown, block, path, indicator, type: parts[0].type, ...member_kind(path, parts) }];
@@ -99,9 +104,134 @@ export function find_sql_variable(name: string, variables: SqlVariable[]): SqlVa
   const quoted = /^"([^"]+)"$/.exec(name)?.[1];
   const exact = matches(quoted ?? name);
   const found = exact.length > 0 || quoted ? exact : matches(name.toUpperCase());
-  if (found.length > 1)
+  const nearest = found.find(variable => variable.is_nearest);
+  if (found.length > 1 && !nearest)
     throw new Error(`Several blocks have a variable ${found[0].name}. Use ${found.map(({ label }) => label).join(" or ")}`);
-  return found[0];
+  return nearest ?? found[0];
+}
+
+/** Blocks: those around a position in the source, the inner one first */
+export function mark_nearest(variables: SqlVariable[], blocks: string[]): SqlVariable[] {
+  return variables.map(variable => {
+    const others = variables.filter(({ name }) => name === variable.name).map(({ block }) => block);
+    return others.length > 1 && blocks.find(block => others.includes(block)) === variable.block ? { ...variable, is_nearest: true } : variable;
+  });
+}
+
+/**
+ * The condition for a breakpoint. In C, a variable that is NULL has any value, so its indicator is compared, too.
+ * Undefined: IBM i can't compare this, for example a text.
+ */
+export function sql_condition(condition: Condition, variables: SqlVariable[]): string | undefined {
+  if ("join" in condition) {
+    const parts = condition.parts.map(part => sql_condition(part, variables));
+    return parts.includes(undefined) ? undefined : `(${parts.join(condition.join === "OR" ? " || " : " && ")})`;
+  }
+  if (is_null_check(condition)) {
+    // Without an indicator, it is never NULL. The extension knows that, too
+    const indicator = find_sql_variable(condition.left, variables)?.indicator;
+    return indicator && `(${indicator} ${condition.operator === "IS NULL" ? "<" : ">="} 0)`;
+  }
+  const used: SqlVariable[] = [];
+  const [left, right] = [condition.left, condition.right].map(operand => resolve_sql_names(operand, variables, variable => used.push(variable)));
+  if (is_text(left) || is_text(right) || used.some(({ kind }) => kind !== "number"))
+    return undefined;
+  const operator = ({ "=": "==", "<>": "!=" } as Record<string, string>)[condition.operator] ?? condition.operator;
+  const indicators = new Set(used.flatMap(({ indicator }) => indicator ? [`${indicator} >= 0`] : []));
+  return `(${[...indicators, `${left} ${operator} ${right}`].join(" && ")})`;
+}
+
+/** A wrong name in a condition that is only checked at the breakpoint would be noticed too late */
+export function check_sql_names(condition: Condition, variables: SqlVariable[]): void {
+  for (const operand of condition_operands(condition))
+    if (/^("[^"]+"|[A-Za-z_@#$][\w@#$]*)$/.test(operand) && !find_sql_variable(operand, variables))
+      throw new Error(`${operand} is no variable of this SQL routine`);
+  for (const operand of null_operands(condition))
+    if (!find_sql_variable(operand, variables))
+      throw new Error(`IS NULL needs the name of a variable: ${operand}`);
+}
+
+interface SqlBlock {
+  from: number;
+  to: number;
+  /** Label of a BEGIN, or name of a FOR loop. As in the source, or in upper case */
+  name?: string;
+  is_loop: boolean;
+  declared: string[];
+}
+
+/** A long text or comment is cut off at the end of its line, without its end (seen on 7.5). A comment can contain others */
+const SQL_TOKENS = /--[^\n]*|\/\*(?:\/\*[^\n]*?\*\/|[^\n])*?(?:\*\/|(?=\n)|$)|'(?:[^'\n]|'')*'?|"[^"]*"|[\p{L}_@#$][\p{L}\p{N}_@#$]*|\n|[^\s]/gu;
+/** A statement can start after these */
+const STATEMENT_START = new Set(["", ";", "THEN", "ELSE", "DO", "LOOP", "REPEAT", "BEGIN", "ATOMIC", ":"]);
+
+/** The blocks of an SQL source that can have variables */
+function source_blocks(source: string): SqlBlock[] {
+  const blocks: SqlBlock[] = [];
+  const open: (SqlBlock | undefined)[] = [];          // undefined = CASE
+  let line = 1;
+  const tokens: { text: string, line: number }[] = [];
+  for (const [text] of source.matchAll(SQL_TOKENS)) {
+    if (!/^(--|\/\*|\n)/.test(text))
+      tokens.push({ text: /^['"]/.test(text) ? text : text.toUpperCase(), line });
+    line += text.split("\n").length - 1;
+  }
+  const at = (index: number) => tokens[index]?.text ?? "";
+  const name_of = (text: string) => /^"/.test(text) ? text.slice(1, -1) : /^[\p{L}_@#$]/u.test(text) ? text : undefined;
+  tokens.forEach(({ text, line: from }, index) => {
+    const label = at(index - 1) === ":" ? name_of(at(index - 2)) : undefined;
+    if (text === "BEGIN" || text === "FOR" && STATEMENT_START.has(at(index - 1))) {
+      const loop = text === "FOR" && at(index + 2) === "AS" ? name_of(at(index + 1)) : undefined;
+      const block: SqlBlock = { from, to: Infinity, name: loop ?? label, is_loop: text === "FOR", declared: [] };
+      blocks.push(block);
+      open.push(block);
+    } else if (text === "CASE" && at(index - 1) !== "END") {
+      open.push(undefined);
+    } else if (text === "END" && !["IF", "WHILE", "LOOP", "REPEAT"].includes(at(index + 1))) {
+      const block = open.pop();
+      if (block)
+        block.to = from;
+    } else if (text === "DECLARE" && !["CONTINUE", "EXIT", "UNDO", "GLOBAL"].includes(at(index + 1))) {
+      // DECLARE A, B INTEGER;  but not  DECLARE C1 CURSOR FOR
+      const names: string[] = [];
+      let next = index + 1;
+      for (; name_of(at(next)); next += 2) {
+        names.push(name_of(at(next))!);
+        if (at(next + 1) !== ",")
+          break;
+      }
+      if (!["CURSOR", "CONDITION", "INSENSITIVE", "SENSITIVE", "ASENSITIVE", "SCROLL", "NO", "DYNAMIC"].includes(at(next + 1)))
+        open[open.length - 1]?.declared.push(...names);
+    }
+  });
+  return blocks;
+}
+
+/**
+ * The structures of the blocks around a line of the source, the inner one first. A block without a label is
+ * SQLP_L with a number: they have the order of the source. The number isn't known, so the names of its
+ * variables have to match.
+ */
+export function blocks_at(source: string, line: number, variables: SqlVariable[]): string[] {
+  const members = new Map<string, string[]>();
+  for (const { block, name } of variables)
+    members.set(block, [...members.get(block) ?? [], name]);
+  const numbered = [...members.keys()].filter(name => /^SQLP_L\d+$/.test(name)).sort((a, b) => Number(a.slice(6)) - Number(b.slice(6)));
+  const found: { block: SqlBlock, structure: string }[] = [];
+  for (const block of source_blocks(source)) {
+    if (block.name !== undefined) {
+      if (members.has(block.name))
+        found.push({ block, structure: block.name });
+      continue;
+    }
+    // The columns of a loop are not known here, but without variables there is no structure
+    if (!block.is_loop && block.declared.length === 0)
+      continue;
+    const index = numbered.findIndex(name => block.declared.every(declared => members.get(name)?.includes(declared)));
+    if (index >= 0)
+      found.push({ block, structure: numbered.splice(0, index + 1)[index] });
+  }
+  return found.filter(({ block }) => block.from <= line && line <= block.to).reverse().map(({ structure }) => structure);
 }
 
 /** Text in quotes, numbers, %functions, formats like :x, and names with or without a block */

@@ -4,7 +4,8 @@ import Module from "node:module";
 import { readFileSync } from "node:fs";
 import * as path from "node:path";
 import { after, test } from "node:test";
-import { HOST_FILES } from "../shared/hostProgram";
+import { HOST_FILES, host_checksum } from "../shared/hostProgram";
+import { source_reference } from "../shared/sourceMap";
 
 /** Loads the bundled extension with a stub of the vscode module and a stub of Code for IBM i */
 
@@ -25,22 +26,42 @@ test("the extension runs a session over the connection of Code for IBM i", async
   let started: any;
   const last_started = () => started;
   let factory: any;
+  let hover: any;
   // Host program
   let program: Record<string, unknown>[] = [];
   let shell = (_command: string) => ({ code: 0, output: "" });
   const written: string[] = [];
+  /** The text of the program that build.sh creates from the copied files */
+  const built_text = () => `i-debugger host program ${/#define HOST_VERSION\s+"(.*)"/.exec(written[1])![1]} `
+    + host_checksum(written.slice(1, HOST_FILES.length + 1).map(text => Buffer.from(text)));
   let answer: string | undefined;
+  let offered: string[] = [];
   const dialogs: string[] = [];
-  const dialog = async (text: string) => { dialogs.push(text); return answer; };
+  const dialog = async (text: string, ...items: any[]) => {
+    dialogs.push(items[0]?.detail ? `${text} ${items[0].detail}` : text);
+    offered = items.filter(item => typeof item === "string");
+    return answer;
+  };
   // Settings and breakpoints
   const settings: Record<string, Record<string, unknown> | undefined> = {};
   const user_settings: Record<string, unknown> = {};
   let breakpoints: any[] = [];
   const providers: any[] = [];
   class SourceBreakpoint {
-    constructor(readonly location: any, readonly enabled = true, readonly condition?: string) { }
+    constructor(readonly location: any, readonly enabled = true, readonly condition?: string, readonly hitCondition?: string, readonly logMessage?: string) { }
+  }
+  class FunctionBreakpoint {
+    constructor(readonly functionName: string, readonly enabled = true, readonly condition?: string, readonly hitCondition?: string, readonly logMessage?: string) { }
   }
   const uri = (name: string): any => ({ scheme: "file", path: name, fsPath: name, toString: () => `file://${name}` });
+  const debug_uri = (query: string): any => ({ scheme: "debug", path: "ORDERS", query, toString: () => `debug:ORDERS?${query}`, with: (change: { query: string }) => debug_uri(change.query) });
+  const storage = new Map<string, any>();
+  const ended_listeners: ((session: unknown) => Promise<void>)[] = [];
+  const stack_listeners = new Set<() => void>();
+  const patterns: string[] = [];
+  /** The check if a missing host program only is one without authority */
+  const checks: string[] = [];
+  let check_result = "CPF9810";
 
   const connection = {
     client: {
@@ -79,6 +100,10 @@ test("the extension runs a session over the connection of Code for IBM i", async
     currentUser: "ANNA",
     runSQL: async (statement: string) => /OBJECT_STATISTICS/.test(statement) ? program : rows(),
     runCL: async (command: string) => {
+      if (command.startsWith("CHKOBJ")) {
+        checks.push(command);
+        return { success: false, data: [{ id: check_result, text: "" }] };
+      }
       cl.push(command);
       return { success: true, data: [{ id: "CPC1221", text: "Job 123456/ME/ORDERS wurde an Jobwarteschlange QUSRNOMAX übergeben." }] };
     },
@@ -92,13 +117,17 @@ test("the extension runs a session over the connection of Code for IBM i", async
       dispose() { this.listeners = []; }
     },
     DebugAdapterInlineImplementation: class { constructor(readonly implementation: unknown) { } },
+    languages: { registerEvaluatableExpressionProvider: (_selector: unknown, provider: unknown) => { hover ??= provider; return disposable; } },
+    EvaluatableExpression: class { constructor(readonly range: unknown) { } },
+    Range: class { constructor(readonly line: number, readonly from: number, readonly end_line: number, readonly to: number) { } },
     window: { createOutputChannel: () => ({ ...disposable, debug: () => undefined, info: () => undefined, warn: () => undefined, error: () => undefined, show: () => undefined }),
       showInformationMessage: dialog, showErrorMessage: dialog, showWarningMessage: dialog,
       withProgress: (_options: unknown, task: (progress: unknown) => Promise<void>) => task({ report: () => undefined }),
       registerTreeDataProvider: (id: string, provider: unknown) => { views.set(id, provider); return disposable; },
       showQuickPick: async (items: Promise<any[]>) => choose(await items),
-      showInputBox: async (options: { title: string }) => options.title === "Job" ? typed
-        : options.title === "User profile" ? "ben" : options.title === "Save Debug Profile" ? "night run" : "TESTLIB/ORDERS",
+      showInputBox: async (options: { title: string, value?: string }) => options.title === "Job" ? typed
+        : options.title === "User profile" ? "ben" : options.title === "Save Debug Profile" ? "night run"
+          : options.title === "Procedure" ? typed : options.title === "Command for the batch job" ? options.value : "TESTLIB/ORDERS",
     },
     TreeItem: class { constructor(readonly label: string) { } },
     ThemeIcon: class { constructor(readonly id: string) { } },
@@ -106,12 +135,15 @@ test("the extension runs a session over the connection of Code for IBM i", async
     ProgressLocation: { Notification: 15 },
     ConfigurationTarget: { Global: 1, Workspace: 2 },
     DebugConfigurationProviderTriggerKind: { Dynamic: 2 },
-    Uri: { joinPath: (base: any, ...parts: string[]) => uri([base.path, ...parts].join("/")), parse: (text: string) => uri(text.replace("file://", "")) },
+    Uri: { joinPath: (base: any, ...parts: string[]) => uri([base.path, ...parts].join("/")), parse: (text: string) => uri(text.replace("file://", "")), file: (name: string) => uri(name) },
     Position: class { constructor(readonly line: number, readonly character: number) { } },
-    Location: class { readonly range: any; constructor(readonly uri: any, start: any) { this.range = { start }; } },
+    Location: class { readonly range: any; constructor(readonly uri: any, start: any) { this.range = start.start ? start : { start }; } },
     SourceBreakpoint,
+    FunctionBreakpoint,
     workspace: {
       fs: { readFile: async (file: any) => readFileSync(file.path) },
+      textDocuments: [{ uri: uri("/work/orders/open.sql"), getText: () => "not saved yet" }],
+      findFiles: async (pattern: string) => { patterns.push(pattern); return [{ ...uri("/work/orders/a.sql"), fsPath: "/work/orders/a.sql" }, { scheme: "member", toString: () => "member:/L/QSQLSRC/B.SQL" }]; },
       workspaceFolders: [{ name: "orders", uri: uri("/work/orders") }],
       getWorkspaceFolder: (file: any) => file.path.startsWith("/work/orders/") ? {} : undefined,
       asRelativePath: (file: any) => file.path.replace("/work/orders/", ""),
@@ -126,10 +158,20 @@ test("the extension runs a session over the connection of Code for IBM i", async
       onDidChangeConfiguration: (listener: (event: any) => void) => { setting_listeners.push(listener); return disposable; },
     },
     extensions: { getExtension: () => ({ isActive: true, exports: { instance: { getConnection: () => connection } } }) },
-    commands: { registerCommand: (name: string, handler: (element?: unknown) => Promise<unknown>) => { registered.push(name); handlers.set(name, handler); return disposable; } },
+    commands: { executeCommand: async (name: string) => {
+      assert.equal(name, "workbench.action.debug.callStackDown");
+      const item = (vscode.debug as any).activeStackItem;
+      // Later than the command, as in VS Code
+      setTimeout(() => {
+        (vscode.debug as any).activeStackItem = { ...item, frameId: item.frameId + 1 };
+        [...stack_listeners].forEach(listener => listener());
+      }, 10);
+    }, registerCommand: (name: string, handler: (element?: unknown) => Promise<unknown>) => { registered.push(name); handlers.set(name, handler); return disposable; } },
     debug: {
       registerDebugAdapterDescriptorFactory: (_type: string, value: unknown) => { factory = value; return disposable; },
       registerDebugConfigurationProvider: (_type: string, provider: unknown) => { providers.push(provider); return disposable; },
+      onDidTerminateDebugSession: (listener: (session: unknown) => Promise<void>) => { ended_listeners.push(listener); return disposable; },
+      onDidChangeActiveStackItem: (listener: () => void) => { stack_listeners.add(listener); return { dispose: () => stack_listeners.delete(listener) }; },
       get breakpoints() { return breakpoints; },
       addBreakpoints: (added: any[]) => { breakpoints = [...breakpoints, ...added]; },
       removeBreakpoints: (removed: any[]) => { breakpoints = breakpoints.filter(entry => !removed.includes(entry)); },
@@ -143,7 +185,11 @@ test("the extension runs a session over the connection of Code for IBM i", async
   const extension = require("../../out/extension.js");
   loader._load = original;
 
-  extension.activate({ subscriptions: [], extensionUri: uri(path.join(__dirname, "../..")), workspaceState: { get: () => undefined, update: async () => undefined } });
+  extension.activate({ subscriptions: [], extensionUri: uri(path.join(__dirname, "../..")), workspaceState: { get: (key: string) => storage.get(key), update: async (key: string, value: unknown) => { storage.set(key, value); } } });
+  // Hover in COBOL: the whole name
+  const found = ["  CUST-NAME.", "  ."].map(text => hover.provideEvaluatableExpression({ lineAt: () => ({ text }) }, { line: 4, character: 2 })?.range);
+  assert.deepEqual({ ...found[0] }, { line: 4, from: 2, end_line: 4, to: 11 });
+  assert.equal(found[1], undefined);
   const { commands: contributed, debuggers: [{ variables }] } = require("../../package.json").contributes;
   assert.deepEqual(registered.sort(), [...contributed.map((entry: { command: string }) => entry.command), ...Object.values(variables)].sort());
 
@@ -177,6 +223,27 @@ test("the extension runs a session over the connection of Code for IBM i", async
   const waiting = last_started();
   assert.deepEqual([waiting.request, waiting.program, waiting.serviceEntryPoint], ["attach", "TESTLIB/ORDERS", { user: "BEN" }]);
 
+  // From the Object Browser of Code for IBM i: the program is known
+  const node = (name: string, type = "*PGM") => ({ object: { library: "SHOPLIB", name, type, attribute: "RPGLE", text: "" }, path: `SHOPLIB/${name}` });
+  await handlers.get("i-debugger.debugBatch")!(node("INVOICE"));
+  assert.deepEqual([last_started().request, last_started().program, last_started().command], ["launch", "SHOPLIB/INVOICE", "CALL PGM(SHOPLIB/INVOICE)"]);
+  choose = items => items.find(item => item.label === "$(edit) Enter the job name...");
+  await handlers.get("i-debugger.attach")!(node("INVOICE"));
+  assert.deepEqual([last_started().job, last_started().program], ["100003/ANNA/QPADEV0002", "SHOPLIB/INVOICE"]);
+  await handlers.get("i-debugger.waitForCall")!(node("INVOICE"));
+  assert.deepEqual([last_started().program, last_started().serviceEntryPoint], ["SHOPLIB/INVOICE", { user: "BEN" }]);
+  // A service program needs a procedure
+  typed = "addTax";
+  await handlers.get("i-debugger.waitForCall")!(node("TAXSRV", "*SRVPGM"));
+  const { name: waiting_name, program: no_program, serviceEntryPoint: point } = last_started();
+  assert.deepEqual([waiting_name, no_program, point], ["Wait for a call of addTax in SHOPLIB/TAXSRV", undefined, { user: "BEN", serviceProgram: "SHOPLIB/TAXSRV", procedure: "addTax" }]);
+  started = typed = undefined;
+  await handlers.get("i-debugger.waitForCall")!(node("TAXSRV", "*SRVPGM"));
+  assert.equal(started, undefined);
+  // Anything else: the program is asked for as usual
+  await handlers.get("i-debugger.debugBatch")!(node("ORDERS", "*FILE"));
+  assert.equal(last_started().program, "TESTLIB/ORDERS");
+
   // The host program is missing: nothing happens without the consent of the user
   const configuration = { type: "i-debugger", request: "launch", name: "Orders", program: "TESTLIB/ORDERS", watch: ["COUNT"] };
   const resolve = (value: object = configuration) => providers[0].resolveDebugConfigurationWithSubstitutedVariables(undefined, value);
@@ -185,11 +252,23 @@ test("the extension runs a session over the connection of Code for IBM i", async
   assert.match(dialogs.at(-1)!, /Install the host program/);
   assert.equal(commands.length, 0);
 
+  // SQL also returns nothing if the user has no authority to the library. Then an installation can't work
+  assert.deepEqual(checks, ["CHKOBJ OBJ(IDEBUGGER/IDBG) OBJTYPE(*PGM) AUT(*USE)"]);
+  for (const id of ["CPF9820", "CPF9821"]) {
+    check_result = id;
+    offered = [];
+    assert.equal(await resolve(), undefined);
+    assert.match(dialogs.at(-1)!, /You have no authority to IDEBUGGER\/IDBG/);
+    assert.deepEqual(offered, []);
+  }
+  assert.equal(commands.length, 0);
+  check_result = "CPF9801";
+
   // The user agrees: upload, build, clean up, check
   answer = "Install";
   shell = command => {
     if (command.includes("build.sh\" "))
-      program = [{ OBJTEXT: `i-debugger host program ${/#define HOST_VERSION\s+"(.*)"/.exec(written[1])![1]}   ` }];
+      program = [{ OBJTEXT: `${built_text()}   ` }];
     return { code: 0, output: "" };
   };
   assert.equal(await resolve(), configuration);
@@ -205,6 +284,32 @@ test("the extension runs a session over the connection of Code for IBM i", async
   const count = dialogs.length;
   await resolve();
   assert.equal(dialogs.length, count);
+
+  // The same version from other sources: the user decides
+  const uploaded = commands.length;
+  program = [{ OBJTEXT: built_text().replace(/\d+$/, "1") }];
+  answer = undefined;
+  assert.equal(await resolve(), undefined);
+  assert.match(dialogs.at(-1)!, /^Update the host program .* built from other sources/);
+  assert.deepEqual(offered, ["Update", "Start Anyway"]);
+  answer = "Start Anyway";
+  assert.equal(await resolve(), configuration);
+  assert.equal(commands.length, uploaded);
+  answer = undefined;
+  await handlers.get("i-debugger.installHost")!();
+  assert.match(dialogs.at(-1)!, /^Update the host program .* built from other sources/);
+  assert.deepEqual(offered, ["Update"]);
+  answer = "Update";
+  assert.equal(await resolve(), configuration);
+  assert.match(dialogs.at(-1)!, /is installed/);
+  assert.deepEqual(program, [{ OBJTEXT: `${built_text()}   ` }]);
+  // The files arrive changed: this must not look like a success
+  program = [{ OBJTEXT: built_text().replace(/\d+$/, "1") }];
+  const build = shell;
+  shell = () => ({ code: 0, output: "" });
+  assert.equal(await resolve(), undefined);
+  assert.match(dialogs.at(-1)!, /could not be installed. .* from other sources/);
+  shell = build;
 
   // The build fails: the session doesn't start, the messages are shown and the files are removed
   program = [{ OBJTEXT: "i-debugger host program" }];
@@ -228,7 +333,17 @@ test("the extension runs a session over the connection of Code for IBM i", async
   assert.match(dialogs.at(-1)!, /is not the host program/);
   commands.length = 0;
 
-  const adapter = factory.createDebugAdapterDescriptor({ configuration: { ...configuration, job: "123456/ME/X" } }).implementation;
+  // Breakpoints of the source from IBM i that sessions have set before: two of them at the same line
+  const saved_breakpoints = breakpoints;
+  const text_source = source_reference(["TESTLIB", "ORDERS", "*PGM", "ORDERS", "*TEXT", "SOURCE FILE"]);
+  const in_session = (session: string, line: number, reference: number, condition?: string) =>
+    new SourceBreakpoint({ uri: debug_uri(`session=${session}&ref=${reference}`), range: { start: { line } } }, true, condition);
+  breakpoints = [in_session("old1", 5, text_source), in_session("old2", 5, text_source, "COUNT = 1"), in_session("old2", 7, text_source), in_session("old2", 5, 99),
+    in_session("s1", 7, text_source + 1), in_session("active", 9, text_source + 3), in_session("old3", 11, text_source + 4)];
+  // Another session with this source is active
+  const other_adapter = factory.createDebugAdapterDescriptor({ id: "active", name: "Orders", configuration: { ...configuration, job: "123456/ME/X" } }).implementation;
+  const vscode_session = { id: "s1", name: "Orders", configuration: { ...configuration, job: "123456/ME/X" } };
+  const adapter = factory.createDebugAdapterDescriptor(vscode_session).implementation;
   const messages: any[] = [];
   adapter.onDidSendMessage((message: unknown) => messages.push(message));
   const wait = async (matches: (message: any) => boolean) => {
@@ -244,6 +359,17 @@ test("the extension runs a session over the connection of Code for IBM i", async
   adapter.handleMessage({ seq: 1, type: "request", command: "launch", arguments: { program: "TESTLIB/ORDERS" } });
   const response = await wait(message => message.request_seq === 1);
   assert.ok(response.success, response.message);
+  await wait(message => message.event === "initialized");
+  assert.deepEqual(breakpoints.map(entry => [entry.location.uri.query, entry.location.range.start.line, entry.condition]).sort(), [
+    [`session=active&ref=${text_source + 3}`, 9, undefined],
+    ["session=old2&ref=99", 5, undefined],                 // another source
+    // The number of the new session
+    [`session=s1&ref=${text_source + 1}`, 11, undefined],
+    [`session=s1&ref=${text_source + 1}`, 5, "COUNT = 1"],
+    [`session=s1&ref=${text_source + 1}`, 7, undefined],
+  ]);
+  breakpoints = saved_breakpoints;
+  other_adapter.dispose();
 
   // Switch the debug view: without a session, with one view, with several
   const switch_view = handlers.get("i-debugger.switchView")!;
@@ -253,9 +379,14 @@ test("the extension runs a session over the connection of Code for IBM i", async
   assert.match(dialogs.at(-1)!, /no active debug session/);
   const active = { id: "1", type: "i-debugger", customRequest: async (name: string, args: object) => {
     custom.push([name, args]);
+    // VS Code reads the call stack again and selects its top
+    if (name === "selectDebugView") setTimeout(() => {
+      Object.assign(vscode.debug, { activeStackItem: { session: active, threadId: 1, frameId: 1 } });
+      [...stack_listeners].forEach(listener => listener());
+    }, 10);
     return { views: debug_views };
   } };
-  Object.assign(vscode.debug, { activeDebugSession: active, activeStackItem: { session: active, threadId: 1, frameId: 2 } });
+  Object.assign(vscode.debug, { activeDebugSession: active, activeStackItem: { session: active, threadId: 1, frameId: 4 } });
   await switch_view();
   assert.match(dialogs.at(-1)!, /ORDERS has only one debug view/);
   debug_views = [...debug_views, { view: 2, module: "ORDERS", description: "LISTING", is_current: false }];
@@ -263,7 +394,9 @@ test("the extension runs a session over the connection of Code for IBM i", async
   custom.length = 0;
   await switch_view();
   assert.deepEqual(shown.map(({ label, description }) => [label, description]), [["SOURCE", "current"], ["LISTING", undefined]]);
-  assert.deepEqual(custom, [["debugViews", { frameId: 2 }], ["selectDebugView", { frameId: 2, view: 2 }]]);
+  assert.deepEqual(custom, [["debugViews", { frameId: 4 }], ["selectDebugView", { frameId: 4, view: 2, as_text: undefined }]]);
+  assert.equal((vscode.debug as any).activeStackItem.frameId, 4);
+  assert.equal(stack_listeners.size, 0);
   active.customRequest = async () => { throw new Error("The program must be stopped"); };
   await switch_view();
   assert.match(dialogs.at(-1)!, /must be stopped/);
@@ -276,7 +409,7 @@ test("the extension runs a session over the connection of Code for IBM i", async
   assert.deepEqual(cl, ["SBMJOB CMD(CALL PGM(TESTLIB/ORDERS)) JOB(ORDERS) JOBQ(QSYS/QUSRNOMAX) HOLD(*YES) INLLIBL(TESTLIB QGPL) CURLIB(TESTLIB) MSGQ(*USRPRF)"]);
 
   // Threads are only allowed if the user wants them
-  const threads = factory.createDebugAdapterDescriptor({ configuration: { ...configuration, job: "123456/ME/X" } }).implementation;
+  const threads = factory.createDebugAdapterDescriptor({ id: "s2", name: "Threads", configuration: { ...configuration, job: "123456/ME/X", multiThreaded: true } }).implementation;
   threads.handleMessage({ seq: 1, type: "request", command: "launch", arguments: { program: "TESTLIB/ORDERS", multiThreaded: true } });
   while (cl.length < 2)
     await new Promise(resolve => setTimeout(resolve, 20));
@@ -284,23 +417,95 @@ test("the extension runs a session over the connection of Code for IBM i", async
   assert.match(cl[1], / ALWMLTTHD\(\*YES\)$/);
 
   // The view in the activity bar: empty until a profile is saved
-  const { views: { "i-debugger": [{ id: view_id }] }, menus } = require("../../package.json").contributes;
+  const { views: { "i-debugger": [{ id: view_id }, { id: history_id }] }, menus, breakpoints: languages } = require("../../package.json").contributes;
+  // Languages in which VS Code lets the user click a breakpoint
+  assert.ok(["rpgle", "sqlrpgle", "sql", "cl", "c", "cpp"].every(language => languages.some((entry: any) => entry.language === language)));
   const view = views.get(view_id);
   let refreshed = 0;
   view.onDidChangeTreeData(() => refreshed++);
   assert.deepEqual(view.getChildren(), []);
-  for (const { command, when } of [...menus["view/title"], ...menus["view/item/context"]]) {
+  // Which commands the Object Browser shows. OPM programs can't have a service entry point.
+  const object_menu = (item: string) => [menus["view/item/context"].find((entry: any) => entry.submenu === "i-debugger.object"), ...menus["i-debugger.object"]]
+    .filter(({ when }) => new RegExp(/viewItem =~ \/(.*)\/$/.exec(when)![1]).test(item)).map(({ submenu, command }) => submenu ? "menu" : command.replace("i-debugger.", ""));
+  const every_command = ["menu", "debugBatch", "attach", "waitForCall"];
+  for (const [item, expected] of [["object.pgm.RPGLE", every_command], ["object.pgm.CLE_readonly", every_command], ["object.pgm.CLP", every_command.slice(0, 3)],
+      ["object.pgm.RPG", every_command.slice(0, 3)], ["object.srvpgm.CLLE", ["menu", "waitForCall"]], ["object.file.PF", []]] as [string, string[]][])
+    assert.deepEqual(object_menu(item), expected, item);
+
+  for (const { command, when } of [...menus["view/title"], ...menus["view/item/context"].filter((entry: any) => !entry.submenu)]) {
     assert.ok(registered.includes(command), command);
-    assert.ok(when.includes(`view == ${view_id}`));
+    assert.ok(when.includes(`view == ${view_id}`) || when.includes(`view == ${history_id}`));
   }
 
   // Save the session as a profile
   const at = (file: string, line: number, enabled = true, condition?: string) =>
     new SourceBreakpoint({ uri: uri(file), range: { start: { line } } }, enabled, condition);
   breakpoints = [at("/work/orders/src/orders.rpgle", 11, true, "COUNT = 5"), at("/other/lib.rpgle", 0, false)];
+
+  // The history: the first session was before the one with threads. It gets the breakpoints of its end.
+  const history = views.get(history_id);
+  assert.deepEqual(history.getChildren().map((entry: any) => entry.name), ["Threads", "Orders"]);
+  await ended_listeners[0](vscode_session);
+  await ended_listeners[0](vscode_session);                // twice doesn't matter
+  const [latest, ...earlier] = history.getChildren();
+  assert.deepEqual([latest.name, earlier.length], ["Orders", 1]);
+  assert.deepEqual(history.getChildren(latest), []);
+  assert.deepEqual(latest.profile, {
+    configuration: { request: "launch", program: "TESTLIB/ORDERS", job: "${command:pickJob}" },
+    breakpoints: [{ source: "src/orders.rpgle", line: 12, condition: "COUNT = 5" }, { source: "file:///other/lib.rpgle", line: 1, enabled: false }],
+    watch: ["COUNT"],
+  });
+  assert.match(history.getTreeItem(latest).description, /TESTLIB\/ORDERS$/);
+  const at_the_end = breakpoints;
+  breakpoints = [at("/work/orders/src/mine.rpgle", 3)];
+  await handlers.get("i-debugger.startHistory")!(latest);
+  assert.equal(breakpoints.length, 1);                     // the user can still cancel the question for the job
+  assert.equal(await resolve(last_started()), undefined);  // the host program is missing
+  assert.equal(breakpoints.length, 1);
+  program = [{ OBJTEXT: built_text() }];
+  const from_history = await resolve(last_started());
+  assert.deepEqual(from_history, { type: "i-debugger", request: "launch", name: "Orders", program: "TESTLIB/ORDERS", job: "${command:pickJob}", watch: ["COUNT"] });
+  assert.equal(breakpoints.length, 3);                     // the own one stays
+  breakpoints = [];
+  await resolve(last_started());
+  assert.equal(breakpoints.length, 0);                     // not again when the session is restarted
+  choose = items => { shown = items; return items[1]; };
+  await handlers.get("i-debugger.deleteHistory")!();
+  assert.deepEqual(shown.map(({ label }) => label), ["Orders", "Threads"]);
+  assert.equal(history.getChildren().length, 1);
+  await handlers.get("i-debugger.saveHistory")!(latest);
+  assert.deepEqual((settings.profiles as any)["night run"], latest.profile);
+  settings.profiles = undefined;
+  answer = undefined;
+  await handlers.get("i-debugger.clearHistory")!();
+  assert.equal(history.getChildren().length, 1);
+  answer = "Remove";
+  await handlers.get("i-debugger.clearHistory")!();
+  assert.deepEqual(history.getChildren(), []);
+  for (let i = 0; i < 25; i++)
+    await ended_listeners[0]({ id: `h${i}`, name: `h${i}`, configuration: {} });
+  assert.deepEqual(history.getChildren(), []);             // unknown sessions
+  breakpoints = at_the_end;
+  refreshed = 0;
+
+  // Breakpoints of all kinds and watches
+  breakpoints = [new FunctionBreakpoint("ADD", true, undefined, "% 3", "in ADD"), ...at_the_end];
+  storage.set("lastProfile", undefined);
+  await handlers.get("i-debugger.saveProfile")!();
+  assert.deepEqual((settings.profiles as any)["night run"].breakpoints[0], { function: "ADD", hitCondition: "% 3", logMessage: "in ADD" });
+  (settings.profiles as any)["night run"].breakOnChange = ["COUNT"];
+  breakpoints = [];
+  await handlers.get("i-debugger.startProfile")!("night run");
+  assert.deepEqual(last_started().breakOnChange, [{ variable: "COUNT" }]);
+  program = [{ OBJTEXT: built_text() }];
+  await resolve(last_started());
+  assert.ok(breakpoints.length === 3 && breakpoints[0] instanceof FunctionBreakpoint && breakpoints[0].logMessage === "in ADD");
+  settings.profiles = undefined;
+  breakpoints = at_the_end;
+  refreshed = 0;
   await handlers.get("i-debugger.saveProfile")!();
   assert.deepEqual(settings.profiles, { "night run": {
-    configuration: { request: "launch", program: "TESTLIB/ORDERS", job: "${command:pickJob}" },
+    configuration: { request: "launch", program: "TESTLIB/ORDERS", job: "${command:pickJob}", multiThreaded: true },
     breakpoints: [{ source: "src/orders.rpgle", line: 12, condition: "COUNT = 5" }, { source: "file:///other/lib.rpgle", line: 1, enabled: false }],
     watch: ["COUNT"],
   } });
@@ -313,13 +518,13 @@ test("the extension runs a session over the connection of Code for IBM i", async
   assert.deepEqual(view.getChildren("night run"), []);
 
   // Start it from the list and from "Run and Debug"
-  program = [{ OBJTEXT: `i-debugger host program ${/#define HOST_VERSION\s+"(.*)"/.exec(written[1])![1]}` }];
+  program = [{ OBJTEXT: built_text() }];
   breakpoints = [at("/work/orders/src/orders.rpgle", 11), at("/work/orders/src/mine.rpgle", 3)];
   choose = items => { shown = items; return items[0]; };
   await handlers.get("i-debugger.startProfile")!();
   assert.equal(shown[0].detail, "2 breakpoints  ·  1 watched variables");
   assert.deepEqual(started, { type: "i-debugger", request: "launch", name: "night run", program: "TESTLIB/ORDERS",
-    job: "${command:pickJob}", profile: "night run", watch: ["COUNT"] });
+    job: "${command:pickJob}", profile: "night run", multiThreaded: true, watch: ["COUNT"] });
   assert.deepEqual(providers[1].provideDebugConfigurations(), [started]);
   // From the view: without a question
   const from_list = started;
@@ -353,4 +558,24 @@ test("the extension runs a session over the connection of Code for IBM i", async
   await handlers.get("i-debugger.deleteProfile")!("night run");
   assert.equal(settings.profiles, undefined);
   assert.deepEqual(view.getChildren(), []);
+
+  // A session that never stops the program doesn't know its watches. The history keeps those of the last time
+  const breakOnChange = [{ variable: "TOTAL", procedure: "ADD", hitCondition: "% 100" }];
+  storage.set("history", [{ name: "Again", time: 1, profile: { configuration: { request: "launch", program: "TESTLIB/NIX" }, breakpoints: [], watch: ["COUNT"], breakOnChange } }]);
+  const failed = { id: "s3", name: "Again", configuration: { type: "i-debugger", name: "Again", request: "launch", program: "TESTLIB/NIX" } };
+  const failing = factory.createDebugAdapterDescriptor(failed).implementation;
+  const watches = () => history.getChildren().map(({ profile }: any) => [profile.watch, profile.breakOnChange]);
+  assert.deepEqual(watches(), [[["COUNT"], breakOnChange]]);
+  failing.dispose();
+  await ended_listeners[0](failed);
+  assert.deepEqual(watches(), [[["COUNT"], breakOnChange]]);
+  assert.ok(history.getChildren()[0].time > 1);
+
+  // SQL files: the text in the editor comes before the one on the disk
+  const { env } = factory.createDebugAdapterDescriptor({ id: "files", configuration: {} }).implementation.session;
+  assert.deepEqual(await env.find_sql_files(), ["/work/orders/a.sql", "member:/L/QSQLSRC/B.SQL"]);
+  assert.match(patterns[0], /^\*\*\/\*\.\{sql,SQL,/);
+  assert.equal(await env.read_file("/work/orders/open.sql"), "not saved yet");
+  assert.match(await env.read_file(__filename), /the text in the editor comes before/);
+  await assert.rejects(env.read_file("/work/orders/missing.sql"));
 });
