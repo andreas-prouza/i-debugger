@@ -36,7 +36,7 @@
 #include <qtedmpv.h>
 
 /* The extension installs the host program again if the version is not the one it needs */
-#define HOST_VERSION   "0.5.1"
+#define HOST_VERSION   "0.5.2"
 #define PROGRAM_NAME   "IDBG"
 
 /* The parts are included, so that they stay one module: they share static variables */

@@ -70,6 +70,7 @@
 #pragma linkage(QUSPTRUS, OS)
 #pragma linkage(QBNLPGMI, OS)
 #pragma linkage(QBNLSPGM, OS)
+#pragma linkage(QCLRPGMI, OS)
 #pragma linkage(QUSLFLD, OS)
 
 void QCAPCMD(char *, int *, void *, int *, char *, char *, int *, int *, void *);
@@ -82,6 +83,7 @@ void QUSCRTUS(char *, char *, int *, char *, char *, char *, char *, void *);
 void QUSPTRUS(char *, void *, void *);
 void QBNLPGMI(char *, char *, char *, void *);
 void QBNLSPGM(char *, char *, char *, void *);
+void QCLRPGMI(char *, int *, char *, char *, void *);
 void QUSLFLD(char *, char *, char *, char *, char *, void *);
 
 typedef struct {

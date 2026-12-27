@@ -25,6 +25,9 @@ test("the extension runs a session over the connection of Code for IBM i", async
   let typed: string | undefined;
   let started: any;
   const last_started = () => started;
+  /** Answers for the input boxes of the profile settings, by title */
+  let inputs: Record<string, string> = {};
+  const executed_commands: unknown[][] = [];
   let factory: any;
   let hover: any;
   // Host program
@@ -125,9 +128,18 @@ test("the extension runs a session over the connection of Code for IBM i", async
       withProgress: (_options: unknown, task: (progress: unknown) => Promise<void>) => task({ report: () => undefined }),
       registerTreeDataProvider: (id: string, provider: unknown) => { views.set(id, provider); return disposable; },
       showQuickPick: async (items: Promise<any[]>) => choose(await items),
-      showInputBox: async (options: { title: string, value?: string }) => options.title === "Job" ? typed
+      showInputBox: async (options: { title: string, value?: string, validateInput?: (value: string) => string | undefined }) => {
+        const { [options.title]: input } = inputs;
+        if (input !== undefined) {
+          const problem = options.validateInput?.(input);
+          if (problem)
+            dialogs.push(problem);
+          return problem ? undefined : input;
+        }
+        return options.title === "Job" ? typed
         : options.title === "User profile" ? "ben" : options.title === "Save Debug Profile" ? "night run"
-          : options.title === "Procedure" ? typed : options.title === "Command for the batch job" ? options.value : "TESTLIB/ORDERS",
+          : options.title === "Procedure" ? typed : options.title === "Command for the batch job" ? options.value : "TESTLIB/ORDERS";
+      },
     },
     TreeItem: class { constructor(readonly label: string) { } },
     ThemeIcon: class { constructor(readonly id: string) { } },
@@ -150,15 +162,19 @@ test("the extension runs a session over the connection of Code for IBM i", async
       getConfiguration: () => ({
         get: (key: string, fallback: unknown) => settings[key] ?? fallback,
         inspect: (key: string) => ({ workspaceValue: settings[key], globalValue: user_settings[key] }),
-        update: async (key: string, value: any) => {
-          settings[key] = value;
+        update: async (key: string, value: any, target: number) => {
+          (target === 1 ? user_settings : settings)[key] = value;
           setting_listeners.forEach(listener => listener({ affectsConfiguration: (name: string) => name === `i-debugger.${key}` }));
         },
       }),
       onDidChangeConfiguration: (listener: (event: any) => void) => { setting_listeners.push(listener); return disposable; },
     },
     extensions: { getExtension: () => ({ isActive: true, exports: { instance: { getConnection: () => connection } } }) },
-    commands: { executeCommand: async (name: string) => {
+    commands: { executeCommand: async (name: string, ...args: unknown[]) => {
+      if (/settings/i.test(name)) {
+        executed_commands.push([name, ...args]);
+        return;
+      }
       assert.equal(name, "workbench.action.debug.callStackDown");
       const item = (vscode.debug as any).activeStackItem;
       // Later than the command, as in VS Code
@@ -356,7 +372,7 @@ test("the extension runs a session over the connection of Code for IBM i", async
     throw new Error(`Timeout: ${JSON.stringify(messages)}`);
   };
 
-  adapter.handleMessage({ seq: 1, type: "request", command: "launch", arguments: { program: "TESTLIB/ORDERS" } });
+  adapter.handleMessage({ seq: 1, type: "request", command: "launch", arguments: { program: "TESTLIB/ORDERS", stopOnEntry: false } });
   const response = await wait(message => message.request_seq === 1);
   assert.ok(response.success, response.message);
   await wait(message => message.event === "initialized");
@@ -549,6 +565,64 @@ test("the extension runs a session over the connection of Code for IBM i", async
   user_settings.profiles = { "night run": { configuration: { request: "launch", program: "OTHER/PGM", jobQueue: "A/B" }, breakpoints: [] } };
   assert.deepEqual(providers[1].provideDebugConfigurations(), [started]);
   user_settings.profiles = undefined;
+
+  // Change its settings: the list comes again after each change, until it is closed
+  const edit = async (name: string | undefined, picks: string[], texts: Record<string, string> = {}) => {
+    const wanted = [...picks];
+    inputs = texts;
+    const lists: any[][] = [];
+    choose = items => {
+      lists.push(items);
+      const label = wanted.shift();
+      const item = items.find(entry => entry.label === label);
+      assert.ok(label === undefined || item, label);
+      return item;
+    };
+    await handlers.get("i-debugger.editProfile")!(name);
+    inputs = {};
+    assert.deepEqual(wanted, []);
+    return lists.map(items => Object.fromEntries(items.map(({ label, description }) => [label, description])));
+  };
+  const profile = (name = "night run") => (settings.profiles as any)[name];
+  const before_edit = profile();
+  settings.profiles = { first: before_edit, "night run": before_edit, last: { configuration: 1 } };
+  let lists = await edit("night run", ["Command", "Stop at the first statement", "Never"], { Command: "CALL PGM(TESTLIB/ORDERS) PARM('A')" });
+  assert.equal(lists[0].Command, "(CALL PGM(TESTLIB/ORDERS))");
+  assert.equal(lists[1].Command, "CALL PGM(TESTLIB/ORDERS) PARM('A')");
+  assert.equal(lists[2]["Only if no breakpoint is set"], "current");
+  assert.equal(lists[3]["Stop at the first statement"], "Never");
+  assert.equal(lists[3]["$(json) Open settings.json"], "Everything else: 2 breakpoints, 0 breaks on value change");
+  assert.deepEqual(profile(), { ...before_edit, configuration: { ...before_edit.configuration, command: "CALL PGM(TESTLIB/ORDERS) PARM('A')", stopOnEntry: false } });
+  assert.equal(before_edit.configuration.command, undefined);            // the settings of VS Code must not be changed in place
+  await handlers.get("i-debugger.startProfile")!("night run");
+  assert.deepEqual([last_started().command, last_started().stopOnEntry], ["CALL PGM(TESTLIB/ORDERS) PARM('A')", false]);
+  // Wrong or cancelled: nothing changes
+  const kept = settings.profiles;
+  await edit("night run", ["Program"], { Program: "ORDERS" });
+  assert.match(dialogs.at(-1)!, /LIBRARY\/OBJECT/);
+  await edit("night run", ["Name"], { Name: "last" });
+  assert.match(dialogs.at(-1)!, /already is a profile/);
+  await edit("nix", []);
+  assert.equal(settings.profiles, kept);
+  // Rename: it stays at its place in the list, and the next change is for the new name
+  lists = await edit(undefined, ["night run", "Name", "Job queue"], { Name: " day run ", "Job queue": "a/b" });
+  assert.equal(lists[2].Name, "day run");
+  assert.deepEqual(Object.keys(settings.profiles as object), ["first", "day run", "last"]);
+  assert.equal(profile("day run").configuration.jobQueue, "A/B");
+  assert.equal(storage.get("profile"), "day run");
+  // The breakpoints are in the settings
+  await edit("day run", ["$(json) Open settings.json"]);
+  assert.deepEqual(executed_commands, [["workbench.action.openWorkspaceSettingsFile", { revealSetting: { key: "i-debugger.profiles", edit: true } }]]);
+  // A profile of the user settings stays there
+  user_settings.profiles = { mine: { configuration: { request: "launch", program: "A/B" } } };
+  const workspace_profiles = settings.profiles;
+  await edit("mine", ["Program", "$(json) Open settings.json"], { Program: "A/C" });
+  assert.deepEqual(user_settings.profiles, { mine: { configuration: { request: "launch", program: "A/C" } } });
+  assert.equal(settings.profiles, workspace_profiles);
+  assert.equal(executed_commands[1][0], "workbench.action.openSettingsJson");
+  user_settings.profiles = undefined;
+  settings.profiles = { "night run": before_edit };
+  choose = () => { throw new Error("No list expected"); };
 
   // Delete it in the view, but only after a confirmation
   answer = undefined;

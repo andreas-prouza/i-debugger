@@ -3,6 +3,7 @@ import { execFileSync } from "node:child_process";
 import { readdirSync, readFileSync } from "node:fs";
 import * as path from "node:path";
 import { HOST_FILES, HOST_VERSION, host_checksum, host_check_command, host_state, host_state_sql, install_commands, is_not_authorized } from "../shared/hostProgram";
+import { change_setting, profile_settings, split_list } from "../shared/profileSettings";
 import { breakpoint_changes, merge_profiles, read_profiles, saved_configuration, start_watches, with_watches } from "../shared/profiles";
 import { check_condition, compare, condition_operands, debugger_condition, host_hit_condition, is_assignment, is_text, literal_value, parse_condition, parse_hit_condition, check_sql_quotes, is_own_check } from "../shared/condition";
 import { global_names } from "../shared/cSource";
@@ -14,7 +15,7 @@ import { copy_members, file_names, opm_names, opm_variables } from "../shared/op
 import { table_counters } from "../shared/cobolSource";
 import { ccsid_number, find_job_name, host_command, job_name, qualified_name } from "../shared/names";
 import { lost_debugging_sql, to_active_jobs } from "../shared/jobs";
-import { is_sql_path, SqlFile } from "../shared/sqlSource";
+import { is_embedded_sql, is_sql_path, SqlFile } from "../shared/sqlSource";
 import { SQL_FILE, SQL_VIEWS } from "./sqlViews";
 import { decode_field, encode_command, encode_field, parse_line } from "../shared/protocol";
 import { debug_source, debug_source_query, file_to_view, find_debug_view, is_full_match, is_same_source, is_precompiler_source, match_score, member_or_path, next_reference, source_reference, Segment, view_to_file, best_local_file, search_pattern } from "../shared/sourceMap";
@@ -919,4 +920,81 @@ test("SQL: a text that is cut off in the debug view doesn't hide the blocks afte
   const source = ["CREATE PROCEDURE P ( )", "BEGIN", "DECLARE A INTEGER;", "SET V =", "     'a long text", "INNER1 : BEGIN", "DECLARE A INTEGER;", "SET A = 1;", "END INNER1;", "SET B = 'x';", "END;"].join("\n");
   const variable = (block: string) => ({ label: "A", name: "A", block, path: `${block}.A`, kind: "number" as const, size: 0, type: 0 });
   assert.deepEqual(blocks_at(source, 8, [variable("SQLP_L2"), variable("INNER1")]), ["INNER1", "SQLP_L2"]);
+});
+
+test("the settings of a debug profile can be changed one by one", () => {
+  const find = (profile: Record<string, unknown>, label: string) => profile_settings(profile).find(setting => setting.label === label)!;
+  const change = (profile: Record<string, unknown>, label: string, text: string) => change_setting(profile, find(profile, label).path, find(profile, label).parse(text));
+  const configuration = { request: "launch", program: "MYLIB/ORDERS", command: "call pgm(mylib/orders) PARM('a')", own: 1 };
+  const batch = { configuration, breakpoints: [{ function: "ADD" }], watch: ["TAB(3,2)", "COUNT"] };
+
+  assert.deepEqual(profile_settings(batch).slice(0, 3).map(({ label, text, fallback }) => [label, text, fallback]), [["Program", "MYLIB/ORDERS", "none"],
+    ["Command", "call pgm(mylib/orders) PARM('a')", "CALL PGM(MYLIB/ORDERS)"], ["Job queue", "", "the setting i-debugger.jobQueue"]]);
+  assert.deepEqual(change(batch, "Command", " CALL PGM(MYLIB/ORDERS) PARM('B, C') "), { ...batch, configuration: { ...configuration, command: "CALL PGM(MYLIB/ORDERS) PARM('B, C')" } });
+  // Empty: the default. Nothing else is lost, also not what the extension doesn't know
+  assert.deepEqual(change(batch, "Command", " "), { ...batch, configuration: { request: "launch", program: "MYLIB/ORDERS", own: 1 } });
+  assert.equal(find(change(batch, "Command", ""), "Command").proposal, "CALL PGM(MYLIB/ORDERS)");
+  // The parameters stay for another program, and so does a command that calls something else
+  assert.deepEqual(change(batch, "Program", "mylib/orders2"), { ...batch, configuration: { ...configuration, program: "MYLIB/ORDERS2", command: "CALL PGM(MYLIB/ORDERS2) PARM('a')" } });
+  const starter = { configuration: { program: "MYLIB/ORDERS", command: "CALL PGM(MYLIB/START)" } };
+  assert.deepEqual(change(starter, "Program", "MYLIB/NEW"), { configuration: { program: "MYLIB/NEW", command: "CALL PGM(MYLIB/START)" } });
+  assert.deepEqual(change({ configuration: { program: "A/B" } }, "Program", "A/C"), { configuration: { program: "A/C" } });
+
+  // The same checks as at the start of a session. The place in the order stays
+  assert.throws(() => change(batch, "Program", "ORDERS"), /LIBRARY\/OBJECT/);
+  assert.throws(() => change(batch, "Program", ""), /Enter the program/);
+  assert.throws(() => change(batch, "Job queue", "A/B) X("), /not a valid name/);
+  assert.throws(() => change(batch, "CCSID", "65535"), /ccsid must be/);
+  assert.throws(() => change(batch, "Service programs to debug", "A/B, C"), /LIBRARY\/OBJECT/);
+  assert.equal((change(batch, "CCSID", " 1141 ").configuration as { ccsid: number }).ccsid, 1141);
+  assert.deepEqual((change(batch, "Service programs to debug", "a/b, A/B,c/d,").configuration as { servicePrograms: string[] }).servicePrograms, ["A/B", "C/D"]);
+  assert.deepEqual((change(batch, "Program", "${input:program}").configuration as { program: string }).program, "${input:program}");
+  assert.equal((change(batch, "Program", "${input:program}").configuration as { command: string }).command, "CALL PGM(${input:program}) PARM('a')");
+  assert.deepEqual((change(change(batch, "Program", "${input:program}"), "Program", "A/B").configuration as { command: string }).command, "CALL PGM(A/B) PARM('a')");
+  // Next to a variable, the other names are checked, too
+  assert.deepEqual((change(batch, "Additional programs", "a/c, ${input:x}").configuration as { additionalPrograms: string[] }).additionalPrograms, ["A/C", "${input:x}"]);
+  assert.throws(() => change(batch, "Additional programs", "C, ${input:x}"), /LIBRARY\/OBJECT/);
+  assert.equal(Object.keys(change(batch, "Program", "A/B").configuration as object)[1], "program");
+  assert.equal(find(batch, "Watched variables").text, "TAB(3,2), COUNT");
+  assert.deepEqual(change(batch, "Watched variables", "TAB(3, 2) , X").watch, ["TAB(3, 2)", "X"]);
+  assert.equal(change(batch, "Watched variables", "").watch, undefined);
+  assert.deepEqual(split_list("A(1,B(2,3)),C)),D"), ["A(1,B(2,3))", "C))", "D"]);
+
+  // A choice: "not set" is one of the values
+  const stops = find(batch, "Stop at the first statement");
+  assert.deepEqual([stops.text, stops.fallback, stops.choices!.map(({ value }) => value)], ["", "Only if no breakpoint is set", [undefined, true, false]]);
+  const never = change_setting(batch, stops.path, false);
+  assert.equal(find(never, "Stop at the first statement").text, "Never");
+  assert.deepEqual(change_setting(never, stops.path, undefined), batch);
+
+  // Attach: no command, but a job
+  const attached = { configuration: { request: "attach", program: "A/B", job: "${command:pickJob}" } };
+  const labels = (profile: Record<string, unknown>) => profile_settings(profile).map(({ label }) => label);
+  assert.ok(!labels(attached).includes("Command") && !labels(attached).includes("Threads"));
+  assert.deepEqual([find(attached, "Job").text, find(attached, "Job").fallback], ["", "ask at every start"]);
+  const fixed = change(attached, "Job", "123456/me/qpadev0001");
+  assert.equal(find(fixed, "Job").text, "123456/ME/QPADEV0001");
+  assert.throws(() => change(attached, "Job", "ME"), /NUMBER\/USER\/NAME/);
+  assert.deepEqual(change(fixed, "Job", ""), attached);
+
+  // Service entry point: true is the short form
+  const waiting = { configuration: { request: "attach", program: "A/B", serviceEntryPoint: true } };
+  assert.ok(!labels(waiting).includes("Job") && !labels(waiting).includes("Stop at the first statement"));
+  const with_user = change(waiting, "User profile", "anna");
+  assert.deepEqual(with_user.configuration, { request: "attach", program: "A/B", serviceEntryPoint: { user: "ANNA" } });
+  assert.deepEqual(change(with_user, "User profile", ""), waiting);
+  assert.throws(() => change(waiting, "Condition", "COUNT ="));
+  const service = change(waiting, "Service program", "A/SRV");
+  assert.match(find(service, "Procedure").fallback, /missing/);
+  assert.throws(() => change(service, "Procedure", ""), /needs the name of the procedure/);
+  const without_program = change(service, "Program", "");
+  assert.deepEqual(without_program.configuration, { request: "attach", serviceEntryPoint: { serviceProgram: "A/SRV" } });
+  assert.throws(() => change(without_program, "Service program", ""), /set the program first/);
+});
+
+test("SQL statements in RPG, COBOL and C", () => {
+  for (const line of ["  exec sql set :c = 1;", "Exec  Sql", "     C/EXEC SQL SET :CNT = 5", "     C/END-EXEC", "           END-EXEC.", "  EXEC SQL SELECT 7 INTO :n FROM T;"])
+    assert.ok(is_embedded_sql(line), line);
+  for (const line of ["", "count += 1;", "execsql = 1;", "sqlcode = exec;", "     C+ SELECT 7"])
+    assert.ok(!is_embedded_sql(line), line);
 });

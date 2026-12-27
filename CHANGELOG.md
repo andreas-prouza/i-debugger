@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.6.0]
+
+The host program on IBM i needs an update; the extension offers it.
+
+New:
+
+- Debug a program without its source: if no breakpoint is set in the program, it stops at its first statement and the source from IBM i is shown. Set your breakpoints there, as with `STRDBG`. This works for batch jobs, and after *Attach to Job* for the next call of the program. Before, the program just ran to its end
+- `"stopOnEntry"` in `launch.json`: `true` always stops at the first statement, `false` never
+- Embedded SQL in RPG, COBOL and C: a step runs the whole SQL statement. Before, you had to step 2 to 6 times, because the precompiler makes several statements of it. To see them, choose the listing with *Switch Debug View*; a step there still runs only one of them
+- *Edit Debug Profile*, the pencil in the *Profiles* view: change the name, program, command, job queue and the other settings of a debug profile. Before, this was only possible in `settings.json`
+
+Fixed:
+
+- RPG programs with a `MAIN(...)` procedure and several modules: a service entry point without `procedure` could wait for the wrong procedure, and `breakOnChange` without `procedure` did nothing. i-debugger now asks IBM i for the module where the program starts
+- The documentation named too little authority for the programs that you debug: `*USE` is not enough. IBM i needs `*CHANGE`, or `*USE` and the special authority `*SERVICE`
+
 ## [0.5.1]
 
 The host program on IBM i needs an update; the extension offers it.

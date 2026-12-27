@@ -2,6 +2,19 @@
 
 Questions about things that i-debugger can't change, and what helps.
 
+## Why does my program run to its end without stopping?
+
+- **It has no debug data.** The *Debug Console* then says "The program has no debug views". For an ILE program, `DSPPGM ... DETAIL(*MODULE)` with option 5 at a module shows it, too. **What helps:** compile the program with `DBGVIEW(*SOURCE)`, and an OPM program with `OPTION(*SRCDBG)`.
+- **The first stop is switched off.** Without a breakpoint, a program stops at its first statement, but not with `"stopOnEntry": false`. **What helps:** remove it from `launch.json`, or set it with *Edit Debug Profile*.
+- **The breakpoint is at a place that isn't reached.** A gray breakpoint isn't set at all; hold the mouse over it to see why. **What helps:** start with `"stopOnEntry": true` and step from there.
+- **The breakpoint is in another program.** i-debugger finds bound service programs and programs that are called with a fixed name, but not one whose name is in a variable. **What helps:** add it to `additionalPrograms`, or a service program to `servicePrograms`.
+
+## Why do I see an error instead of the source?
+
+IBM i doesn't store the source in a program with `DBGVIEW(*SOURCE)`, only where it was. If the source was deleted, moved or renamed after that, or if you have no authority to it, IBM i can't show it (CPF9598).
+
+**What helps:** choose the listing with *Switch Debug View*. It is stored in the program itself, but only exists with `DBGVIEW(*LIST)` or `DBGVIEW(*ALL)`. Otherwise, get authority to the source, or compile the program again.
+
 ## Why does a job with a watch suddenly run on without stopping?
 
 IBM i has ended its debugging. This can happen to a job with a watch (*Break on Value Change*) if another debug session with the same program starts or ends. It then doesn't stop at breakpoints any more, either. The job log has CPF1965, "This job is no longer being debugged".

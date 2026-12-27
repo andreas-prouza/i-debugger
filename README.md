@@ -2,13 +2,13 @@
 
 Debugger for IBM i in VS Code. It debugs batch jobs (`SBMJOB`) and jobs that are already active, for example a 5250 session (`STRSRVJOB`).
 
-It has breakpoints with conditions, log points, watches that stop when a variable changes, stepping, variables, the call stack, threads, service entry points and debug profiles.
+It has breakpoints with conditions, log points, watches that stop when a variable changes, stepping, variables, the call stack, threads, service entry points and debug profiles. You don't need the source on your computer: it is shown from IBM i.
 
 It uses the SSH connection of [Code for IBM i](https://marketplace.visualstudio.com/items?itemName=HalcyonTechLtd.code-for-ibmi). The IBM i Debug Service, its certificates and its ports are not needed.
 
 ![A program stopped at a breakpoint, with its variables, watched values and the call stack](images/screenshots/debug.png)
 
-> **Status: preview.** Tried on IBM i 7.5 with ILE programs in RPG, CL, COBOL, C and C++, also with embedded SQL in RPG, with SQL procedures, functions and triggers, and with OPM programs in RPG III, CL and COBOL. Not tried yet: other releases. Use it on a development system, not in production. Please report what doesn't work as an [issue](https://github.com/andreas-prouza/i-debugger/issues).
+> **Status: preview.** Tried on IBM i 7.5 with ILE programs in RPG, CL, COBOL, C and C++, with embedded SQL in RPG, COBOL and C, with SQL procedures, functions and triggers, and with OPM programs in RPG III, CL and COBOL. Not tried yet: other releases. Use it on a development system, not in production. Please report what doesn't work as an [issue](https://github.com/andreas-prouza/i-debugger/issues).
 
 ## Set up
 
@@ -19,7 +19,8 @@ You need:
 - Code for IBM i 3 or later
 - the ILE C compiler (5770WDS) and QSYSINC (5770SS1 option 13), only to install the program `IDBG`
 - authority to create the library `IDEBUGGER`, or an own library for this program
-- `*USE` authority to the commands `STRSRVJOB`, `STRDBG` and `ENDSRVJOB`. IBM i can be set up so that only some users have it. No special authority like `*ALLOBJ` is needed
+- `*USE` authority to the commands `STRSRVJOB`, `STRDBG` and `ENDSRVJOB`. IBM i can be set up so that only some users have it
+- `*CHANGE` authority to the programs that you debug, or `*USE` authority and the special authority `*SERVICE`. You have it for your own programs, but maybe not for those that somebody else has built. `*ALLOBJ` is not needed
 - to debug the job of another user: `*USE` authority to that user profile. Your own jobs don't need it
 - programs compiled with `DBGVIEW(*SOURCE)`, or `DBGVIEW(*ALL)` to have [several debug views](#debug-views)
 
@@ -27,11 +28,13 @@ You need:
 
 The i-debugger icon in the activity bar opens a view with your [debug profiles](#debug-profiles) and the [last sessions](#history). The title bar of the profiles has buttons for the commands below.
 
-![The view with three debug profiles and the history of the last sessions, with buttons to start and delete them](images/screenshots/profiles.png)
+![The view with three debug profiles and the history of the last sessions, with buttons to start, edit and delete them](images/screenshots/profiles.png)
 
 **Batch:** run the command *i-debugger: Debug Program in Batch*. Enter the program and the command that starts it.
 
-**5250 session:** run *i-debugger: Attach to Job*, enter the program and choose the session from the list. You can filter the list by device, user or program. Then set a breakpoint and call the program in the session. The list shows the 5250 sessions and batch jobs of all users, without the jobs of IBM i itself. For any other job, choose *Enter the job name...*; `DSPJOB` shows the name.
+**A program without a local source**, for example one that somebody else has built: start it in the same way, you only need its name. If no breakpoint is set in it, the program stops at its first statement, and the source from IBM i is shown. Set your breakpoints there and choose *Continue*. The program needs debug data, for example from `DBGVIEW(*SOURCE)`, and IBM i must still have the source, unless the program has a listing view.
+
+**5250 session:** run *i-debugger: Attach to Job*, enter the program and choose the session from the list. You can filter the list by device, user or program. Then call the program in the session. Without a breakpoint, it stops at its first statement. The list shows the 5250 sessions and batch jobs of all users, without the jobs of IBM i itself. For any other job, choose *Enter the job name...*; `DSPJOB` shows the name.
 
 **Web service, or a job that starts by itself:** run *i-debugger: Wait for a Program Call (Service Entry Point)*, enter the program and the user profile of the job. The first job that calls the program stops at its first statement. See [Service entry points](#service-entry-points).
 
@@ -72,6 +75,7 @@ Or use `launch.json`:
 - `${command:pickJob}` shows the list of jobs at every start. A fixed name like `123456/MYUSER/QPADEV0001` works too.
 - Set breakpoints in the source member, in the IFS file or in a local copy of the source. The debugger finds the debug view by path, then by module name.
 - If the program stops in a source without breakpoints, the debugger looks for the file in the open folders: an IFS file by its name, a member by its name and source file (`qrpglesrc/orders.rpgle`). Folders that start with a dot are skipped. If no file or several files match equally well, it shows the source of IBM i.
+- If no breakpoint is set in the program, it stops once at its first statement. `"stopOnEntry": false` in `launch.json`, or *Edit Debug Profile* for a profile, switches this off, and with `true` it also stops there if there are breakpoints. Log points, function breakpoints and `breakOnChange` count as breakpoints, but not those in sources of other programs. A [service entry point](#service-entry-points) always stops at the first statement.
 - The local file must be the version that was compiled, otherwise the lines don't match.
 - The *Variables* view shows the variables of the procedure and the global ones. Double-click a value to change it. Data structures and arrays can be expanded, also in *Watch* and in the *Debug Console*.
 - `DIM` and `OCCURS` both are arrays: `MODS(3)` is the third occurrence of a data structure, and `MNUM(3)` its field. `MNUM` without an index is the field of the current occurrence. If the field is an array, too, enter both indexes: `MTAB(3,2)`. The *Variables* view also shows which occurrence is the current one, and which elements of `DIM(*AUTO)`, `DIM(*VAR)` and `OCCURS ... DEPENDING ON` are not used.
@@ -161,7 +165,7 @@ RPG III, old CL and old COBOL programs can be debugged if they were compiled wit
 
 ### SQL
 
-**Embedded SQL in RPG:** compile with `CRTSQLRPGI ... DBGVIEW(*SOURCE)`. A `SQLTYPE(CLOB:n)` variable is a data structure with the fields `_LEN` and `_DATA`.
+**Embedded SQL in RPG:** compile with `CRTSQLRPGI ... DBGVIEW(*SOURCE)`. A step runs the whole SQL statement. To step through the RPG code that the precompiler has made of it, choose the listing with *Switch Debug View*. The same is true for COBOL and C. A `SQLTYPE(CLOB:n)` variable is a data structure with the fields `_LEN` and `_DATA`.
 
 **SQL procedures, functions and triggers:** create them with `SET OPTION DBGVIEW = *SOURCE`, and debug the program or service program that IBM i creates.
 
@@ -188,7 +192,7 @@ Programs that start threads need a job that allows them. For a batch job, add `"
 | `serviceEntryPoint` | |
 |---|---|
 | `user` | Only jobs of this user profile. Default: the user of the connection |
-| `procedure` | Default: the main procedure of the program. If i-debugger can't tell which one it is, it shows the names to choose from |
+| `procedure` | Default: the main procedure of the program. If i-debugger can't tell which one it is, for example in some RPG programs with `MAIN(...)`, it shows the names to choose from |
 | `serviceProgram` | Wait for a procedure of this service program. `procedure` is needed then |
 | `condition` | Comparisons, joined with `AND`, `OR` and parentheses: `COUNT = 5 AND NOT (NAME = 'ABC' OR NAME = 'XYZ')`. The operators are `=`, `<>`, `<`, `>`, `<=`, `>=`. A value in quotes is compared as text |
 
@@ -202,13 +206,16 @@ A profile saves how a session is started (program, command, service programs, ..
 
 1. Start a debug session as usual, set breakpoints and add variables to *Watch*.
 2. Run *i-debugger: Save Debug Profile*, also after the session has ended.
-3. Start it again in the i-debugger view, with *i-debugger: Start Debug Profile*, or choose it in the view *Run and Debug* under *IBM i (i-debugger)*.
+3. Change it with the pencil in the i-debugger view, or with *i-debugger: Edit Debug Profile*.
+4. Start it again in the i-debugger view, with *i-debugger: Start Debug Profile*, or choose it in the view *Run and Debug* under *IBM i (i-debugger)*.
 
+- *Edit Debug Profile* lists the settings with their values, for example the program, its command, the job queue and the watched variables. Choose one to change it; it is saved at once. An empty value stands for the default. If you change the program, its call in the command changes, too. A session that is already running keeps its settings.
+- To change the breakpoints, start the profile, change them, and save it again with the same name. Or choose *Open settings.json* in the list, also for `breakOnChange`.
 - Starting a profile sets its breakpoints and removes those of other profiles. Breakpoints that are in no profile stay.
 - VS Code doesn't let extensions fill the *Watch* view. The variables of a profile are shown in the *Variables* view under *Watched*.
 - A variable in *Watch* is saved after the program has stopped at least once.
 - If you were attached to a job, the profile asks for the job when it starts.
-- The profiles are in the setting `i-debugger.profiles` of the workspace. You can edit them there and share them. If your user settings have a profile with the same name, the one of the workspace is used.
+- The profiles are in the setting `i-debugger.profiles` of the workspace. You can also edit them there and share them. If your user settings have a profile with the same name, the one of the workspace is used.
 
 ### History
 

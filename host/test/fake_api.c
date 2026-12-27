@@ -69,7 +69,8 @@ static int is_opm_cl(void) { return is_opm() && !strcmp(getenv("FAKE_OPM"), "CL"
 static int is_call(int s) { return getenv("FAKE_CALLS") && strchr(getenv("FAKE_CALLS"), '0' + s); }
 /* FAKE_SLEEP: after TAXES has ended, its watch notices nothing until the debugger stops there, as in OPM RPG */
 static int is_asleep;
-#define SOURCE_LINE(i) (is_opm_cl() ? OPM_CL_SOURCE[i] : is_opm() ? OPM_SOURCE[i] : getenv("FAKE_SQL_SOURCE") ? SQL_SOURCE[i] : getenv("FAKE_C") ? C_SOURCE[i] : SOURCE[i])
+/* FAKE_EMBEDDED: SQL in RPG. Line 7 is an SQL statement, with FAKE_SAME_LINE it has two statements */
+#define SOURCE_LINE(i) (getenv("FAKE_EMBEDDED") && (i) == 6 ? "Exec SQL set :name = 'A';" : is_opm_cl() ? OPM_CL_SOURCE[i] : is_opm() ? OPM_SOURCE[i] : getenv("FAKE_SQL_SOURCE") ? SQL_SOURCE[i] : getenv("FAKE_C") ? C_SOURCE[i] : SOURCE[i])
 #define LINES 16
 #define PART_LINES 12
 #define STATEMENTS 8
@@ -490,6 +491,12 @@ void QBNLPGMI(char *space, char *fmt, char *pgm, void *e) {
   put_int_at(user_space, 124, 200); put_int_at(user_space, 132, 0); put_int_at(user_space, 136, 56);
   bound_entry("QRNXIE", "QSYS"); if (getenv("FAKE_BOUND")) { bound_entry("QRNXIE", "*LIBL"); bound_entry("GONE", "*LIBL"); bound_entry("TAXES", "*LIBL"); }
 }
+/* FAKE_ENTRY_MODULE: the main procedure is in another module, which has no debug data. NONE: no authority to the program */
+void QCLRPGMI(char *info, int *size, char *fmt, char *pgm, void *e) {
+  const char *module = getenv("FAKE_ENTRY_MODULE"); fprintf(stderr, "PROGRAM: %.20s\n", pgm);
+  if (memcmp(fmt, "PGMI0100", 8) || *size < 536 || !is_program(pgm) || (module && !strcmp(module, "NONE"))) { fail(e, "CPF9802"); return; }
+  memset(info, 0, 536); put_int_at(info, 0, 536); put_int_at(info, 4, 536); pad(info + 348, module ? module : "ORDERS", 10);
+}
 void QBNLSPGM(char *space, char *fmt, char *pgm, void *e) {
   (void) space; fprintf(stderr, "LIST: %.20s\n", pgm);
   if (memcmp(fmt, "SPGL0200", 8) || memcmp(pgm, "TAXES     TESTLIB   ", 20)) { fail(e, "CPF3C21"); return; }
@@ -563,7 +570,7 @@ void QteRetrieveModuleViews(void *b, int *size, char *fmt, char *pgm, char *type
   }
   if (VIEWS == 2) { view_entry(b, 1, pgm, "*LISTING", "LISTING VIEW", 3); return; }
   /* FAKE_LISTING_FIRST: as RPG on a real system */
-  view_entry(b, getenv("FAKE_LISTING_FIRST") ? 2 : 1, pgm, "*TEXT", getenv("FAKE_SQL") ? "SQL Object Processor Root View" : "SOURCE FILE", 2);
+  view_entry(b, getenv("FAKE_LISTING_FIRST") ? 2 : 1, pgm, "*TEXT", getenv("FAKE_SQL") ? "SQL Object Processor Root View" : getenv("FAKE_EMBEDDED") ? "SQL Root Source View" : "SOURCE FILE", 2);
   view_entry(b, getenv("FAKE_LISTING_FIRST") ? 1 : 2, pgm, "*LISTING", "LISTING VIEW", 3);
   if (VIEWS > 3) view_entry(b, 3, pgm, "*TEXT", "MAIN/PART", 4);
 }

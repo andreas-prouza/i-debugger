@@ -3,7 +3,7 @@
   "displayName": "i-debugger: Debugger for IBM i",
   "description": "Debug batch and interactive jobs on IBM i over your SSH connection",
   "publisher": "andreas-prouza",
-  "version": "0.5.1",
+  "version": "0.6.0",
   "preview": true,
   "icon": "images/i-debugger-logo.png",
   "keywords": [
@@ -79,6 +79,12 @@
         "title": "Save Debug Profile",
         "category": "i-debugger",
         "icon": "$(save)"
+      },
+      {
+        "command": "i-debugger.editProfile",
+        "title": "Edit Debug Profile",
+        "category": "i-debugger",
+        "icon": "$(edit)"
       },
       {
         "command": "i-debugger.deleteProfile",
@@ -238,9 +244,14 @@
           "group": "inline@1"
         },
         {
-          "command": "i-debugger.deleteProfile",
+          "command": "i-debugger.editProfile",
           "when": "view == i-debugger.profiles && viewItem == profile",
           "group": "inline@2"
+        },
+        {
+          "command": "i-debugger.deleteProfile",
+          "when": "view == i-debugger.profiles && viewItem == profile",
+          "group": "inline@3"
         },
         {
           "command": "i-debugger.startHistory",
@@ -278,7 +289,7 @@
           "type": "object",
           "default": {},
           "scope": "resource",
-          "markdownDescription": "Debug profiles: how a session is started, with its breakpoints and watched variables. The command *i-debugger: Save Debug Profile* writes them.",
+          "markdownDescription": "Debug profiles: how a session is started, with its breakpoints and watched variables. The command *i-debugger: Save Debug Profile* writes them, and *i-debugger: Edit Debug Profile* changes their settings.",
           "additionalProperties": {
             "type": "object",
             "required": [
@@ -514,6 +525,10 @@
                   1141
                 ]
               },
+              "stopOnEntry": {
+                "type": "boolean",
+                "description": "Stop at the first statement of the program. Its source is shown there, also if there is no local file. Default: only if no breakpoint is set in the program."
+              },
               "debugView": {
                 "type": "string",
                 "description": "Debug view that is shown first: source, listing, or a part of its description, for example copy. Default: source. Switch Debug View changes it for one module.",
@@ -609,6 +624,10 @@
                 "examples": [
                   1141
                 ]
+              },
+              "stopOnEntry": {
+                "type": "boolean",
+                "description": "Stop at the first statement of the program. Its source is shown there, also if there is no local file. Default: only if no breakpoint is set in the program. A service entry point always stops there."
               },
               "debugView": {
                 "type": "string",

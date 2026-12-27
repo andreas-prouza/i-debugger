@@ -2,6 +2,7 @@ import * as vscode from "vscode";
 import { DapMessage, DebugSession } from "./extension/DebugSession";
 import { History } from "./extension/history";
 import { browser_object, get_current_user, IBMiEnvironment, list_active_jobs } from "./extension/IBMi";
+import { edit_profile } from "./extension/editProfile";
 import { ensure_host } from "./extension/installHost";
 import { move_breakpoints } from "./extension/moveBreakpoints";
 import { pick_job } from "./extension/pickJob";
@@ -194,6 +195,7 @@ export function activate(context: vscode.ExtensionContext): void {
     vscode.commands.registerCommand("i-debugger.waitForCall", async (node: unknown) => start(await wait_for_call(node))),
     vscode.commands.registerCommand("i-debugger.startProfile", async (element: unknown) => start(await start_profile(selected_name(element)))),
     vscode.commands.registerCommand("i-debugger.saveProfile", () => save_profile(context, last_configuration, last_session)),
+    vscode.commands.registerCommand("i-debugger.editProfile", (element: unknown) => edit_profile(context, selected_name(element))),
     vscode.commands.registerCommand("i-debugger.deleteProfile", (element: unknown) => delete_profile(selected_name(element))),
     vscode.commands.registerCommand("i-debugger.startHistory", async (element: unknown) => start(await history.start(DEBUG_TYPE, element))),
     vscode.commands.registerCommand("i-debugger.saveHistory", (element: unknown) => history.save_profile(element)),

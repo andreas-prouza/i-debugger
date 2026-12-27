@@ -40,12 +40,42 @@ typedef struct {
 
 static procedure_t g_procedures[MAX_PROCEDURES];
 
+/* Is it a view of the program that is debugged, not of an additional one? */
+static int is_main_view(const view_t *view)
+{
+  return strcmp(view->type, "*PGM") == 0 && (g_main_pgm[0] == '\0' || strcmp(view->pgm, g_main_pgm) == 0);
+}
+
+/* The module where the program starts. Empty: IBM i doesn't tell it, for example for an OPM program */
+static void find_entry_module(char *module)
+{
+  char         info[536];
+  char         qualified[20];
+  int          size = (int) sizeof(info);
+  int          i;
+  error_code_t ec;
+
+  module[0] = '\0';
+  load_views();
+  for (i = 0; i < g_view_count && !is_main_view(&g_views[i]); i++)
+    ;
+  if (i == g_view_count || g_views[i].module[0] == '\0')
+    return;
+  to_api(qualified, g_views[i].pgm, 10);
+  to_api(qualified + 10, g_views[i].lib, 10);
+  memset(info, 0, sizeof(info));
+  init_error(&ec);
+  QCLRPGMI(info, &size, "PGMI0100", qualified, &ec);
+  if (ec.available == 0 && get_int(info) >= 358)
+    from_api(module, info + 348, 10);
+}
+
 /*
  * Find the procedures of all programs, or only one name, each with its first statement. The view is the one a stop
  * there has. If no view has the lines of its copybook, their line belongs to another procedure. Then it is the
- * statement view, which is always right.
+ * statement view, which is always right. With a module: only those of this module of the program itself.
  */
-static int find_procedures(const char *name)
+static int find_procedures(const char *name, const char *module)
 {
   int          found = 0;
   int          count;
@@ -64,6 +94,8 @@ static int find_procedures(const char *name)
     int    view;
     view_t wanted = g_views[i];             /* a handler can add views and move the list */
     if (strcmp(g_views[i].view_type, "*TEXT") != 0 && strcmp(g_views[i].view_type, "*LISTING") != 0)
+      continue;
+    if (module[0] != '\0' && (!is_main_view(&g_views[i]) || strcmp(g_views[i].module, module) != 0))
       continue;
     if (register_view(i, &ec) != 0 || (statement = statement_view(i, &ec)) < 0 || load_statements(statement, &ec) != 0)
       continue;
@@ -97,29 +129,52 @@ static int find_procedures(const char *name)
   return found;
 }
 
+/* Is it a procedure of the program itself? If that has no debug data (not is_known), those of all others count */
+static int is_of_main(int i, int is_known)
+{
+  return !is_known || is_main_view(&g_views[g_procedures[i].view]);
+}
+
 /*
  * ENTRY procedure: view and line of its first statement, its name and the type of the view. Several modules can have
  * a local procedure of this name, so each one is a data line. The answer has the first one.
- * Without a name: the main procedure. In RPG, CL and COBOL it usually has the name of the module,
- * in C it is main. RPG allows any name, and no API tells it: then the client has to choose.
+ * Without a name: the main procedure. IBM i only tells its module. In RPG, CL and COBOL it usually has the name of
+ * the module, in C it is main. RPG allows any name with MAIN: then the client has to choose.
+ * The name * stands for all procedures that can be the main one, one data line for each. If the module of the main
+ * procedure has no debug data, these are all procedures of the program.
  */
 static void cmd_entry(int id, char f[][MAX_FIELD])
 {
-  int    found = find_procedures(f[2]);
-  int    chosen = found > 0 && (found == 1 || f[2][0] != '\0') ? 0 : -1;
+  int    is_all = strcmp(f[2], "*") == 0;
+  int    is_name = f[2][0] != '\0' && !is_all;
+  int    found = 0;
+  int    chosen;
   int    is_known = 0;
+  int    is_missing = 0;          /* the module of the main procedure has no debug data */
   int    rank;
   int    i;
+  char   module[11];
   char   text[600];
   line_t line;
 
+  module[0] = '\0';
+  if (!is_name)
+    find_entry_module(module);
+  if (module[0] != '\0')
+    found = find_procedures("", module);
+  if (found == 0) {
+    is_missing = module[0] != '\0';
+    found = find_procedures(is_name ? f[2] : "", "");
+  }
+  chosen = found > 0 && (found == 1 || is_name) ? 0 : -1;
   /* Not the main procedure of an additional program, unless the program itself has no debug data */
   for (i = 0; i < found; i++)
-    is_known |= strcmp(g_views[g_procedures[i].view].pgm, g_main_pgm) == 0;
-  for (rank = 0; rank < 4 && chosen < 0; rank++) {
+    is_known |= is_main_view(&g_views[g_procedures[i].view]);
+  /* The names only help if the main procedure can be one of these */
+  for (rank = 0; rank < 4 && chosen < 0 && !(is_missing && is_known); rank++) {
     int count = 0;
-    for (i = 0; i < found; i++) {
-      if (g_procedures[i].rank == rank && (!is_known || strcmp(g_views[g_procedures[i].view].pgm, g_main_pgm) == 0)) {
+    for (i = 0; i < found && !is_all; i++) {
+      if (g_procedures[i].rank == rank && is_of_main(i, is_known)) {
         chosen = i;
         count++;
       }
@@ -129,8 +184,11 @@ static void cmd_entry(int id, char f[][MAX_FIELD])
       break;
     }
   }
+  for (i = 0; i < found && is_all && chosen < 0; i++)
+    if (is_of_main(i, is_known))
+      chosen = i;
   if (found == 0) {
-    send_error(id, "", f[2][0] != '\0' ? "This procedure was not found, or it has no debug data" : "The program has no debug data");
+    send_error(id, "", is_name ? "This procedure was not found, or it has no debug data" : "The program has no debug data");
     return;
   }
   if (chosen < 0) {
@@ -143,6 +201,8 @@ static void cmd_entry(int id, char f[][MAX_FIELD])
     return;
   }
   for (i = 0; i < found && f[2][0] != '\0'; i++) {
+    if (is_all && !is_of_main(i, is_known))
+      continue;
     begin(&line, "D", id);
     put_int(&line, g_procedures[i].view);
     put_int(&line, g_procedures[i].line);

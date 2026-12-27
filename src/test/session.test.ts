@@ -153,7 +153,7 @@ afterEach(() => { client?.processes.forEach(entry => entry.kill()); });
 async function launch(options: ConstructorParameters<typeof Client>[0] = {}, args: object = {}): Promise<Client> {
   client = new Client(options);
   await client.request("initialize");
-  await client.request("launch", { program: "testlib/orders", ...args });
+  await client.request("launch", { program: "testlib/orders", stopOnEntry: false, ...args });
   await client.event("initialized");
   return client;
 }
@@ -277,7 +277,7 @@ test("an error in the program stops the debugger", async () => {
 test("attach: breakpoint while the program runs, pause, detach without ending the job", async () => {
   client = new Client();
   await client.request("initialize");
-  await client.request("attach", { program: "TESTLIB/ORDERS", job: "123456/ME/LOOP" });
+  await client.request("attach", { program: "TESTLIB/ORDERS", job: "123456/ME/LOOP", stopOnEntry: false });
   await client.event("initialized");
   await client.request("configurationDone");
 
@@ -470,7 +470,7 @@ test("step out of a recursive procedure stops in the right call", async () => {
 test("a breakpoint ends a step out, and stays", async () => {
   client = new Client();
   await client.request("initialize");
-  await client.request("attach", { program: "TESTLIB/ORDERS", job: "123456/ME/LOOP" });
+  await client.request("attach", { program: "TESTLIB/ORDERS", job: "123456/ME/LOOP", stopOnEntry: false });
   await client.event("initialized");
   await client.request("configurationDone");
   await client.until_stopped("setBreakpoints", { source: { path: MEMBER }, breakpoints: [{ line: 13 }] });
@@ -549,7 +549,7 @@ test("lines are complete and not repeated when a handler interrupts the output",
 test("step out stops at a breakpoint whose condition isn't met, and the condition stays", async () => {
   client = new Client();
   await client.request("initialize");
-  await client.request("attach", { program: "TESTLIB/ORDERS", job: "123456/ME/LOOP" });
+  await client.request("attach", { program: "TESTLIB/ORDERS", job: "123456/ME/LOOP", stopOnEntry: false });
   await client.event("initialized");
   await client.request("configurationDone");
   await client.until_stopped("setBreakpoints", { source: { path: MEMBER }, breakpoints: [{ line: 8, condition: "count = 77" }, { line: 13 }] });
@@ -967,7 +967,7 @@ const set_text_breakpoints = (...lines: number[]) =>
 async function attach_with_watch(kind: string, env: NodeJS.ProcessEnv = {}): Promise<void> {
   client = new Client({ env: { FAKE_C: "1", FAKE_LAST: kind, ...env } });
   await client.request("initialize");
-  await client.request("attach", { program: "TESTLIB/ORDERS", job: "123456/ME/LOOP" });
+  await client.request("attach", { program: "TESTLIB/ORDERS", job: "123456/ME/LOOP", stopOnEntry: false });
   await client.event("initialized");
   await client.request("configurationDone");
   await client.until_stopped("setBreakpoints", { source: { sourceReference: TEXT }, breakpoints: [{ line: 6 }] });
@@ -1929,6 +1929,46 @@ test("SQL: a breakpoint in the called procedure interrupts a step", async () => 
   await client.request("disconnect");
 });
 
+/** Steps over the lines 6 and 7 of an RPG program. Line 7 has two statements. Returns the commands and the lines */
+async function step_in_rpg(env: NodeJS.ProcessEnv, options: { view?: RegExp, texts?: Record<string, string>, count?: number } = {}): Promise<{ steps: string[], lines: number[], sources: number }> {
+  await launch({ env: { FAKE_SAME_LINE: "1", ...env }, texts: options.texts });
+  await client.request("setBreakpoints", options.texts ? { source: { path: MEMBER }, breakpoints: [{ line: 4 }] } : { source: { path: "/none.rpgle" }, breakpoints: [] });
+  if (!options.texts)
+    await client.request("setFunctionBreakpoints", { breakpoints: [{ name: "ORDERS" }] });
+  await client.until_stopped("configurationDone");
+  if (options.view)
+    await client.request("selectDebugView", (await client.request("debugViews")).views.find(({ description }: any) => options.view!.test(description)));
+  const lines = [(await client.top_frame()).line];
+  for (let i = 0; i < (options.count ?? 2); i++) {
+    assert.equal((await client.until_stopped("next", { threadId: 1 })).body.reason, "step");
+    lines.push((await client.top_frame()).line);
+  }
+  await client.request("disconnect");
+  const sent = (name: string) => client.commands.filter(command => command.startsWith(name)).map(command => command.replace(/\t\w{16}/, ""));
+  return { steps: sent("STEP"), lines, sources: sent("SOURCE").length };
+}
+
+test("embedded SQL: a step runs the whole SQL statement, but only there", async () => {
+  assert.deepEqual(await step_in_rpg({ FAKE_EMBEDDED: "1" }), { steps: ["STEP\tOVER", "STEP\tOVER\tLINE"], lines: [6, 7, 10], sources: 1 });
+  // Several RPG statements in a line, and a program without SQL: its source isn't read
+  assert.deepEqual(await step_in_rpg({}, { count: 3 }), { steps: ["STEP\tOVER", "STEP\tOVER", "STEP\tOVER"], lines: [6, 7, 7, 10], sources: 0 });
+  // In the listing, the statements of the precompiler can be seen
+  const listing = await step_in_rpg({ FAKE_EMBEDDED: "1" }, { view: /LISTING/, count: 3 });
+  assert.deepEqual([listing.steps, listing.sources], [["STEP\tOVER", "STEP\tOVER", "STEP\tOVER"], 0]);
+});
+
+test("embedded SQL: the text of a local file is enough", async () => {
+  // Line 7 of the view is line 5 there, because of the copybook
+  const text = (line: string) => ({ [MEMBER]: ["", "", "", "count = 1;", line, "", ""].join("\r\n") });
+  const local = await step_in_rpg({ FAKE_EMBEDDED: "1" }, { texts: text("exec sql set :name = 'A';") });
+  assert.deepEqual(local, { steps: ["STEP\tOVER", "STEP\tOVER\tLINE"], lines: [4, 5, 8], sources: 0 });
+  const other = await step_in_rpg({ FAKE_EMBEDDED: "1" }, { texts: text("name = 'A';") });
+  assert.deepEqual(other.steps, ["STEP\tOVER", "STEP\tOVER"]);
+  // It can't be read: the source of IBM i counts
+  const missing = await step_in_rpg({ FAKE_EMBEDDED: "1" }, { texts: {} });
+  assert.deepEqual([missing.steps, missing.sources], [["STEP\tOVER", "STEP\tOVER\tLINE"], 1]);
+});
+
 test("SQL: a line that is only THEN is no step", async () => {
   const { line, steps, stops } = await step_in_sql({ FAKE_SQL_SOURCE: "THEN" });
   await client.until_stopped("next", { threadId: 1 });
@@ -2783,7 +2823,7 @@ test("IBM i has ended the debugging of a job with a watch", async () => {
   let has_watch = false;
   client = new Client({ is_lost: async (job, seconds) => { assert.ok(has_watch); checks.push([job, seconds]); return checks.length === 3; } });
   await client.request("initialize");
-  await client.request("attach", { program: "TESTLIB/ORDERS", job: "123456/ME/LOOP" });
+  await client.request("attach", { program: "TESTLIB/ORDERS", job: "123456/ME/LOOP", stopOnEntry: false });
   await client.event("initialized");
   await client.request("configurationDone");
   assert.equal((await client.until_stopped("pause")).body.reason, "pause");
@@ -4185,5 +4225,167 @@ test("change the CCSID during a session", async () => {
   await assert.rejects(change("x"), /ccsid must be a number/);
   assert.equal(client.changed_ccsid, 1208);
   assert.equal(client.messages.filter(({ event, body }) => event === "invalidated" && body.areas[0] === "variables").length, 2);
+  await client.request("disconnect");
+});
+
+// ---- Stop at the first statement ----
+
+async function start(args: object, env: NodeJS.ProcessEnv = {}, breakpoints: object[] = [], source: object = { path: MEMBER }): Promise<void> {
+  client = new Client({ env });
+  await client.request("initialize");
+  await client.request("job" in args ? "attach" : "launch", { program: "TESTLIB/ORDERS", ...args });
+  await client.event("initialized");
+  if (breakpoints.length > 0)
+    await client.request("setBreakpoints", { source, breakpoints });
+}
+const stop_events = () => client.messages.filter(({ event }) => event === "stopped").length;
+const entry_commands = () => client.commands.filter(text => /^ENTRY\b/.test(text));
+const LOOP = { job: "123456/ME/LOOP" };
+
+for (const [name, env] of [["RPG", {}], ["C", { FAKE_C: "1", FAKE_MAIN: "main" }], ["OPM", { FAKE_OPM: "1" }], ["CL", { FAKE_OPM: "CL" }],
+  ["SQL", { FAKE_C: "1", FAKE_SQL: "1", FAKE_SQL_SOURCE: "1", FAKE_MAIN: "main" }], ["listing", { FAKE_OPM: "LISTING" }]] as [string, NodeJS.ProcessEnv][])
+  test(`${name}: without a breakpoint, the program stops at its first statement and shows the source of IBM i`, async () => {
+    await start({}, env);
+    assert.equal((await client.until_stopped("configurationDone")).body.reason, "entry");
+    assert.equal(messages_like(/^No breakpoint is set, so the program stops at its first statement\. /), 1);
+    const { line, source } = await client.top_frame();
+    assert.equal(line, name === "listing" ? 7 : 6);
+    assert.ok(source.sourceReference > 0);
+    const text = (await client.request("source", { source, sourceReference: source.sourceReference })).content.split("\n");
+    assert.ok(text.length > 10);
+    // Now breakpoints can be set there
+    const { breakpoints } = await client.request("setBreakpoints", { source, breakpoints: [{ line: 11 }] });
+    assert.equal(breakpoints[0].verified, true);
+    assert.equal((await client.until_stopped("continue")).body.reason, "breakpoint");
+    assert.equal((await client.top_frame()).line, 11);
+    await client.request("disconnect");
+  });
+
+test("a breakpoint of the user or stopOnEntry: false: no stop at the first statement", async () => {
+  const runs: [object, object[], object?][] = [[{}, [{ line: 7 }]], [{}, [{ line: 7, logMessage: "here" }]], [{ stopOnEntry: false }, []], [{ breakOnChange: ["COUNT"] }, []]];
+  for (const [args, breakpoints] of runs) {
+    await start(args, {}, breakpoints);
+    await client.request("configurationDone");
+    await client.wait(({ event, body }) => event === "terminated" || event === "stopped" && body.reason !== "entry");
+    assert.ok(!client.messages.some(({ event, body }) => event === "stopped" && body.reason === "entry"));
+    assert.equal(messages_like(/first statement/), 0);
+    client.processes.forEach(entry => entry.kill());
+  }
+  await start({});
+  await set_function("ADD");
+  assert.equal((await client.until_stopped("configurationDone")).body.reason, "breakpoint");
+  assert.match((await client.top_frame()).name, /^ADD /);
+  await client.request("disconnect");
+});
+
+test("a breakpoint in a source of another program doesn't count: the program stops at its first statement", async () => {
+  await start({}, {}, [{ line: 7 }], { path: "/work/other/customer.rpgle" });
+  assert.equal((await client.until_stopped("configurationDone")).body.reason, "entry");
+  await client.request("disconnect");
+});
+
+test("stopOnEntry: true stops with breakpoints, too, and those stay", async () => {
+  await start({ stopOnEntry: true }, {}, [{ line: 6 }, { line: 7 }]);
+  assert.equal((await client.until_stopped("configurationDone")).body.reason, "entry");
+  assert.equal(messages_like(/No breakpoint is set/), 0);
+  assert.equal((await client.until_stopped("continue")).body.reason, "breakpoint");
+  assert.equal((await client.top_frame()).line, 7);
+  await client.request("disconnect");
+});
+
+test("a breakpoint with a hit count at the first statement works after the first stop", async () => {
+  await start(LOOP);
+  await client.request("configurationDone");
+  await client.wait(({ event, body }) => event === "stopped" && body.reason === "entry");
+  await client.request("setBreakpoints", { source: { sourceReference: TEXT }, breakpoints: [{ line: 6, hitCondition: "% 2" }, { line: 15 }] });
+  const lines: number[] = [];
+  for (let i = 0; i < 6; i++) {
+    assert.equal((await client.until_stopped("continue")).body.reason, "breakpoint");
+    lines.push((await client.top_frame()).line);
+  }
+  assert.deepEqual(lines, [15, 15, 6, 15, 15, 6]);
+  await client.request("disconnect");
+});
+
+test("attach without a breakpoint: the next call stops once", async () => {
+  await start(LOOP);
+  await client.request("configurationDone");
+  await client.wait(({ event, body }) => event === "stopped" && body.reason === "entry");
+  assert.equal((await client.top_frame()).line, 6);
+  await client.request("continue");
+  await new Promise(resolve => setTimeout(resolve, 200));
+  assert.equal(stop_events(), 1);
+  assert.equal(messages_like(/first statement when it is called/), 1);
+  await client.request("disconnect");
+  assert.ok(!client.messages.some(({ body }) => /could not be removed/.test(body?.output)));
+});
+
+test("attach without a breakpoint, then the user sets one: only that one stops", async () => {
+  await start(LOOP);
+  await client.until_stopped("pause");
+  await client.request("configurationDone");
+  await client.wait(({ body }) => /first statement when it is called/.test(body?.output));
+  const from = client.commands.length;
+  await client.set_breakpoints(MEMBER, 13);
+  assert.deepEqual(client.commands.slice(from).filter(text => /^(BREAK|CLEAR)/.test(text)).map(text => text.split("\t")[0]), ["BREAK", "CLEAR"]);
+  for (let i = 0; i < 3; i++) {
+    assert.equal((await client.until_stopped("continue")).body.reason, "breakpoint");
+    assert.equal((await client.top_frame()).line, 13);
+  }
+  await client.request("disconnect");
+});
+
+test("the main procedure is not known: the first procedure that is called stops, and only once", async () => {
+  await start(LOOP, { FAKE_MAIN: "PROCESS" });
+  await client.request("configurationDone");
+  await client.wait(({ event, body }) => event === "stopped" && body.reason === "entry");
+  assert.deepEqual(entry_commands().map(text => text.split("\t")[1] ?? ""), ["", "*"]);
+  assert.equal(client.commands.filter(text => /^BREAK\t/.test(text)).length, 2);
+  await client.request("continue");
+  await new Promise(resolve => setTimeout(resolve, 200));
+  assert.equal(stop_events(), 1);
+  assert.equal(client.commands.filter(text => /^CLEAR\t/.test(text)).length, 2);
+  await client.request("disconnect");
+});
+
+test("the main procedure is not known: not the procedures of a service program", async () => {
+  await start({ servicePrograms: ["TESTLIB/TAXES"] }, { FAKE_MAIN: "PROCESS", FAKE_TAXES: "1" });
+  assert.equal((await client.until_stopped("configurationDone")).body.reason, "entry");
+  assert.equal(client.commands.filter(text => /^BREAK\t/.test(text)).length, 2);
+  assert.match((await client.top_frame()).name, /^PROCESS|ORDERS/);
+  await client.request("disconnect");
+});
+
+test("no breakpoint is possible at the first statement: the program runs, with a message", async () => {
+  await start({}, { FAKE_BREAK_ERROR: "1" });
+  await client.request("configurationDone");
+  await client.event("terminated");
+  assert.equal(messages_like(/can't stop at its first statement/), 1);
+  assert.equal(messages_like(/No breakpoint is set/), 0);
+});
+
+test("the main procedure is not known, and one procedure can't have a breakpoint: the others stop", async () => {
+  await start({}, { FAKE_MAIN: "PROCESS", FAKE_BREAK_ERROR: "1" });
+  assert.equal((await client.until_stopped("configurationDone")).body.reason, "entry");
+  assert.match((await client.top_frame()).name, /^ADD /);
+  assert.equal(messages_like(/Not all procedures of the program can have a breakpoint/), 1);
+  await client.request("disconnect");
+});
+
+test("the main procedure is in a module without debug data: no other procedure is taken for it", async () => {
+  await start({}, { FAKE_ENTRY_MODULE: "STARTER" });
+  assert.equal((await client.until_stopped("configurationDone")).body.reason, "entry");
+  assert.equal(client.commands.filter(text => /^BREAK\t/.test(text)).length, 2);
+  assert.ok(client.commands.includes("ENTRY\t*"));
+  await client.request("disconnect");
+  client.processes.forEach(entry => entry.kill());
+  // A service entry point needs one procedure, so the user has to choose
+  client = new Client({ env: { FAKE_ENTRY_MODULE: "STARTER" } });
+  assert.match((await client.raw("attach", { program: "TESTLIB/ORDERS", serviceEntryPoint: true })).message, /name of the procedure: ORDERS, ADD/);
+});
+
+test("IBM i doesn't tell the module of the main procedure: the names decide", async () => {
+  await wait_for_call(true, {}, { FAKE_ENTRY_MODULE: "NONE" });
+  assert.ok(client.messages.some(({ body }) => /TESTLIB\/ORDERS \(ORDERS\)/.test(body?.output)));
   await client.request("disconnect");
 });

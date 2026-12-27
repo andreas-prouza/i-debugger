@@ -1,7 +1,7 @@
 import { HostChannel, HostClient, HostError } from "./HostClient";
 import { check_sql_quotes, Condition, debugger_condition, host_hit_condition, is_assignment, is_c, is_own_check, null_operands, parse_condition, parse_hit_condition } from "../shared/condition";
 import { blocks_at, check_sql_names, listing_variables, mark_nearest, resolve_sql_names, sql_condition, SqlVariable, sql_variables } from "../shared/sqlRoutine";
-import { is_only_keyword, is_sql_path, RoutineLines, SqlFile, SqlRoutine, view_routine } from "../shared/sqlSource";
+import { is_embedded_sql, is_only_keyword, is_sql_path, RoutineLines, SqlFile, SqlRoutine, view_routine } from "../shared/sqlSource";
 import { ccsid_number, job_name, object_name, qualified_name, qualified_names } from "../shared/names";
 import { parse_stop, StopInfo, StopReason } from "../shared/protocol";
 import { best_local_file, file_to_view, find_debug_view, is_full_match, is_only_in, is_precompiler_source, is_same_file, is_same_source, match_score, member_or_path, next_reference, Segment, source_name, source_reference, view_to_file } from "../shared/sourceMap";
@@ -107,6 +107,8 @@ interface Breakpoint {
   log?: string;
   /** Not of the user: the watches of the debug configuration are set here */
   is_start?: boolean;
+  /** Not of the user either: stopOnEntry of the debug configuration */
+  is_entry?: boolean;
   /** What the user has entered. If VS Code sends it again, the hits are kept */
   key: string;
 }
@@ -203,6 +205,9 @@ const NO_CODE = "There is no code at or after this line";
 const UNKNOWN_SOURCE = "This source is not part of the debugged programs or their service programs. Add its program to the debug configuration. Otherwise, the breakpoint is only set after the first stop in it.";
 const START_BREAKPOINTS = "start";
 const WATCH_BREAKPOINTS = "watch";
+const ENTRY_BREAKPOINTS = "entry";
+/** For the host program: all procedures */
+const ALL_PROCEDURES = "*";
 /** A hit count that is never met: the host program lets the job go on by itself */
 const NEVER = "< 0";
 /** VS Code uses the same numbers for watches, and those start with 1 */
@@ -283,6 +288,10 @@ export class DebugSession {
   private replaced: Breakpoint[] = [];
   /** It is sent to IBM i, but there is no answer yet */
   private adding: Breakpoint | undefined;
+  /** stopOnEntry of the debug configuration. Undefined: only if the user has set nothing else that stops the program */
+  private stop_on_entry: boolean | undefined;
+  /** The program has not stopped at its first statement yet */
+  private is_entry_wanted = false;
   /** For the watches of the debug configuration. Undefined: IBM i doesn't tell it */
   private main_procedure: EntryProcedure | undefined;
   /** Procedures that have a breakpoint for renew_watches */
@@ -373,6 +382,7 @@ export class DebugSession {
       this.variables.watched = string_list(args.watch);
       this.watches.start = start_watches(args.breakOnChange);
       this.default_view = typeof args.debugView === "string" ? args.debugView.trim() : "";
+      this.stop_on_entry = typeof args.stopOnEntry === "boolean" ? args.stopOnEntry : undefined;
     }
     switch (command) {
       case "initialize":
@@ -398,23 +408,19 @@ export class DebugSession {
       case "setBreakpoints":
         return this.set_breakpoints(args);
       case "setFunctionBreakpoints":
-        return this.in_queue(() => this.replace_function_breakpoints(args));
+        return this.in_queue(() => this.change_stops(() => this.replace_function_breakpoints(args)));
       case "dataBreakpointInfo":
         return this.watch_info(args);
       case "setDataBreakpoints":
-        return this.in_queue(async () => {
+        return this.in_queue(() => this.change_stops(async () => {
           const result = await this.watches.replace(args);
           await this.renew_watches();
           return result;
-        });
+        }));
       case "setExceptionBreakpoints":
         return {};
       case "configurationDone":
-        if (this.own_job)
-          await this.request("GO");
-        if (this.entry && this.stop)
-          setImmediate(stop => this.stopped(stop), this.stop);
-        return undefined;
+        return this.start_program();
       case "threads":
         return { threads: await this.list_threads() };
       case "stackTrace":
@@ -522,6 +528,106 @@ export class DebugSession {
         this.host_closed();
     });
     await host.request("HELLO", [], START_TIMEOUT);
+  }
+
+  /** VS Code has sent all breakpoints */
+  private async start_program(): Promise<void> {
+    // At a service entry point, the program is already at its first statement
+    if (this.entry) {
+      if (this.stop)
+        setImmediate(stop => this.stopped(stop), this.stop);
+      return;
+    }
+    const prepared = this.in_queue(() => this.prepare_entry());
+    if (!this.own_job) {
+      // The program is running and can stop at any time, so don't wait for an answer
+      prepared.catch(error => this.env.log(`First statement: ${error}`));
+      return;
+    }
+    await prepared;
+    await this.request("GO");
+  }
+
+  /**
+   * Stop at the first statement of the program, like STRDBG shows the source before the program is called. Without
+   * a breakpoint, this is the only way to see the source of a program that is not in VS Code.
+   */
+  private async prepare_entry(): Promise<void> {
+    const is_automatic = this.stop_on_entry === undefined;
+    const has_text = this.views.some(({ type }) => type === "*TEXT" || type === "*LISTING");
+    if (this.stop_on_entry === false || is_automatic && (!has_text || this.has_own_stops()))
+      return;
+    this.is_entry_wanted = true;
+    const list = this.breakpoint_list(ENTRY_BREAKPOINTS);
+    try {
+      const add = ([view, line]: string[]) => this.add_breakpoint(list, [], Number(view), Number(line), {}, { is_entry: true });
+      const positions = await this.entry_positions();
+      // There can be hundreds. The own job is not running yet, so it can't stop while they are set
+      if (this.own_job) {
+        const refused = (await Promise.allSettled(positions.map(add))).find(({ status }) => status === "rejected");
+        if (refused)
+          throw (refused as PromiseRejectedResult).reason;
+      }
+      for (const position of this.own_job ? [] : positions)
+        if (this.is_entry_wanted)
+          await add(position);
+    } catch (error) {
+      if (!this.host || this.closing || this.ended)
+        return;
+      const text = error instanceof Error ? error.message : String(error);
+      this.output(`${list.length > 0 ? "Not all procedures of the program can have a breakpoint for the first stop." : "The program can't stop at its first statement."} ${text}\n`);
+    }
+    if (is_automatic && list.length > 0)
+      this.output(`No breakpoint is set, so the program stops at its first statement${this.own_job ? "" : " when it is called"}. Set breakpoints in the source that is shown there. `
+        + "To switch this off, add \"stopOnEntry\": false to launch.json, or change it with \"Edit Debug Profile\".\n");
+  }
+
+  /** Has the user set something that stops the program? The breakpoints of other sources are not in these lists */
+  private has_own_stops(): boolean {
+    return this.watches.start.length > 0 || this.watches.is_active
+      || [...this.breakpoints].some(([key, list]) => ![START_BREAKPOINTS, WATCH_BREAKPOINTS, ENTRY_BREAKPOINTS].includes(key) && list.length > 0);
+  }
+
+  /** The user changes breakpoints. With an own one, the program doesn't have to stop at its first statement any more */
+  private async change_stops(action: () => Promise<unknown>): Promise<unknown> {
+    const result = await action();
+    if (this.is_entry_wanted && this.stop_on_entry === undefined && this.has_own_stops()) {
+      this.is_entry_wanted = false;
+      await this.clear_entry();
+    }
+    return result;
+  }
+
+  private async clear_entry(): Promise<void> {
+    const list = this.breakpoint_list(ENTRY_BREAKPOINTS);
+    // All at once, except where another breakpoint has to stay
+    await Promise.allSettled(list.filter(({ view, statement }) => this.at_statement(view, statement).length === 1).map(async breakpoint => {
+      await this.request("CLEAR", [breakpoint.view, breakpoint.line]);
+      list.splice(list.indexOf(breakpoint), 1);
+      this.replaced.push(breakpoint);
+    }));
+    await this.clear_breakpoints(ENTRY_BREAKPOINTS);
+  }
+
+  /** The first statement of the main procedure. If IBM i doesn't tell which one it is: those of all, the first call counts */
+  private async entry_positions(): Promise<string[][]> {
+    const rows = await this.request("ENTRY", [""]).then(({ fields }) => [fields], async error => {
+      if (!(error instanceof HostError))
+        throw error;
+      return (await this.request("ENTRY", [ALL_PROCEDURES])).data;
+    });
+    await this.load_added_views(rows);
+    return rows;
+  }
+
+  /** The program has stopped at its first statement: that was the only time */
+  private async leave_entry(): Promise<void> {
+    this.is_entry_wanted = false;
+    const is_idle = this.queued === 0;
+    const done = this.in_queue(() => this.clear_entry()).catch(error => this.env.log(`First statement: ${error}`));
+    // As in load_new_views
+    if (is_idle)
+      await done;
   }
 
   // ---- Service entry point: wait until a job calls a program ----
@@ -868,14 +974,14 @@ export class DebugSession {
       try {
         if (procedure) {
           for (const { view, line } of await this.find_procedures(procedure))
-            await this.add_breakpoint(start, [], view, line, {}, true);
+            await this.add_breakpoint(start, [], view, line, {}, { is_start: true });
           continue;
         }
         const { fields } = await this.find_entry(host, procedure);
         await this.load_added_views([fields]);
         const [view, line, name] = fields;
         this.main_procedure = { module: this.module_key(Number(view)), name };
-        await this.add_breakpoint(start, [], Number(view), Number(line), {}, true);
+        await this.add_breakpoint(start, [], Number(view), Number(line), {}, { is_start: true });
       } catch (error) {
         const names = this.watches.start.filter(entry => (entry.procedure ?? "") === procedure).map(({ variable }) => variable);
         this.output(`${names.join(", ")}: watched from the next stop on. ${error instanceof Error ? error.message : String(error)}\n`);
@@ -1089,6 +1195,13 @@ export class DebugSession {
         flags[StopReason.breakpoint] = "0";
       if (is_checked)
         flags[StopReason.condition_failed] = "0";
+      const is_entry = flags[StopReason.breakpoint] === "1" && this.is_entry_wanted
+        && [...this.at_stop(stop, this.breakpoint_list(ENTRY_BREAKPOINTS)), ...this.changing_at_stop(stop)].some(breakpoint => breakpoint.is_entry);
+      if (is_entry) {
+        await this.leave_entry();
+        if (!this.host || this.closing)
+          return;
+      }
       // The host program ignores a pause while the job is stopped
       if (!flags.includes("1") && this.is_pause_wanted)
         flags[StopReason.paused] = "1";
@@ -1099,7 +1212,7 @@ export class DebugSession {
         return;
       }
       if (flags.includes("1") || is_watch_met && is_breakpoint_met)
-        return this.stopped({ ...stop, flags: flags.join(""), watch: is_watch_met ? stop.watch : 0 }, is_watch_met ? watch : undefined);
+        return this.stopped({ ...stop, flags: flags.join(""), watch: is_watch_met ? stop.watch : 0 }, is_watch_met ? watch : undefined, is_entry);
       this.stacks.clear();
       this.variables.forget_stop();
       await this.request("SKIP");
@@ -1125,7 +1238,7 @@ export class DebugSession {
     let is_stop = breakpoints.length === 0;
     for (const breakpoint of breakpoints) {
       const { text, condition, hit, log } = breakpoint;
-      if (breakpoint.is_start)
+      if (breakpoint.is_start || breakpoint.is_entry && !this.is_entry_wanted)
         continue;
       if (breakpoint.is_counted && stop.hits !== undefined) {
         breakpoint.hits = stop.hits;            // The host program has checked everything
@@ -1197,7 +1310,7 @@ export class DebugSession {
   }
 
   /** Watch: the reason for the stop */
-  private stopped(stop: StopInfo, watch = this.watches.find(stop.watch)): void {
+  private stopped(stop: StopInfo, watch = this.watches.find(stop.watch), is_entry = false): void {
     const is = (reason: number) => stop.flags[reason] === "1";
     this.forget_stop();
     this.stop = stop;
@@ -1212,6 +1325,7 @@ export class DebugSession {
     this.event("stopped", {
       reason: is(StopReason.exception) ? "exception"
         : watch ? "data breakpoint"
+        : is_entry ? "entry"
         : is(StopReason.breakpoint) ? "breakpoint"
         : is(StopReason.step) ? "step"
         : is(StopReason.paused) ? "pause" : "breakpoint",
@@ -1542,7 +1656,7 @@ export class DebugSession {
   }
 
   private async set_breakpoints(args: Record<string, unknown>): Promise<unknown> {
-    return this.in_queue(() => this.replace_breakpoints(args));
+    return this.in_queue(() => this.change_stops(() => this.replace_breakpoints(args)));
   }
 
   /** One after the other: VS Code sends the breakpoints of several files at once */
@@ -1818,14 +1932,14 @@ export class DebugSession {
 
   /** Set a breakpoint and add it to a list. Old: the breakpoints before, for their hit counts */
   private async add_breakpoint(list: Breakpoint[], old: Breakpoint[], view: number, line: number, options: BreakpointOptions,
-      is_start = false): Promise<Breakpoint> {
+      own: Pick<Breakpoint, "is_start" | "is_entry"> = {}): Promise<Breakpoint> {
     const [text, hit_text] = [options.condition?.trim() ?? "", options.hitCondition?.trim() ?? ""];
     const hit = hit_text ? parse_hit_condition(hit_text) : undefined;
     const { condition, check } = text ? await this.breakpoint_condition(view, line, text) : { condition: "", check: undefined };
     const key = (line: number) => [view, line, text, hit_text, options.logMessage ?? ""].join("|");
     const hits = (line: number) => old.find(other => other.key === key(line))?.hits ?? 0;
     const breakpoint: Breakpoint = { view, line, statement: 0, text, condition, check, hit, hits: hits(line), is_counted: false,
-      host_hit: hit_text ? host_hit_condition(hit_text) : undefined, log: options.logMessage || undefined, is_start, key: key(line) };
+      host_hit: hit_text ? host_hit_condition(hit_text) : undefined, log: options.logMessage || undefined, ...own, key: key(line) };
     let position: { line: number, statement: number, hits?: number };
     this.adding = breakpoint;
     try {
@@ -1975,7 +2089,10 @@ export class DebugSession {
 
   // ---- Call stack ----
 
-  /** A line of an SQL routine has many statements of the generated C program. A step runs all of them */
+  /**
+   * A line of an SQL routine has many statements of the generated C program. A step runs all of them. The same for an
+   * SQL statement in RPG, COBOL or C: the precompiler makes several statements of it, all with its line (seen on 7.5).
+   */
   private async step(type: string, thread: string): Promise<void> {
     this.sql_step = type !== "OUT" && await this.is_sql_shown(thread) ? type : undefined;
     await this.request("STEP", [type, thread, ...this.sql_step ? ["LINE"] : []]);
@@ -1986,7 +2103,17 @@ export class DebugSession {
     if (!this.stop)
       return false;
     const frame = (await this.load_frames(this.stop, thread || this.stop.thread).catch(() => [])).find(({ view }) => view >= 0);
-    return frame !== undefined && this.routine_views().includes(frame.view) && (await this.shown_position(frame)).view === frame.view;
+    if (frame === undefined || !this.module_views(frame.view).some(({ description }) => /\bSQL\b/i.test(description))
+        || (await this.shown_position(frame)).view !== frame.view)
+      return false;
+    return this.routine_views().includes(frame.view) || is_embedded_sql(await this.shown_text(frame));
+  }
+
+  /** The current line. A local file is there already, but a long source takes some time to come from IBM i */
+  private async shown_text(frame: Frame): Promise<string> {
+    const { source, line } = await this.describe_frame(frame);
+    const file = source?.path ? await this.env.read_file(source.path).catch(() => undefined) : undefined;
+    return (file === undefined ? (await this.sql_source(frame.view))[frame.line - 1] : file.split(/\r?\n/)[line - 1]) ?? "";
   }
 
   /** At the end of a step in SQL: is it a line like THEN? */

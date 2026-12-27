@@ -44,7 +44,7 @@ The extension starts `env -i QIBM_MULTI_THREADED=N system -ebs "CALL PGM(IDEBUGG
 | `PAUSE` | | |
 | `QUIT` | end the job (0/1) | |
 | `SEPSTART` | `*PGM` or `*SRVPGM`, program | |
-| `ENTRY` | procedure (empty = main procedure) | view and line of its first statement, procedure, view type. With a name, also one data line with these fields per module that has a procedure of this name; the answer is the first one. An error with the names if the main procedure is not clear |
+| `ENTRY` | procedure (empty = main procedure) | view and line of its first statement, procedure, view type. With a name, also one data line with these fields per module that has a procedure of this name; the answer is the first one. An error with the names if the main procedure is not clear. `*`: all procedures that can be the main one, one data line for each |
 | `SEP` | view, line, user | |
 | `SEPNEXT` | | catch one more job |
 
@@ -88,7 +88,11 @@ A step goes on after a breakpoint, a watch or a pause, and no API ends it. After
 
 A line of an SQL routine has 10 to 30 statements of the generated C program. With `STEP ... LINE`, `IDBG` steps on in its stop handler as long as a step ends in the same line, because every round trip to the client takes much longer. If something else stops the program there, for example a breakpoint or a watch, `STOP` has no flag for the step, and its last field tells that the line has not ended. After `SKIP`, the step goes on. The extension ignores a breakpoint there, apart from its log point and hit count, because the program has already stopped in this line. It also steps on at a line that is only `THEN`, `ELSE` or `DO`.
 
-IBM i doesn't tell which procedure is the main one. `ENTRY` only looks in the first program of `ATTACH`, if it has debug data. It takes the one with the name of the module, then `main`, then the only one. Everything else is an error.
+An SQL statement in RPG, COBOL or C has 2 to 6 statements of the precompiler, all at its first line, in fixed format at its last one (seen on 7.5). The extension uses `LINE` there, too, if the text of the line has `EXEC SQL` or `END-EXEC` and the source view is shown.
+
+IBM i doesn't tell which procedure is the main one, only its module (`QCLRPGMI`). `ENTRY` only looks in this module of the first program of `ATTACH`. It takes the one with the name of the module, then `main`, then the only one. Everything else is an error, also if the module has no debug data. If IBM i doesn't tell the module, or the program has no debug data at all, it looks in all modules, and in all programs.
+
+For `stopOnEntry`, the extension sets a breakpoint at the first statement of the main procedure before the first `GO`. If that one isn't known, it asks for `ENTRY *` and sets one in every procedure of the module, or of the program if the module has no debug data: the first call is the start of the program. At this stop, it removes all of them.
 
 `IDBG` finds the views of a program that isn't in `ATTACH` at the first stop in it. The extension notices a view it doesn't know, reads `VIEWS` again and sets the breakpoints that belong to the new program before it reports the stop to VS Code. If the breakpoints of a source are in another one with the same name, because only that one was known, it moves them.
 

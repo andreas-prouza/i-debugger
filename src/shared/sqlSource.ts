@@ -304,3 +304,8 @@ function is_changed(text: string[], view: Word[], matches: (number | undefined)[
   }
   return false;
 }
+
+/** Is it a line of an SQL statement in RPG, COBOL or C where IBM i stops? In fixed format, that is the last one */
+export function is_embedded_sql(line: string): boolean {
+  return /\bEXEC\s+SQL\b|\bEND-EXEC\b/i.test(line);
+}

@@ -13,6 +13,8 @@ make deploy HOST=myibmi  # copies the host program to IBM i and builds it
 
 Put `HOST`, `LIB` and `DIR` into a file `local.mk` to set them once. Without `make`, use the scripts in `package.json`.
 
+**F5** in VS Code builds the extension and opens a second window with it (*Run Extension*). That window uses your sources instead of an installed i-debugger. Connect to IBM i there with Code for IBM i, and start a debug session. After a change, choose *Restart* in the debug toolbar of the first window.
+
 GitHub runs the tests for every push and pull request ([test.yml](.github/workflows/test.yml)), also with memory checks in the C code (`SANITIZE=1 npm test`).
 
 ## Documents

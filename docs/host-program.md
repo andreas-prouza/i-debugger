@@ -28,7 +28,7 @@ The program must run without parameters. If a result is NO:
 | Result | Reason |
 |---|---|
 | 1. The host program runs over SSH | See the messages above the result, for example a missing library |
-| 2. It is attached to the job | Usually authority: you need `*USE` for the commands `STRSRVJOB`, `STRDBG` and `ENDSRVJOB`, and for the program. CPD0032 names the command. For the job of another user, you also need authority to that user profile (CPF3676) |
+| 2. It is attached to the job | Usually authority: you need `*USE` for the commands `STRSRVJOB`, `STRDBG` and `ENDSRVJOB` (CPD0032 names the command), and `*CHANGE` for the program, or `*USE` and the special authority `*SERVICE`. For the job of another user, you also need authority to that user profile (CPF3676) |
 | 3. The system reports the released job (`*RLSJOB`) | The program starts before breakpoints are set |
 | 4. The breakpoint is set | `DBGVIEW` is missing, or there is no code after that line |
 | 5. The stop handler is called while the host program waits | Please open an issue |

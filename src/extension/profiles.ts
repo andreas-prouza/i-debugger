@@ -1,8 +1,8 @@
 import * as vscode from "vscode";
-import { breakpoint_changes, merge_profiles, Profile, saved_configuration, SavedBreakpoint, start_watches, StartWatch, string_list } from "../shared/profiles";
+import { breakpoint_changes, merge_profiles, Profile, read_profiles, saved_configuration, SavedBreakpoint, start_watches, StartWatch, string_list } from "../shared/profiles";
 
 const SECTION = "i-debugger";
-const LAST_PROFILE = "profile";
+export const LAST_PROFILE = "profile";
 
 export function all_profiles(): Map<string, Profile> {
   const { globalValue, workspaceValue } = vscode.workspace.getConfiguration(SECTION).inspect("profiles") ?? {};
@@ -21,6 +21,31 @@ async function store(name: string, profile: Profile | undefined): Promise<void> 
     else if (!profile && old !== undefined)
       await settings.update("profiles", Object.keys(others).length > 0 ? others : undefined, target);
   }
+}
+
+function stored_settings(): { target: vscode.ConfigurationTarget, value: Record<string, unknown> }[] {
+  const { workspaceValue, globalValue } = vscode.workspace.getConfiguration(SECTION).inspect<Record<string, unknown>>("profiles") ?? {};
+  return [{ target: vscode.ConfigurationTarget.Workspace, value: workspaceValue ?? {} }, { target: vscode.ConfigurationTarget.Global, value: globalValue ?? {} }];
+}
+
+/** Also those with errors, which all_profiles leaves out */
+export function stored_names(): string[] {
+  return stored_settings().flatMap(({ value }) => Object.keys(value));
+}
+
+/** A profile as it is in the settings, and which ones. The same that all_profiles has */
+export function stored_profile(name: string): { target: vscode.ConfigurationTarget, profile: Record<string, unknown> } | undefined {
+  const found = stored_settings().find(({ value }) => read_profiles(value).has(name));
+  return found && { target: found.target, profile: found.value[name] as Record<string, unknown> };
+}
+
+/** Change or rename a profile. It stays in the same settings, at the same place */
+export async function replace_profile(name: string, new_name: string, profile: Record<string, unknown>): Promise<void> {
+  const target = stored_profile(name)?.target;
+  const { value } = stored_settings().find(settings => settings.target === target) ?? {};
+  if (value)
+    await vscode.workspace.getConfiguration(SECTION).update("profiles",
+      Object.fromEntries(Object.entries(value).map(([key, old]) => key === name ? [new_name, profile] : [key, old])), target);
 }
 
 type ProfileBreakpoint = vscode.SourceBreakpoint | vscode.FunctionBreakpoint;
