@@ -1,5 +1,5 @@
 import * as vscode from "vscode";
-import { ACTIVE_JOBS_SQL, ActiveJob, lost_debugging_sql, to_active_jobs } from "../shared/jobs";
+import { ACTIVE_JOBS_SQL, ActiveJob, call_stack_sql, CalledProgram, is_waiting, lost_debugging_sql, to_active_jobs, to_called_programs, waiting_message, waiting_message_sql } from "../shared/jobs";
 import { host_check_command, host_state, host_state_sql, HostState, is_not_authorized } from "../shared/hostProgram";
 import { find_job_name, host_command, object_name, qualified_name } from "../shared/names";
 import { search_pattern } from "../shared/sourceMap";
@@ -29,6 +29,9 @@ interface CodeForIBMi {
   instance: { getConnection(): Connection | undefined };
 }
 
+/** Each one is a query, and the list waits for them */
+const MAX_MESSAGES = 10;
+
 const CODE_FOR_IBMI = "halcyontechltd.code-for-ibmi";
 
 async function get_connection(): Promise<Connection> {
@@ -45,7 +48,18 @@ async function get_connection(): Promise<Connection> {
 }
 
 export async function list_active_jobs(): Promise<ActiveJob[]> {
-  return to_active_jobs(await (await get_connection()).runSQL(ACTIVE_JOBS_SQL));
+  const connection = await get_connection();
+  const jobs = to_active_jobs(await connection.runSQL(ACTIVE_JOBS_SQL));
+  // The job log of another user can need more authority. Then there is no text
+  await Promise.all(jobs.filter(is_waiting).slice(0, MAX_MESSAGES).map(async entry => {
+    entry.message = await connection.runSQL(waiting_message_sql(entry.job)).then(waiting_message, () => undefined);
+  }));
+  return jobs;
+}
+
+/** The own programs in the call stack of a job, the active one first */
+export async function list_called_programs(job: string): Promise<CalledProgram[]> {
+  return to_called_programs(await (await get_connection()).runSQL(call_stack_sql(job)));
 }
 
 /** An entry of the Object Browser of Code for IBM i that was right-clicked */

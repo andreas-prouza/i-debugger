@@ -14,7 +14,7 @@ import { test } from "node:test";
 import { copy_members, file_names, opm_names, opm_variables } from "../shared/opmSource";
 import { table_counters } from "../shared/cobolSource";
 import { ccsid_number, find_job_name, host_command, job_name, qualified_name } from "../shared/names";
-import { lost_debugging_sql, to_active_jobs } from "../shared/jobs";
+import { call_stack_sql, lost_debugging_sql, to_active_jobs, to_called_programs, waiting_message, waiting_message_sql } from "../shared/jobs";
 import { is_embedded_sql, is_sql_path, SqlFile } from "../shared/sqlSource";
 import { SQL_FILE, SQL_VIEWS } from "./sqlViews";
 import { decode_field, encode_command, encode_field, parse_line } from "../shared/protocol";
@@ -111,6 +111,41 @@ test("job log: the question whether IBM i has ended the debugging", () => {
   assert.match(sql, /JOBLOG_INFO\('123456\/ME\/ORDERS'\)/);
   assert.match(sql, /'CPF1965'.* - 8 SECONDS/);
   assert.throws(() => lost_debugging_sql("123456/ME/A')) --", 1));
+});
+
+test("the call stack of a job: its own programs, the active one first", () => {
+  type Entry = [string, string | null, string | null, (string | null)[], string?];
+  const rows = (...entries: Entry[]) => entries.flatMap(([name, procedure, statement, types, type = "ILE"], i) => types.map(object => {
+    const [library, program] = name.split("/");
+    return { ORDINAL_POSITION: i + 2, ENTRY_TYPE: type, PROGRAM_LIBRARY_NAME: library, PROGRAM_NAME: program, PROCEDURE_NAME: procedure, STATEMENT_IDENTIFIERS: statement, OBJTYPE: object };
+  }));
+  const short = (...entries: Entry[]) => to_called_programs(rows(...entries))
+    .map(({ name, is_service_program, procedure, statement }) => `${name}${is_service_program ? " (service program)" : ""} ${procedure} ${statement}`.trim());
+  // As seen on 7.5
+  assert.deepEqual(short(["L/MWR", "_QRNP_PEP_MWR", null, ["*PGM"]], ["L/MWR", "MWR", "0000000008", ["*PGM"]], ["L/MWS", "ASK", "0000000010", ["*SRVPGM"]]),
+    ["L/MWS (service program) ASK 10", "L/MWR MWR 8"]);
+  assert.deepEqual(short(["L/MWO", null, "0000000300", ["*PGM"], "OPM"], ["L/MWC", "_CL_PEP", null, ["*PGM"]], ["L/MWC", "MWC", "0000000400", ["*PGM"]]),
+    ["L/MWC MWC 400", "L/MWO  300"]);
+  // A program and a service program with the same name: the program entry procedure tells which one it is
+  const both = ["*PGM", "*SRVPGM"];
+  assert.deepEqual(short(["L/A", "_C_pep", null, both], ["L/A", "main", "3", both], ["L/B", "x", "4", ["*SRVPGM"]], ["L/A", "sub", "5", both]),
+    ["L/A (service program) sub 5", "L/B (service program) x 4", "L/A main 3"]);
+  // The type can't be read. Without an entry procedure, it is not known
+  assert.deepEqual(short(["L/A", "_CL_PEP", null, [null]], ["L/A", "A", "3", [null]], ["L/B", "x", "4", [null]]), ["L/A A 3"]);
+  // Called twice: the later call counts
+  assert.deepEqual(short(["L/A", "A", "1", ["*PGM"]], ["L/B", "B", "2", ["*PGM"]], ["L/A", "A", "7", ["*PGM"]]), ["L/A A 7", "L/B B 2"]);
+  assert.deepEqual(short(["/A", "A", "1", ["*PGM"]]), []);
+  assert.deepEqual(to_called_programs([]), []);
+});
+
+test("queries about a job only accept its name", () => {
+  for (const sql of [call_stack_sql, waiting_message_sql]) {
+    assert.match(sql("123456/me/orders"), /'123456\/ME\/ORDERS'/);
+    assert.throws(() => sql("123456/ME/A')) --"));
+  }
+  assert.equal(waiting_message([{ MESSAGE_ID: "RNQ0102", MESSAGE_TEXT: "Attempt to divide by zero " }]), "RNQ0102: Attempt to divide by zero");
+  assert.equal(waiting_message([{ MESSAGE_ID: null, MESSAGE_TEXT: "Go on?" }]), "Go on?");
+  assert.equal(waiting_message([]), undefined);
 });
 
 test("the local file of a source is found", () => {

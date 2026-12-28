@@ -111,6 +111,7 @@ export function profile_settings(profile: Values): ProfileSetting[] {
     ],
     text("additionalPrograms", "Additional programs", "More programs to debug in the same job, separated by commas: MYLIB/PGM1, MYLIB/PGM2", "none", list(name => qualified_name(name, "The program"))),
     text("servicePrograms", "Service programs to debug", "Separated by commas: MYLIB/SRV1, MYLIB/SRV2. Not needed for those the program is bound to", "none", list(name => qualified_name(name, "The service program"))),
+    ...is_batch || waits ? [] : [choice("stopOnAttach", "Stop at once", "Does the job stop as soon as it is debugged, to see where it is?", [{ label: "No", value: undefined }, { label: "Yes", value: true }])],
     // Waiting for a call always stops there
     ...waits ? [] : [choice("stopOnEntry", "Stop at the first statement", "When does the program stop at its first statement?",
       [{ label: "Only if no breakpoint is set", value: undefined }, { label: "Always", value: true }, { label: "Never", value: false }])],

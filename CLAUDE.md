@@ -28,6 +28,7 @@ npm run package:vsix
 - Own breakpoints and steps of the host program that the client doesn't know: `g_renewals` (old watches), `g_wakes` (watches in C, `wake_watches`), `g_loops` (second check of a `WHILE` in SQL) and `g_parts` (statements with several lines). At a stop, IBM i reports the last line of such a statement: compare lines with `same_statement` or `listed_line`.
 - `host/bound.c`: other programs. `BOUND` finds bound service programs, `CALLED` called programs (slow, so only if a breakpoint isn't found otherwise).
 - `src/extension/history.ts`: the *History* view. `moveBreakpoints.ts`: breakpoints in sources without a local file, taken over from an ended session. The number of such a source (`source_reference`) contains the session; compare it with `is_same_source`.
+- *Attach to Job*: `attach` in `extension.ts` takes the programs from the call stack of the job (`to_called_programs` in `src/shared/jobs.ts`). IBM i lets a job stop while it waits for the answer to a message (seen on 7.5), so `stopOnAttach` is only a pause.
 - `src/shared/profileSettings.ts`: the settings of a debug profile that *Edit Debug Profile* (`editProfile.ts`) can change. A new attribute of `launch.json` belongs there, too.
 - `src/extension/HostClient.ts`: requests, answers and events of the host program.
 - `src/extension/IBMi.ts`: the only file that uses the Code for IBM i API, also the entries of its *Object Browser* (`browser_object`).

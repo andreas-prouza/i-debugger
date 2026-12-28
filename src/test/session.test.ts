@@ -3879,12 +3879,29 @@ test("C: a watch doesn't slow down a program whose first statement is a loop", a
   await client.request("disconnect");
 });
 
+test("stopOnAttach: an active job shows at once where it is", async () => {
+  client = new Client();
+  await client.request("initialize");
+  await client.request("attach", { program: "TESTLIB/ORDERS", job: "123456/ME/LOOP", stopOnAttach: true });
+  await client.event("initialized");
+  assert.equal((await client.until_stopped("configurationDone")).body.reason, "pause");
+  assert.ok((await client.top_frame()).line > 0);
+  // It is no reason to stop at the first statement, too
+  assert.deepEqual(outputs(/first statement/), []);
+  assert.ok(!client.commands.some(command => /^BREAK/.test(command)));
+  // Later, it stops as usual
+  await client.set_breakpoints(MEMBER, 7);
+  assert.equal((await client.until_stopped("continue")).body.reason, "breakpoint");
+  await client.request("disconnect");
+});
+
 test("a pause is answered if the answer of the host program only comes after the program goes on", async () => {
   await attach_loop({ FAKE_STOP_IN: "answer2" });
   await client.set_breakpoints(MEMBER, 7);
   const answer = await client.raw("pause", { threadId: 1 });
   assert.ok(answer.success);
-  await client.event("stopped");
+  // First the response, then the event
+  assert.ok(client.messages.indexOf(answer) < client.messages.indexOf(await client.event("stopped")));
   assert.equal((await client.top_frame()).line, 7);
   await client.until_stopped("continue");
   await client.request("disconnect");

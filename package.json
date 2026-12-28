@@ -625,6 +625,10 @@
                   1141
                 ]
               },
+              "stopOnAttach": {
+                "type": "boolean",
+                "description": "Stop the job as soon as it is debugged, to see its position and variables, for example if it waits for the answer to a message. Default: false. Not with a service entry point."
+              },
               "stopOnEntry": {
                 "type": "boolean",
                 "description": "Stop at the first statement of the program. Its source is shown there, also if there is no local file. Default: only if no breakpoint is set in the program. A service entry point always stops there."

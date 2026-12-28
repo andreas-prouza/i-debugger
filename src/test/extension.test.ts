@@ -20,7 +20,8 @@ test("the extension runs a session over the connection of Code for IBM i", async
   const handlers = new Map<string, (element?: unknown) => Promise<unknown>>();
   const views = new Map<string, any>();
   const setting_listeners: ((event: any) => void)[] = [];
-  let rows: () => Promise<Record<string, unknown>[]> = async () => [];
+  let rows: (statement: string) => Promise<Record<string, unknown>[]> = async () => [];
+  let stack: () => Promise<Record<string, unknown>[]> = async () => [];
   let choose: (items: any[]) => unknown = () => undefined;
   let typed: string | undefined;
   let started: any;
@@ -101,7 +102,7 @@ test("the extension runs a session over the connection of Code for IBM i", async
     },
     getConfig: () => ({ libraryList: ["TESTLIB", "QGPL"], currentLibrary: "TESTLIB" }),
     currentUser: "ANNA",
-    runSQL: async (statement: string) => /OBJECT_STATISTICS/.test(statement) ? program : rows(),
+    runSQL: async (statement: string) => /STACK_INFO/.test(statement) ? stack() : /OBJECT_STATISTICS/.test(statement) ? program : rows(statement),
     runCL: async (command: string) => {
       if (command.startsWith("CHKOBJ")) {
         checks.push(command);
@@ -233,6 +234,53 @@ test("the extension runs a session over the connection of Code for IBM i", async
   choose = items => { shown = items; return items[0]; };
   assert.equal(await handlers.get("i-debugger.pickJob")!(), "100003/ANNA/QPADEV0002");
   assert.match(shown[0].detail, /No authority/);
+
+  // The program comes from the call stack of the job. One that waits for an answer is stopped at once
+  const entry = (position: number, name: string, type: string, procedure = name) => ({ ORDINAL_POSITION: position, ENTRY_TYPE: "ILE", PROGRAM_LIBRARY_NAME: "SHOPLIB",
+    PROGRAM_NAME: name, PROCEDURE_NAME: procedure, STATEMENT_IDENTIFIERS: `000000000${position}`, OBJTYPE: type });
+  const attached = async (job_name: string, program_name?: string) => {
+    const lists: any[][] = [];
+    started = undefined;
+    choose = items => { lists.push(items); return items.find(item => item.label === (lists.length === 1 ? job_name : program_name)); };
+    await handlers.get("i-debugger.attach")!();
+    const { type: _type, request: _request, name: _name, ...configuration } = started ?? {};
+    return { lists, configuration };
+  };
+  rows = async statement => {
+    if (!/JOBLOG_INFO/.test(statement))
+      return ["RUN 1", "MSGW 2", "MSGW 3"].map(text => text.split(" ")).map(([status, number]) =>
+        ({ JOB_NAME: `10000${number}/ANNA/JOB${number}`, JOB_TYPE: "BCH", JOB_STATUS: status, SUBSYSTEM: "QBATCH", FUNCTION_TYPE: null, FUNCTION: null }));
+    if (/100003/.test(statement))
+      throw new Error("No authority");
+    return [{ MESSAGE_ID: "RNQ0102", MESSAGE_TEXT: "Divide by zero" }];
+  };
+  stack = async () => [entry(2, "INVOICE", "*PGM"), entry(3, "TAXSRV", "*SRVPGM", "ADDTAX")];
+  const waiting_job = await attached("JOB2");
+  assert.deepEqual(waiting_job.lists.map(items => items.map(({ label }) => label)), [["Waiting for an answer to a message", "JOB3", "JOB2", "Batch jobs", "JOB1", "", "$(edit) Enter the job name..."]]);
+  assert.deepEqual(waiting_job.lists[0].slice(1, 3).map(({ detail }) => detail), ["MSGW  ·  QBATCH", "MSGW  ·  QBATCH  ·  RNQ0102: Divide by zero"]);
+  assert.deepEqual(waiting_job.configuration, { job: "100002/ANNA/JOB2", program: "SHOPLIB/INVOICE", servicePrograms: ["SHOPLIB/TAXSRV"], stopOnAttach: true });
+  assert.ok(dialogs.some(text => /Job 100002\/ANNA\/JOB2 waits for an answer: RNQ0102: Divide by zero/.test(text)));
+
+  // Several programs, or a job that doesn't wait: choose
+  const running = await attached("JOB1", "SHOPLIB/INVOICE");
+  assert.deepEqual(running.lists[1].map(({ label, description }) => [label, description]),
+    [["SHOPLIB/INVOICE", "statement 2"], ["", undefined], ["$(edit) Enter another program...", undefined]]);
+  assert.deepEqual(running.configuration, { job: "100001/ANNA/JOB1", program: "SHOPLIB/INVOICE", servicePrograms: ["SHOPLIB/TAXSRV"] });
+  stack = async () => [entry(2, "MENU", "*PGM"), entry(3, "INVOICE", "*PGM", "PRINT")];
+  const several = await attached("JOB3", "SHOPLIB/MENU");
+  assert.deepEqual(several.lists[1].slice(0, 2).map(({ label, description }) => [label, description]),
+    [["SHOPLIB/INVOICE", "active  ·  procedure PRINT  ·  statement 3"], ["SHOPLIB/MENU", "statement 2"]]);
+  assert.deepEqual(several.configuration, { job: "100003/ANNA/JOB3", program: "SHOPLIB/MENU", additionalPrograms: ["SHOPLIB/INVOICE"], stopOnAttach: true });
+  assert.deepEqual((await attached("JOB3")).configuration, {});
+  // Another program, no program at all, or the call stack can't be read: enter it
+  assert.deepEqual((await attached("JOB3", "$(edit) Enter another program...")).configuration, { job: "100003/ANNA/JOB3", program: "TESTLIB/ORDERS" });
+  for (const no_program of [async () => [], async () => { throw new Error("No authority"); }]) {
+    stack = no_program;
+    const { lists, configuration } = await attached("JOB2");
+    assert.equal(lists.length, 1);
+    assert.deepEqual(configuration, { job: "100002/ANNA/JOB2", program: "TESTLIB/ORDERS" });
+  }
+  rows = async () => { throw new Error("No authority"); };
 
   // Wait for a call
   await handlers.get("i-debugger.waitForCall")!();

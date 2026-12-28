@@ -4,6 +4,16 @@
 
 The host program on IBM i needs an update; the extension offers it.
 
+New:
+
+- *Attach to Job* finds the program by itself: choose the job, and i-debugger takes the program from its call stack. If there are several, or if the job doesn't wait for an answer, you choose one from a list. The other programs and service programs of the call stack are debugged, too
+- Jobs that wait for the answer to a message (`MSGW`) are at the top of the list, with the text of the message. Such a job is stopped at once, so you see the line, the call stack and the variables before you answer
+- `"stopOnAttach": true` in `launch.json` does the same for any active job
+
+Changed:
+
+- *Attach to Job* asks for the job first, then for the program
+
 Fixed:
 
 - *Break on Value Change* and `breakOnChange` made a program extremely slow if its first statement is a loop, for example `DOW` directly after the declarations: the program stopped there at every pass. Why a loop still runs slower with a watch than without one is in the [FAQ](docs/FAQ.md)

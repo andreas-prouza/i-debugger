@@ -316,6 +316,8 @@ export class DebugSession {
   private replaced: Breakpoint[] = [];
   /** It is sent to IBM i, but there is no answer yet */
   private adding: Breakpoint | undefined;
+  /** stopOnAttach of the debug configuration: show at once where an active job is */
+  private stop_on_attach = false;
   /** stopOnEntry of the debug configuration. Undefined: only if the user has set nothing else that stops the program */
   private stop_on_entry: boolean | undefined;
   /** The program has not stopped at its first statement yet */
@@ -410,6 +412,7 @@ export class DebugSession {
       this.variables.watched = string_list(args.watch);
       this.watches.start = start_watches(args.breakOnChange);
       this.default_view = typeof args.debugView === "string" ? args.debugView.trim() : "";
+      this.stop_on_attach = args.stopOnAttach === true;
       this.stop_on_entry = typeof args.stopOnEntry === "boolean" ? args.stopOnEntry : undefined;
     }
     switch (command) {
@@ -485,9 +488,7 @@ export class DebugSession {
         this.is_step_out = command === "stepOut";
         return this.step(command === "next" ? "OVER" : command === "stepIn" ? "INTO" : "OUT", this.thread(args));
       case "pause":
-        this.is_pause_wanted = true;
-        // If the program is at a breakpoint at this moment, the answer only comes after it goes on
-        await Promise.race([this.request("PAUSE"), new Promise<void>(resolve => this.pauses.push(resolve))]);
+        await this.pause();
         return undefined;
       case "disconnect":
         await this.close_host(args.terminateDebuggee === undefined ? this.own_job : args.terminateDebuggee === true);
@@ -560,6 +561,12 @@ export class DebugSession {
   }
 
   /** VS Code has sent all breakpoints */
+  private async pause(): Promise<void> {
+    this.is_pause_wanted = true;
+    // If the program is at a breakpoint at this moment, the answer only comes after it goes on
+    await Promise.race([this.request("PAUSE"), new Promise<void>(resolve => this.pauses.push(resolve))]);
+  }
+
   private async start_program(): Promise<void> {
     // At a service entry point, the program is already at its first statement
     if (this.entry) {
@@ -571,6 +578,8 @@ export class DebugSession {
     if (!this.own_job) {
       // The program is running and can stop at any time, so don't wait for an answer
       prepared.catch(error => this.env.log(`First statement: ${error}`));
+      if (this.stop_on_attach && !this.stop)
+        this.pause().catch(error => this.output(`The job could not be stopped. ${error instanceof Error ? error.message : String(error)}\n`));
       return;
     }
     await prepared;
@@ -584,7 +593,7 @@ export class DebugSession {
   private async prepare_entry(): Promise<void> {
     const is_automatic = this.stop_on_entry === undefined;
     const has_text = this.views.some(({ type }) => type === "*TEXT" || type === "*LISTING");
-    if (this.stop_on_entry === false || is_automatic && (!has_text || this.has_own_stops()))
+    if (this.stop_on_entry === false || is_automatic && (!has_text || this.stop_on_attach || this.has_own_stops()))
       return;
     this.is_entry_wanted = true;
     const list = this.breakpoint_list(ENTRY_BREAKPOINTS);
@@ -1404,14 +1413,15 @@ export class DebugSession {
     this.stop = stop;
     this.has_stopped = true;
     this.is_pause_wanted = false;
-    this.pauses.splice(0).forEach(resolve => resolve());
+    const pauses = this.pauses.splice(0);
+    pauses.forEach(resolve => resolve());
     this.variables.changed = watch?.expression;
     const message = [stop.message_id, stop.message].filter(text => text).join(": ");
     if (is(StopReason.condition_failed))
       this.output("The condition of a breakpoint could not be checked.\n");
     if (watch)
       this.output(`${watch.label} has changed\n`);
-    this.event("stopped", {
+    const body = {
       reason: is(StopReason.exception) ? "exception"
         : watch ? "data breakpoint"
         : is_entry ? "entry"
@@ -1423,7 +1433,12 @@ export class DebugSession {
       hitBreakpointIds: watch?.is_wanted ? [watch.id] : undefined,
       threadId: this.thread_number(stop.thread),
       allThreadsStopped: true,
-    });
+    };
+    // The responses to these requests must come before the event. They are sent as soon as this has returned
+    if (pauses.length > 0)
+      setImmediate(() => { if (this.stop === stop) this.event("stopped", body); });
+    else
+      this.event("stopped", body);
   }
 
   // ---- Views and sources ----

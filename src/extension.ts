@@ -1,14 +1,15 @@
 import * as vscode from "vscode";
 import { DapMessage, DebugSession } from "./extension/DebugSession";
 import { History } from "./extension/history";
-import { browser_object, get_current_user, IBMiEnvironment, list_active_jobs } from "./extension/IBMi";
+import { browser_object, get_current_user, IBMiEnvironment, list_active_jobs, list_called_programs } from "./extension/IBMi";
 import { edit_profile } from "./extension/editProfile";
 import { ensure_host } from "./extension/installHost";
 import { move_breakpoints } from "./extension/moveBreakpoints";
-import { pick_job } from "./extension/pickJob";
+import { pick_active_job, pick_called_program, pick_job } from "./extension/pickJob";
 import { change_ccsid } from "./extension/changeCcsid";
 import { switch_debug_view } from "./extension/pickView";
 import { all_profiles, delete_profile, pick_profile, profile_configuration, ProfileView, restore_breakpoints, save_profile, session_profile } from "./extension/profiles";
+import { is_waiting } from "./shared/jobs";
 import { object_name, qualified_name } from "./shared/names";
 import { HOVER_NAMES, hover_range } from "./shared/variables";
 
@@ -80,11 +81,42 @@ export function activate(context: vscode.ExtensionContext): void {
   };
 
   const attach = async (node?: unknown): Promise<vscode.DebugConfiguration | undefined> => {
-    const program = await ask_program(node);
-    if (!program)
+    const configuration = (job: string, program: string) => ({ type: DEBUG_TYPE, request: "attach", name: `Attach to ${job}`, job, program });
+    if (browser_object(node)) {
+      const program = await ask_program(node);
+      const job = program && await pick_job(list_active_jobs);
+      return program && job ? configuration(job, program) : undefined;
+    }
+
+    // The program is in the call stack of the job, if it runs already
+    const picked = await pick_active_job(list_active_jobs);
+    if (!picked)
       return undefined;
-    const job = await pick_job(list_active_jobs);
-    return job ? { type: DEBUG_TYPE, request: "attach", name: `Attach to ${job}`, job, program } : undefined;
+    const { job, status = "", message } = picked;
+    const called = await list_called_programs(job).catch((error: unknown) => {
+      output.warn(`Call stack of ${job}: ${error instanceof Error ? error.message : String(error)}`);
+      return [];
+    });
+    const programs = called.filter(({ is_service_program }) => !is_service_program).map(({ name }) => name);
+    const waits = is_waiting({ status });
+    const program = programs.length === 0 ? "" : programs.length === 1 && waits ? programs[0] : await pick_called_program(called, job, message);
+    if (program === undefined)
+      return undefined;
+    if (!program) {
+      const other = await ask_program(undefined);
+      return other ? configuration(job, other) : undefined;
+    }
+    const others = programs.filter(name => name !== program);
+    const service_programs = called.filter(({ is_service_program }) => is_service_program).map(({ name }) => name);
+    if (waits)
+      void vscode.window.showInformationMessage(`Job ${job} waits for an answer${message ? `: ${message}` : ""}. The debugger shows where. Set breakpoints, choose Continue and answer the message on IBM i.`);
+    return {
+      ...configuration(job, program),
+      ...others.length > 0 && { additionalPrograms: others },
+      ...service_programs.length > 0 && { servicePrograms: service_programs },
+      // It waits anyway
+      ...waits && { stopOnAttach: true },
+    };
   };
 
   /** The first job that calls a program is debugged: a service entry point */

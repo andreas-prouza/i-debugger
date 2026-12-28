@@ -34,7 +34,9 @@ The i-debugger icon in the activity bar opens a view with your [debug profiles](
 
 **A program without a local source**, for example one that somebody else has built: start it in the same way, you only need its name. If no breakpoint is set in it, the program stops at its first statement, and the source from IBM i is shown. Set your breakpoints there and choose *Continue*. The program needs debug data, for example from `DBGVIEW(*SOURCE)`, and IBM i must still have the source, unless the program has a listing view.
 
-**5250 session:** run *i-debugger: Attach to Job*, enter the program and choose the session from the list. You can filter the list by device, user or program. Then call the program in the session. Without a breakpoint, it stops at its first statement. The list shows the 5250 sessions and batch jobs of all users, without the jobs of IBM i itself. For any other job, choose *Enter the job name...*; `DSPJOB` shows the name.
+**A job that waits for the answer to a message (`MSGW`):** run *i-debugger: Attach to Job* and choose the job. Those that wait are at the top of the list, with the text of their message. i-debugger takes the program from the call stack of the job and stops it at once: you see the line, the callers and the variables. Set breakpoints, choose *Continue*, and answer the message on IBM i as usual. If there are several programs in the call stack, choose one; the others are debugged, too. For jobs of other users, IBM i needs the special authority `*JOBCTL` to show the call stack. Without it, enter the program.
+
+**5250 session:** run *i-debugger: Attach to Job* and choose the session from the list. You can filter the list by device, user or program. Then choose a program of its call stack, or enter another one, and call the program in the session. Without a breakpoint, it stops at its first statement. The list shows the 5250 sessions and batch jobs of all users, without the jobs of IBM i itself. For any other job, choose *Enter the job name...*; `DSPJOB` shows the name.
 
 **Web service, or a job that starts by itself:** run *i-debugger: Wait for a Program Call (Service Entry Point)*, enter the program and the user profile of the job. The first job that calls the program stops at its first statement. See [Service entry points](#service-entry-points).
 
@@ -73,6 +75,7 @@ Or use `launch.json`:
 ```
 
 - `${command:pickJob}` shows the list of jobs at every start. A fixed name like `123456/MYUSER/QPADEV0001` works too.
+- `"stopOnAttach": true` stops an active job as soon as it is debugged, and shows where it is. *Attach to Job* does that for jobs in `MSGW`.
 - Set breakpoints in the source member, in the IFS file or in a local copy of the source. The debugger finds the debug view by path, then by module name.
 - If the program stops in a source without breakpoints, the debugger looks for the file in the open folders: an IFS file by its name, a member by its name and source file (`qrpglesrc/orders.rpgle`). Folders that start with a dot are skipped. If no file or several files match equally well, it shows the source of IBM i.
 - If no breakpoint is set in the program, it stops once at its first statement. `"stopOnEntry": false` in `launch.json`, or *Edit Debug Profile* for a profile, switches this off, and with `true` it also stops there if there are breakpoints. Log points, function breakpoints and `breakOnChange` count as breakpoints, but not those in sources of other programs. A [service entry point](#service-entry-points) always stops at the first statement.

@@ -1,34 +1,49 @@
 import * as vscode from "vscode";
-import { ActiveJob } from "../shared/jobs";
+import { ActiveJob, CalledProgram, is_waiting } from "../shared/jobs";
 import { job_name } from "../shared/names";
 
 interface JobItem extends vscode.QuickPickItem {
-  job?: string;
+  job?: ActiveJob;
+}
+
+interface ProgramItem extends vscode.QuickPickItem {
+  program?: string;
 }
 
 function job_items(jobs: ActiveJob[]): JobItem[] {
   const items: JobItem[] = [];
-  for (const interactive of [true, false]) {
-    const group = jobs.filter(entry => entry.interactive === interactive);
+  const groups: [string, (entry: ActiveJob) => boolean][] = [
+    ["Waiting for an answer to a message", is_waiting],
+    ["5250 sessions", entry => !is_waiting(entry) && entry.interactive],
+    ["Batch jobs", entry => !is_waiting(entry) && !entry.interactive],
+  ];
+  for (const [label, is_in_group] of groups) {
+    const group = jobs.filter(is_in_group);
     if (group.length > 0)
-      items.push({ label: interactive ? "5250 sessions" : "Batch jobs", kind: vscode.QuickPickItemKind.Separator });
+      items.push({ label, kind: vscode.QuickPickItemKind.Separator });
     for (const entry of group) {
       const [number, user, name] = entry.job.split("/");
       items.push({
         label: name,
         description: `${user}  ${number}`,
-        detail: [entry.function, entry.status, entry.subsystem].filter(text => text !== "").join("  ·  "),
-        job: entry.job,
+        detail: [entry.function, entry.status, entry.subsystem, entry.message ?? ""].filter(text => text !== "").join("  ·  "),
+        job: entry,
       });
     }
   }
   return items;
 }
 
-/** Choose an active job, or type its name. Returns NUMBER/USER/NAME, undefined = cancelled. */
+/** For launch.json. Returns NUMBER/USER/NAME, undefined = cancelled */
 export async function pick_job(list: () => Promise<ActiveJob[]>): Promise<string | undefined> {
+  return (await pick_active_job(list))?.job;
+}
+
+/** Choose an active job, or type its name. If that one is not in the list, only its name is known. Undefined = cancelled */
+export async function pick_active_job(list: () => Promise<ActiveJob[]>): Promise<Pick<ActiveJob, "job"> & Partial<ActiveJob> | undefined> {
   // The list opens at once and is filled later. If it can't be read, the name can still be typed.
-  const items = list().then(
+  let known: ActiveJob[] = [];
+  const items = list().then(jobs => known = jobs).then(
     jobs => [...job_items(jobs), { label: "", kind: vscode.QuickPickItemKind.Separator }, { label: "$(edit) Enter the job name..." }],
     (error: unknown): JobItem[] => [{
       label: "$(edit) Enter the job name...",
@@ -57,5 +72,24 @@ export async function pick_job(list: () => Promise<ActiveJob[]>): Promise<string
       }
     },
   });
-  return typed && job_name(typed);
+  const job = typed && job_name(typed);
+  return job ? known.find(entry => entry.job === job) ?? { job } : undefined;
+}
+
+/**
+ * Choose a program of the call stack, the active one first. The others are debugged, too. Returns undefined if the user
+ * has cancelled, and an empty text for another program.
+ */
+export async function pick_called_program(called: CalledProgram[], job: string, message?: string): Promise<string | undefined> {
+  const programs = called.filter(({ is_service_program }) => !is_service_program);
+  const items: ProgramItem[] = programs.map(entry => {
+    const place = [entry.procedure && !entry.name.endsWith(`/${entry.procedure}`) ? `procedure ${entry.procedure}` : "", entry.statement ? `statement ${entry.statement}` : ""];
+    return { label: entry.name, description: [entry === called[0] ? "active" : "", ...place].filter(text => text).join("  ·  "), program: entry.name };
+  });
+  const picked = await vscode.window.showQuickPick<ProgramItem>([...items, { label: "", kind: vscode.QuickPickItemKind.Separator }, { label: "$(edit) Enter another program..." }], {
+    title: `Program to debug in ${job}`,
+    placeHolder: message ?? "The call stack of the job, the active program first",
+    ignoreFocusOut: true,
+  });
+  return picked && (picked.program ?? "");
 }
