@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [0.7.0]
 
 The host program on IBM i needs an update; the extension offers it.
 
