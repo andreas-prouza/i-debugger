@@ -36,7 +36,7 @@
 #include <qtedmpv.h>
 
 /* The extension installs the host program again if the version is not the one it needs */
-#define HOST_VERSION   "0.5.2"
+#define HOST_VERSION   "0.5.3"
 #define PROGRAM_NAME   "IDBG"
 
 /* The parts are included, so that they stay one module: they share static variables */
@@ -587,13 +587,14 @@ static int handle_stop(char *argv[])
   if (g_line_step.is_open && memchr(reason, '1', 7) == NULL && g_pause == PAUSE_NONE)
     return 0;
 
-  /* A new call of the procedure sets the first value of a local variable before its first line */
-  if (watch != NULL && reason[4] == '1' && view >= 0 && memchr(reason, '1', 4) == NULL
-      && is_procedure_entry(view, statement_line) && is_new_call(watch)) {
-    if (g_pause == PAUSE_NONE)
-      return 0;
-    reason[4] = '0';                /* in a loop, there can be no other stop for the pause */
+  /* A new call of the procedure sets the first value of a local variable before its first line. There can also be a */
+  /* breakpoint for the call, or a step ends there: that is still a stop.                                           */
+  if (watch != NULL && reason[4] == '1' && view >= 0 && reason[0] != '1' && is_procedure_entry(view, statement_line)
+      && is_new_call(watch)) {
+    reason[4] = '0';
     watch = NULL;
+    if (memchr(reason, '1', 7) == NULL && g_pause == PAUSE_NONE)
+      return 0;                     /* a step goes on by itself. In a loop, there can be no other stop for a pause */
   }
 
   /* The hit count of a watch, as for a breakpoint below */

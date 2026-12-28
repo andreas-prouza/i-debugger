@@ -35,6 +35,8 @@ typedef struct {
   int  view;
   int  line;
   int  rank;          /* 0 = most likely the main procedure */
+  int  statement;     /* the statement view, and its line where a call starts. 0 = there is none */
+  int  call;
   char proc[MAX_NAME];
 } procedure_t;
 
@@ -68,6 +70,27 @@ static void find_entry_module(char *module)
   QCLRPGMI(info, &size, "PGMI0100", qualified, &ec);
   if (ec.available == 0 && get_int(info) >= 358)
     from_api(module, info + 348, 10);
+}
+
+/*
+ * The line of the statement view where a call of this procedure starts: before its first statement, and only once per
+ * call, also if that is the head of a loop. In CL and OPM RPG, it is the start of the program. C has none: 0.
+ */
+static int find_call_line(int statement, int first)
+{
+  int  line;
+  int  number;
+  int  type;
+  char proc[MAX_NAME];
+  char other[MAX_NAME];
+
+  statement_info(statement, first, &number, &type, proc);
+  for (line = first - 1; line >= 1; line--) {
+    statement_info(statement, line, &number, &type, other);
+    if (strcmp(proc, other) == 0 && (type == STMT_PROC_ENTRY || (type == STMT_BLOCK && line == 1)))
+      return line;
+  }
+  return 0;
 }
 
 /*
@@ -123,6 +146,8 @@ static int find_procedures(const char *name, const char *module)
       g_procedures[found].rank = strcmp(proc, "main") == 0 ? 2 : strcmp(proc, g_views[i].module) != 0 ? 3
                                : strcmp(proc, g_views[i].pgm) == 0 ? 0 : 1;
       strcpy(g_procedures[found].proc, proc);
+      g_procedures[found].statement = statement;
+      g_procedures[found].call = find_call_line(statement, line);
       found++;
     }
   }
@@ -135,8 +160,24 @@ static int is_of_main(int i, int is_known)
   return !is_known || is_main_view(&g_views[g_procedures[i].view]);
 }
 
+/* The fields of a procedure in the answer to ENTRY */
+static void put_procedure(line_t *line, int i)
+{
+  const procedure_t *found = &g_procedures[i];
+
+  put_int(line, found->view);
+  put_int(line, found->line);
+  put(line, found->proc);
+  put(line, g_views[found->view].view_type);
+  if (found->call > 0) {
+    put_int(line, found->statement);
+    put_int(line, found->call);
+  }
+}
+
 /*
- * ENTRY procedure: view and line of its first statement, its name and the type of the view. Several modules can have
+ * ENTRY procedure: view and line of its first statement, its name and the type of the view, and if there is one, view
+ * and line where a call starts, see find_call_line. Several modules can have
  * a local procedure of this name, so each one is a data line. The answer has the first one.
  * Without a name: the main procedure. IBM i only tells its module. In RPG, CL and COBOL it usually has the name of
  * the module, in C it is main. RPG allows any name with MAIN: then the client has to choose.
@@ -204,18 +245,12 @@ static void cmd_entry(int id, char f[][MAX_FIELD])
     if (is_all && !is_of_main(i, is_known))
       continue;
     begin(&line, "D", id);
-    put_int(&line, g_procedures[i].view);
-    put_int(&line, g_procedures[i].line);
-    put(&line, g_procedures[i].proc);
-    put(&line, g_views[g_procedures[i].view].view_type);
+    put_procedure(&line, i);
     send_line(&line);
   }
   begin(&line, "R", id);
   put(&line, "OK");
-  put_int(&line, g_procedures[chosen].view);
-  put_int(&line, g_procedures[chosen].line);
-  put(&line, g_procedures[chosen].proc);
-  put(&line, g_views[g_procedures[chosen].view].view_type);
+  put_procedure(&line, chosen);
   send_line(&line);
 }
 

@@ -107,6 +107,14 @@ interface Breakpoint {
   log?: string;
   /** Not of the user: the watches of the debug configuration are set here */
   is_start?: boolean;
+  /** The same if it is at the first statement of this procedure, because the language has none for the call itself: C */
+  loop_procedure?: string;
+  /** The same in OPM CL: the watches can only be set at the first statement with code, so a breakpoint is set there */
+  first?: { view: number, line: number };
+  /** ... which is removed when the program comes to it: it can be in a loop */
+  is_once?: boolean;
+  /** Not of the user either, see renew_watches */
+  is_renewal?: boolean;
   /** Not of the user either: stopOnEntry of the debug configuration */
   is_entry?: boolean;
   /** What the user has entered. If VS Code sends it again, the hits are kept */
@@ -210,8 +218,26 @@ const ENTRY_BREAKPOINTS = "entry";
 const ALL_PROCEDURES = "*";
 /** A hit count that is never met: the host program lets the job go on by itself */
 const NEVER = "< 0";
+/** At the first statement of a C function, it can be in a loop. After so many stops, it is removed */
+const RENEWAL_LIMIT = "= 2000";
 /** VS Code uses the same numbers for watches, and those start with 1 */
 const FIRST_BREAKPOINT_ID = 100_000;
+
+/** Where a breakpoint stops the program when a procedure is called */
+interface CallPosition {
+  view: number;
+  line: number;
+  /** The language has no statement for the call, so it is the first statement. In a loop, the program can come to it very often */
+  is_loop: boolean;
+  /** The first statement with code */
+  first: { view: number, line: number };
+}
+
+/** A row of ENTRY */
+function call_position([view, line, , , call_view, call_line]: string[]): CallPosition {
+  const first = { view: Number(view), line: Number(line) };
+  return call_line ? { view: Number(call_view), line: Number(call_line), is_loop: false, first } : { ...first, is_loop: true, first };
+}
 
 function entry_key({ module, name }: EntryProcedure): string {
   return `${module}|${name}`;
@@ -280,6 +306,8 @@ export class DebugSession {
   private can_invalidate = false;
   /** The user has chosen Pause, and the program has not stopped since then */
   private is_pause_wanted = false;
+  /** The requests for it that have no answer yet */
+  private readonly pauses: (() => void)[] = [];
   /** Until the next command of the user. The host program needs the breakpoints of the caller for it, without their conditions */
   private is_step_out = false;
   /** A step in the source of an SQL routine: OVER or INTO. Undefined for all other steps */
@@ -458,7 +486,8 @@ export class DebugSession {
         return this.step(command === "next" ? "OVER" : command === "stepIn" ? "INTO" : "OUT", this.thread(args));
       case "pause":
         this.is_pause_wanted = true;
-        await this.request("PAUSE");
+        // If the program is at a breakpoint at this moment, the answer only comes after it goes on
+        await Promise.race([this.request("PAUSE"), new Promise<void>(resolve => this.pauses.push(resolve))]);
         return undefined;
       case "disconnect":
         await this.close_host(args.terminateDebuggee === undefined ? this.own_job : args.terminateDebuggee === true);
@@ -687,8 +716,8 @@ export class DebugSession {
     }
   }
 
-  /** View and line of all procedures of this name. Several modules can have one */
-  private async find_procedures(name: string): Promise<{ view: number, line: number }[]> {
+  /** View and line of all procedures of this name, and where a call starts. Several modules can have one */
+  private async find_procedures(name: string): Promise<{ view: number, line: number, call: CallPosition }[]> {
     await this.load_bound_programs();
     let problem: unknown;
     const find = async () => {
@@ -708,12 +737,12 @@ export class DebugSession {
     if (!found)
       throw problem;
     await this.load_added_views(found);
-    return found.map(([view, line]) => ({ view: Number(view), line: Number(line) }));
+    return found.map(fields => ({ view: Number(fields[0]), line: Number(fields[1]), call: call_position(fields) }));
   }
 
   /** Rows of ENTRY: IBM i doesn't always list the statement views, then the host program has added this one */
   private async load_added_views(rows: string[][]): Promise<void> {
-    if (rows.some(([view]) => !this.views.some(({ index }) => index === Number(view))))
+    if (rows.some(([view, , , , call_view = view]) => [view, call_view].some(added => !this.views.some(({ index }) => index === Number(added)))))
       await this.load_views();
   }
 
@@ -973,15 +1002,16 @@ export class DebugSession {
         return;
       try {
         if (procedure) {
-          for (const { view, line } of await this.find_procedures(procedure))
-            await this.add_breakpoint(start, [], view, line, {}, { is_start: true });
+          for (const { call } of await this.find_procedures(procedure))
+            await this.add_start_breakpoint(start, call, procedure);
           continue;
         }
         const { fields } = await this.find_entry(host, procedure);
         await this.load_added_views([fields]);
-        const [view, line, name] = fields;
+        const [view, , name] = fields;
+        const call = call_position(fields);
         this.main_procedure = { module: this.module_key(Number(view)), name };
-        await this.add_breakpoint(start, [], Number(view), Number(line), {}, { is_start: true });
+        await this.add_start_breakpoint(start, call, procedure);
       } catch (error) {
         const names = this.watches.start.filter(entry => (entry.procedure ?? "") === procedure).map(({ variable }) => variable);
         this.output(`${names.join(", ")}: watched from the next stop on. ${error instanceof Error ? error.message : String(error)}\n`);
@@ -989,12 +1019,41 @@ export class DebugSession {
     }
   }
 
+  private async add_start_breakpoint(list: Breakpoint[], { view, line, is_loop, first }: CallPosition, procedure: string): Promise<void> {
+    // From the second call on, a watch that is set at the start of an OPM CL program notices nothing (seen on 7.5 and 7.6)
+    const is_opm_cl = this.views_by_index.get(first.view)?.is_opm === true && /^cl/i.test(this.language(first.view));
+    await this.add_breakpoint(list, [], view, line, {}, { is_start: true, loop_procedure: is_loop ? procedure : undefined, first: is_opm_cl && !is_loop ? first : undefined });
+  }
+
+  /** The program has stopped where the watches of the debug configuration are set. Returns false if they can only be set at its first statement */
+  private async is_start_reached(stop: StopInfo): Promise<boolean> {
+    const here = stop.flags[StopReason.breakpoint] === "1" ? this.at_stop(stop).filter(({ is_start }) => is_start) : [];
+    const first = here.find(breakpoint => breakpoint.first)?.first;
+    // As in load_new_views: if the breakpoints are being changed, that only goes on after this stop
+    if (!first || this.queued > 0)
+      return true;
+    const list = this.breakpoint_list(START_BREAKPOINTS);
+    return this.in_queue(async () => {
+      if (!list.some(({ is_once }) => is_once))
+        await this.add_breakpoint(list, [], first.view, first.line, {}, { is_start: true, is_once: true });
+    }).then(() => false, error => {
+      this.env.log(`First statement: ${error}`);
+      return true;
+    });
+  }
+
   /**
    * When a program has ended, IBM i keeps the watches of its global variables, but in the next call they can be at another
    * place. And in OPM RPG and COBOL, a watch notices nothing until the debugger stops the program again (both seen on
-   * 7.5). So it stops at its first statement: the host program sets the watches again there and lets it go on.
+   * 7.5). So it stops when it is called: the host program sets the watches again there and lets it go on.
    */
   private async renew_watches(): Promise<void> {
+    // In a loop, a stop takes much longer here than in the host program, which counts those of a renewal
+    const start = this.breakpoint_list(START_BREAKPOINTS);
+    for (const breakpoint of start.filter(({ loop_procedure }) => loop_procedure !== undefined && this.watches.are_renewed(loop_procedure))) {
+      await this.remove_breakpoint(start, breakpoint);
+      this.renewed = "";
+    }
     const wanted = new Map(this.watches.entries.map(entry => [entry_key(entry), entry]));
     const key = [...wanted.keys()].join();
     if (key === this.renewed)
@@ -1005,9 +1064,9 @@ export class DebugSession {
       try {
         const { data } = await this.request("ENTRY", [name]);
         await this.load_added_views(data);
-        for (const [view, line] of data)
-          if (this.module_key(Number(view)) === module && !this.breakpoints.get(START_BREAKPOINTS)?.some(other => other.view === Number(view) && other.line === Number(line)))
-            await this.add_breakpoint(active, [], Number(view), Number(line), { hitCondition: NEVER });
+        for (const { view, line, is_loop } of data.map(call_position))
+          if (this.module_key(view) === module && !this.breakpoints.get(START_BREAKPOINTS)?.some(other => other.view === view && other.line === line))
+            await this.add_breakpoint(active, [], view, line, { hitCondition: is_loop ? RENEWAL_LIMIT : NEVER }, { is_renewal: true });
       } catch (error) {
         this.env.log(`Watches in ${name}: ${error}`);
         problem ??= error;
@@ -1040,12 +1099,39 @@ export class DebugSession {
     return entry(frames.slice(first, end < 0 ? undefined : end).filter(other => other.view >= 0).pop()!);
   }
 
+  /** The program has come to the first statement of a C function very often: most likely, that is a loop */
+  private async stop_renewals(breakpoint: Breakpoint): Promise<void> {
+    const is_idle = this.queued === 0;
+    const done = this.in_queue(async () => {
+      const list = this.breakpoint_list(WATCH_BREAKPOINTS);
+      if (list.includes(breakpoint))
+        await this.remove_breakpoint(list, breakpoint);
+    }).catch(error => this.env.log(`Watches: ${error}`));
+    // As in load_new_views
+    if (is_idle)
+      await done;
+    if (!this.is_renewal_told)
+      this.output("Watched variables: the program comes to the first statement of its main function very often. To keep it fast, "
+        + "changes in the next call of the program can be missed.\n");
+    this.is_renewal_told = true;
+  }
+
+  /** Remove the breakpoint at the first statement of an OPM CL program, see add_start_breakpoint */
+  private async leave_start(stop: StopInfo): Promise<void> {
+    const list = this.breakpoint_list(START_BREAKPOINTS);
+    for (const breakpoint of this.at_stop(stop, list).filter(({ is_once }) => is_once))
+      await this.remove_breakpoint(list, breakpoint);
+  }
+
   /** At every stop: the watches of the debug configuration, and the hidden breakpoints that could not be set before */
   private async prepare_stop(stop: StopInfo): Promise<void> {
-    if (this.watches.start.length > 0)
+    if (this.watches.start.length > 0 && await this.is_start_reached(stop))
       await this.set_start_watches(stop);
     const is_idle = this.queued === 0;
-    const done = this.in_queue(() => this.renew_watches()).catch(error => this.env.log(`Watches: ${error}`));
+    const done = this.in_queue(async () => {
+      await this.leave_start(stop);
+      await this.renew_watches();
+    }).catch(error => this.env.log(`Watches: ${error}`));
     // As in load_new_views
     if (is_idle)
       await done;
@@ -1249,7 +1335,9 @@ export class DebugSession {
         if (hit && !hit(breakpoint.hits))
           continue;
       }
-      if (log === undefined)
+      if (breakpoint.is_renewal)
+        await this.stop_renewals(breakpoint);
+      else if (log === undefined)
         is_stop = true;
       else
         await this.write_log(log, stop);
@@ -1316,6 +1404,7 @@ export class DebugSession {
     this.stop = stop;
     this.has_stopped = true;
     this.is_pause_wanted = false;
+    this.pauses.splice(0).forEach(resolve => resolve());
     this.variables.changed = watch?.expression;
     const message = [stop.message_id, stop.message].filter(text => text).join(": ");
     if (is(StopReason.condition_failed))
@@ -1932,7 +2021,7 @@ export class DebugSession {
 
   /** Set a breakpoint and add it to a list. Old: the breakpoints before, for their hit counts */
   private async add_breakpoint(list: Breakpoint[], old: Breakpoint[], view: number, line: number, options: BreakpointOptions,
-      own: Pick<Breakpoint, "is_start" | "is_entry"> = {}): Promise<Breakpoint> {
+      own: Pick<Breakpoint, "is_start" | "is_entry" | "is_renewal" | "loop_procedure" | "first" | "is_once"> = {}): Promise<Breakpoint> {
     const [text, hit_text] = [options.condition?.trim() ?? "", options.hitCondition?.trim() ?? ""];
     const hit = hit_text ? parse_hit_condition(hit_text) : undefined;
     const { condition, check } = text ? await this.breakpoint_condition(view, line, text) : { condition: "", check: undefined };
@@ -2033,23 +2122,27 @@ export class DebugSession {
     // The program may be running, so each one is known until it is removed
     const active = [...old];
     this.breakpoints.set(key, active);
-    for (const breakpoint of old) {
-      try {
-        const { fields: [, , hits] } = await this.request("CLEAR", [breakpoint.view, breakpoint.line]);
-        this.take_hits(breakpoint.view, breakpoint.statement, hits ? Number(hits) : undefined);
-      } catch (error) {
-        this.output(`The breakpoint in line ${await this.shown_line(breakpoint)} could not be removed. ${error instanceof Error ? error.message : String(error)}\n`);
-        continue;
-      }
-      active.splice(active.indexOf(breakpoint), 1);
-      this.replaced.push(breakpoint);
-      // That was also the breakpoint of the others at this statement
-      const other = this.at_statement(breakpoint.view, breakpoint.statement).pop();
-      if (other)
-        await this.set_statement_breakpoint(other)
-          .catch(async error => this.output(`The breakpoint in line ${await this.shown_line(other)} of another debug view is lost: ${error}\n`));
-    }
+    for (const breakpoint of old)
+      await this.remove_breakpoint(active, breakpoint);
     return { old, active };
+  }
+
+  /** It stays in its list if it can't be removed */
+  private async remove_breakpoint(list: Breakpoint[], breakpoint: Breakpoint): Promise<void> {
+    try {
+      const { fields: [, , hits] } = await this.request("CLEAR", [breakpoint.view, breakpoint.line]);
+      this.take_hits(breakpoint.view, breakpoint.statement, hits ? Number(hits) : undefined);
+    } catch (error) {
+      this.output(`The breakpoint in line ${await this.shown_line(breakpoint)} could not be removed. ${error instanceof Error ? error.message : String(error)}\n`);
+      return;
+    }
+    list.splice(list.indexOf(breakpoint), 1);
+    this.replaced.push(breakpoint);
+    // That was also the breakpoint of the others at this statement
+    const other = this.at_statement(breakpoint.view, breakpoint.statement).pop();
+    if (other)
+      await this.set_statement_breakpoint(other)
+        .catch(async error => this.output(`The breakpoint in line ${await this.shown_line(other)} of another debug view is lost: ${error}\n`));
   }
 
   /** Watches are data breakpoints in VS Code */

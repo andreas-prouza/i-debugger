@@ -3810,6 +3810,86 @@ test("breakOnChange also works if the program has its variables at another place
   await client.request("disconnect");
 });
 
+/** Commands for breakpoints, those of IBM i's statement view have the view 2 */
+const break_commands = () => client.commands.filter(command => /^(BREAK|CLEAR)\t/.test(command));
+
+test("breakOnChange: the hidden breakpoint is at the call of the procedure, not at its first statement", async () => {
+  client = new Client({ env: { FAKE_ENTRY: "MAIN", FAKE_ACTIVATION: "1" } });
+  await client.request("initialize");
+  await client.request("attach", { program: "TESTLIB/ORDERS", job: "123456/ME/LOOP", breakOnChange: ["COUNT"] });
+  await client.event("initialized");
+  await client.until_stopped("configurationDone");
+  assert.equal(break_commands().length, 1);
+  assert.match(break_commands()[0], /^BREAK\t\d+\t1\b/);
+  // Also in the next calls, with the variables at another place
+  for (let i = 0; i < 6; i++)
+    assert.equal((await client.until_stopped("continue")).body.reason, "data breakpoint");
+  await client.request("disconnect");
+});
+
+test("breakOnChange: the first value of a local variable in the next call is no change", async () => {
+  client = new Client({ env: { FAKE_ENTRY: "7", FAKE_INIT_ONLY: "1" } });
+  await client.request("initialize");
+  await client.request("attach", { program: "TESTLIB/ORDERS", job: "123456/ME/LOOP", breakOnChange: [{ variable: "EXTRA", procedure: "ADD" }] });
+  await client.event("initialized");
+  // After the call
+  await client.set_breakpoints(MEMBER, 8);
+  await client.until_stopped("configurationDone");
+  // The variable gets its value at the statement of the hidden breakpoint
+  for (let i = 0; i < 4; i++)
+    assert.equal((await client.until_stopped("continue")).body.reason, "breakpoint");
+  assert.ok(client.commands.some(command => /^WATCH\tEXTRA\t/.test(command)));
+  await client.request("disconnect");
+});
+
+test("OPM CL: breakOnChange in every call of the program", async () => {
+  client = new Client({ env: { FAKE_OPM: "CL", FAKE_TAXES: "1" } });
+  await client.request("initialize");
+  await client.request("attach", { program: "TESTLIB/ORDERS", job: "123456/ME/LOOP", servicePrograms: ["TESTLIB/TAXES"],
+    breakOnChange: [{ variable: "&EXTRA", procedure: "TAXES" }] });
+  await client.event("initialized");
+  await client.until_stopped("configurationDone");
+  for (let i = 0; i < 5; i++)
+    assert.equal((await client.until_stopped("continue")).body.description, "&EXTRA has changed");
+  // The one at the first statement with code is only there until the program comes to it
+  const [call, ...others] = break_commands().map(command => command.split("\t").slice(0, 3).join(" "));
+  assert.match(call, /^BREAK \d+ 1$/);
+  assert.ok(others.length >= 6 && others.every((command, i) => command.startsWith(i % 2 ? "CLEAR" : "BREAK") && command.slice(5) === others[0].slice(5)), others.join());
+  assert.ok(others[0] !== call);
+  assert.deepEqual(outputs(/not watched/), []);
+  await client.request("disconnect");
+});
+
+test("C: a watch doesn't slow down a program whose first statement is a loop", async () => {
+  client = new Client({ env: { FAKE_C: "1", FAKE_FAST: "1" } });
+  await client.request("initialize");
+  await client.request("attach", { program: "TESTLIB/ORDERS", job: "123456/ME/LOOP", breakOnChange: [{ variable: "count", hitCondition: "> 100000000" }] });
+  await client.event("initialized");
+  await client.request("configurationDone");
+  await client.wait(() => outputs(/comes to the first statement of its main function very often/).length > 0);
+  // C has no statement for the call. The extension only gets the first stop, the host program counts the others
+  await client.wait(() => break_commands().length === 4);
+  const [first, removed, second, last] = break_commands().map(command => command.split("\t"));
+  assert.deepEqual([first[0], removed[0], second[0], last[0]], ["BREAK", "CLEAR", "BREAK", "CLEAR"]);
+  assert.ok(second.includes("EQ 2000"), second.join());
+  assert.ok([removed, second, last].every(([, view, line]) => view === first[1] && line === first[2]));
+  assert.ok(client.commands.filter(command => /^SKIP/.test(command)).length <= 3);
+  await client.until_stopped("pause");
+  assert.equal(outputs(/very often/).length, 1);
+  await client.request("disconnect");
+});
+
+test("a pause is answered if the answer of the host program only comes after the program goes on", async () => {
+  await attach_loop({ FAKE_STOP_IN: "answer2" });
+  await client.set_breakpoints(MEMBER, 7);
+  const answer = await client.raw("pause", { threadId: 1 });
+  assert.ok(answer.success);
+  await client.event("stopped");
+  assert.equal((await client.top_frame()).line, 7);
+  await client.until_stopped("continue");
+  await client.request("disconnect");
+});
+
 test("a job with another CCSID", async () => {
   await launch({ env: { FAKE_JOB_LATIN1: "1" } });
   await client.set_breakpoints(MEMBER, 4);

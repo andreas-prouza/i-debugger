@@ -1,5 +1,15 @@
 # Changelog
 
+## [Unreleased]
+
+The host program on IBM i needs an update; the extension offers it.
+
+Fixed:
+
+- *Break on Value Change* and `breakOnChange` made a program extremely slow if its first statement is a loop, for example `DOW` directly after the declarations: the program stopped there at every pass. Why a loop still runs slower with a watch than without one is in the [FAQ](docs/FAQ.md)
+- *Pause* could stay without an answer until *Continue*, if the program was at a breakpoint that i-debugger doesn't show, for example in such a loop
+- `breakOnChange` with a local variable: the first value in a later call of the program could be reported as a change
+
 ## [0.6.0]
 
 The host program on IBM i needs an update; the extension offers it.

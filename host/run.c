@@ -715,7 +715,8 @@ static void cmd_watch(int id, char f[][MAX_FIELD])
   watch->thread = thread;
   position = (statement = statement_view(index, &ec)) >= 0 && load_statements(statement, &ec) == 0
              ? map_line(index, scope, statement) : 0;
-  for (i = 1; i <= position && watch->start.line == 0; i++) {
+  /* The first line with code can also come after the position, if that is the call of the procedure */
+  for (i = 1; position > 0 && i <= statement_count(statement) && watch->start.line == 0; i++) {
     statement_info(statement, i, &number_of, &kind, proc);
     if (is_code(kind) && is_same_procedure(statement, i, position)) {
       watch->start.view = statement;

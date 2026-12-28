@@ -8,7 +8,7 @@ It uses the SSH connection of [Code for IBM i](https://marketplace.visualstudio.
 
 ![A program stopped at a breakpoint, with its variables, watched values and the call stack](images/screenshots/debug.png)
 
-> **Status: preview.** Tried on IBM i 7.5 with ILE programs in RPG, CL, COBOL, C and C++, with embedded SQL in RPG, COBOL and C, with SQL procedures, functions and triggers, and with OPM programs in RPG III, CL and COBOL. Not tried yet: other releases. Use it on a development system, not in production. Please report what doesn't work as an [issue](https://github.com/andreas-prouza/i-debugger/issues).
+> **Status: preview.** Tried on IBM i 7.5 with ILE programs in RPG, CL, COBOL, C and C++, with embedded SQL in RPG, COBOL and C, with SQL procedures, functions and triggers, and with OPM programs in RPG III, CL and COBOL. Most of it was also tried on 7.6, but not C++, OPM COBOL and SQL triggers. Not tried yet: older releases. Use it on a development system, not in production. Please report what doesn't work as an [issue](https://github.com/andreas-prouza/i-debugger/issues).
 
 ## Set up
 

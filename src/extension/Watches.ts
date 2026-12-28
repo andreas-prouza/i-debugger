@@ -41,6 +41,8 @@ export class Watches {
   /** Those of the debug configuration, "breakOnChange" */
   start: StartWatch[] = [];
   private readonly failed = new Set<StartWatch>();
+  /** The one in the list above for each of them */
+  private readonly started = new Map<StartWatch, string>();
 
   /** IBM i watches at least one variable */
   get is_active(): boolean {
@@ -57,6 +59,17 @@ export class Watches {
   /** The procedures whose call can move the watched global variables */
   get entries(): EntryProcedure[] {
     return [...this.watches.values()].flatMap(watch => watch.number && (watch.is_wanted || watch.is_start) && watch.entry ? [watch.entry] : []);
+  }
+
+  /**
+   * Does the host program watch all variables that the debug configuration has for this procedure, without help? It sets
+   * those of global variables again in the next call of the program, see renew_watches in DebugSession.
+   */
+  are_renewed(procedure: string): boolean {
+    return this.start.filter(entry => (entry.procedure ?? "") === procedure).every(entry => {
+      const watch = this.watches.get(this.started.get(entry) ?? "");
+      return watch?.number && watch.entry && !watch.is_local;
+    });
   }
 
   /** Can this expression be watched? */
@@ -113,12 +126,14 @@ export class Watches {
   }
 
   /** Returns false if it is a local variable, and those of this procedure are not wanted */
-  private async start_watch({ variable, condition, hitCondition }: StartWatch, frame: Frame, with_local: boolean, is_new_call: boolean,
+  private async start_watch(entry: StartWatch, frame: Frame, with_local: boolean, is_new_call: boolean,
       is_called: (frame: Frame) => boolean): Promise<boolean> {
+    const { variable, condition, hitCondition } = entry;
     const id = await this.prepare(variable, frame);
     let watch = this.watches.get(id)!;
     if (watch.is_local && !with_local)
       return false;
+    this.started.set(entry, id);
     if (watch.is_local && watch.number && is_new_call) {
       // It still belongs to the storage of the last call. This one can have another place in storage
       await this.remove(watch);
