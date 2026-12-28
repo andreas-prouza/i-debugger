@@ -72,6 +72,16 @@ export class Watches {
     });
   }
 
+  /**
+   * The variables that the debug configuration has for this procedure and that can't be watched. None if a local one is
+   * watched: that has to be set again in every call.
+   */
+  missing(procedure: string): string[] {
+    const entries = this.start.filter(entry => (entry.procedure ?? "") === procedure);
+    const watch_of = (entry: StartWatch) => this.watches.get(this.started.get(entry) ?? "");
+    return entries.some(entry => watch_of(entry)?.is_local) ? [] : entries.filter(entry => !watch_of(entry)?.number).map(({ variable }) => variable);
+  }
+
   /** Can this expression be watched? */
   async info(expression: string | undefined, frame: Frame | undefined): Promise<unknown> {
     if (!expression || !frame || expression.includes("="))

@@ -6,19 +6,21 @@ The host program on IBM i needs an update; the extension offers it.
 
 New:
 
-- *Attach to Job* finds the program by itself: choose the job, and i-debugger takes the program from its call stack. If there are several, or if the job doesn't wait for an answer, you choose one from a list. The other programs and service programs of the call stack are debugged, too
-- Jobs that wait for the answer to a message (`MSGW`) are at the top of the list, with the text of the message. Such a job is stopped at once, so you see the line, the call stack and the variables before you answer
+- *Attach to Job* finds the program by itself: choose the job, and i-debugger takes the program from its call stack. If there are several, or if the job doesn't wait for an answer, you choose one from a list. The other programs and service programs of the call stack are debugged, too: 20 of each at most, the last called ones
+- Jobs that wait for the answer to a message (`MSGW`) are at the top of the list, with the text of the message. Such a job is stopped at once, so you see the line, the call stack and the variables before you answer. The list doesn't wait longer than 2 seconds for these texts
 - `"stopOnAttach": true` in `launch.json` does the same for any active job
 
 Changed:
 
 - *Attach to Job* asks for the job first, then for the program
+- If one of the additional programs or service programs can't be debugged, for example because you have no authority to it, *attach* leaves it out and tells you in the *Debug Console*. Before, the session didn't start. For a new batch job, it is still an error
 
 Fixed:
 
 - *Break on Value Change* and `breakOnChange` made a program extremely slow if its first statement is a loop, for example `DOW` directly after the declarations: the program stopped there at every pass. Why a loop still runs slower with a watch than without one is in the [FAQ](docs/FAQ.md)
 - *Pause* could stay without an answer until *Continue*, if the program was at a breakpoint that i-debugger doesn't show, for example in such a loop
 - `breakOnChange` with a local variable: the first value in a later call of the program could be reported as a change
+- C and C++: `breakOnChange` with a variable that can't be watched, for example because its name is wrong, made a program very slow if the function is called often
 
 ## [0.6.0]
 

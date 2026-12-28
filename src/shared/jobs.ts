@@ -25,6 +25,20 @@ export interface CalledProgram {
   statement: string;
 }
 
+/** Internal field of a debug configuration: the job waits for the answer to this message, which can be unknown (empty) */
+export const WAITS_FOR = "__waitsFor";
+
+/** STRDBG accepts so many programs, and as many service programs */
+const MAX_PROGRAMS = 20;
+
+/** The other programs of a call stack for the debug configuration. If there are too many, the last called ones */
+export function other_programs(called: CalledProgram[], program: string): { additionalPrograms?: string[], servicePrograms?: string[] } {
+  const names = (is_wanted: boolean) => called.filter(({ is_service_program }) => is_service_program === is_wanted).map(({ name }) => name);
+  const programs = names(false).filter(name => name !== program.trim().toUpperCase()).slice(0, MAX_PROGRAMS - 1);
+  const service_programs = names(true).slice(0, MAX_PROGRAMS);
+  return { ...programs.length > 0 && { additionalPrograms: programs }, ...service_programs.length > 0 && { servicePrograms: service_programs } };
+}
+
 /** The job waits for the answer to a message */
 export function is_waiting({ status }: Pick<ActiveJob, "status">): boolean {
   return status === "MSGW";

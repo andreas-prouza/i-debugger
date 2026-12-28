@@ -2,6 +2,7 @@ import { HostChannel, HostClient, HostError } from "./HostClient";
 import { check_sql_quotes, Condition, debugger_condition, host_hit_condition, is_assignment, is_c, is_own_check, null_operands, parse_condition, parse_hit_condition } from "../shared/condition";
 import { blocks_at, check_sql_names, listing_variables, mark_nearest, resolve_sql_names, sql_condition, SqlVariable, sql_variables } from "../shared/sqlRoutine";
 import { is_embedded_sql, is_only_keyword, is_sql_path, RoutineLines, SqlFile, SqlRoutine, view_routine } from "../shared/sqlSource";
+import { WAITS_FOR } from "../shared/jobs";
 import { ccsid_number, job_name, object_name, qualified_name, qualified_names } from "../shared/names";
 import { parse_stop, StopInfo, StopReason } from "../shared/protocol";
 import { best_local_file, file_to_view, find_debug_view, is_full_match, is_only_in, is_precompiler_source, is_same_file, is_same_source, match_score, member_or_path, next_reference, Segment, source_name, source_reference, view_to_file } from "../shared/sourceMap";
@@ -109,6 +110,8 @@ interface Breakpoint {
   is_start?: boolean;
   /** The same if it is at the first statement of this procedure, because the language has none for the call itself: C */
   loop_procedure?: string;
+  /** How often the program has stopped there */
+  passes?: number;
   /** The same in OPM CL: the watches can only be set at the first statement with code, so a breakpoint is set there */
   first?: { view: number, line: number };
   /** ... which is removed when the program comes to it: it can be in a loop */
@@ -220,6 +223,8 @@ const ALL_PROCEDURES = "*";
 const NEVER = "< 0";
 /** At the first statement of a C function, it can be in a loop. After so many stops, it is removed */
 const RENEWAL_LIMIT = "= 2000";
+/** The same if a variable can't be watched there. The extension tries it again at each stop, which takes about 0.3 seconds */
+const PASS_LIMIT = 20;
 /** VS Code uses the same numbers for watches, and those start with 1 */
 const FIRST_BREAKPOINT_ID = 100_000;
 
@@ -412,7 +417,7 @@ export class DebugSession {
       this.variables.watched = string_list(args.watch);
       this.watches.start = start_watches(args.breakOnChange);
       this.default_view = typeof args.debugView === "string" ? args.debugView.trim() : "";
-      this.stop_on_attach = args.stopOnAttach === true;
+      this.stop_on_attach = args.stopOnAttach === true || args[WAITS_FOR] !== undefined;
       this.stop_on_entry = typeof args.stopOnEntry === "boolean" ? args.stopOnEntry : undefined;
     }
     switch (command) {
@@ -560,13 +565,13 @@ export class DebugSession {
     await host.request("HELLO", [], START_TIMEOUT);
   }
 
-  /** VS Code has sent all breakpoints */
   private async pause(): Promise<void> {
     this.is_pause_wanted = true;
     // If the program is at a breakpoint at this moment, the answer only comes after it goes on
     await Promise.race([this.request("PAUSE"), new Promise<void>(resolve => this.pauses.push(resolve))]);
   }
 
+  /** VS Code has sent all breakpoints */
   private async start_program(): Promise<void> {
     // At a service entry point, the program is already at its first statement
     if (this.entry) {
@@ -1059,9 +1064,18 @@ export class DebugSession {
   private async renew_watches(): Promise<void> {
     // In a loop, a stop takes much longer here than in the host program, which counts those of a renewal
     const start = this.breakpoint_list(START_BREAKPOINTS);
-    for (const breakpoint of start.filter(({ loop_procedure }) => loop_procedure !== undefined && this.watches.are_renewed(loop_procedure))) {
+    for (const breakpoint of [...start]) {
+      const { loop_procedure, passes = 0 } = breakpoint;
+      if (loop_procedure === undefined)
+        continue;
+      const missing = passes >= PASS_LIMIT ? this.watches.missing(loop_procedure) : [];
+      if (missing.length === 0 && !this.watches.are_renewed(loop_procedure))
+        continue;
       await this.remove_breakpoint(start, breakpoint);
       this.renewed = "";
+      if (missing.length > 0)
+        this.output(`${missing.join(", ")}: can't be watched, and the program comes to the first statement of the ${loop_procedure ? `function ${loop_procedure}` : "main function"} very often. `
+          + "To keep it fast, this is only tried again at the next stop.\n");
     }
     const wanted = new Map(this.watches.entries.map(entry => [entry_key(entry), entry]));
     const key = [...wanted.keys()].join();
@@ -1134,6 +1148,9 @@ export class DebugSession {
 
   /** At every stop: the watches of the debug configuration, and the hidden breakpoints that could not be set before */
   private async prepare_stop(stop: StopInfo): Promise<void> {
+    if (stop.flags[StopReason.breakpoint] === "1")
+      for (const breakpoint of this.at_stop(stop, this.breakpoint_list(START_BREAKPOINTS)))
+        breakpoint.passes = (breakpoint.passes ?? 0) + 1;
     if (this.watches.start.length > 0 && await this.is_start_reached(stop))
       await this.set_start_watches(stop);
     const is_idle = this.queued === 0;

@@ -29,8 +29,9 @@ interface CodeForIBMi {
   instance: { getConnection(): Connection | undefined };
 }
 
-/** Each one is a query, and the list waits for them */
-const MAX_MESSAGES = 10;
+/** The messages of the waiting jobs: milliseconds for all of them, and queries at the same time */
+const MESSAGE_TIME = 2_000;
+const MESSAGE_QUERIES = 4;
 
 const CODE_FOR_IBMI = "halcyontechltd.code-for-ibmi";
 
@@ -50,10 +51,17 @@ async function get_connection(): Promise<Connection> {
 export async function list_active_jobs(): Promise<ActiveJob[]> {
   const connection = await get_connection();
   const jobs = to_active_jobs(await connection.runSQL(ACTIVE_JOBS_SQL));
-  // The job log of another user can need more authority. Then there is no text
-  await Promise.all(jobs.filter(is_waiting).slice(0, MAX_MESSAGES).map(async entry => {
-    entry.message = await connection.runSQL(waiting_message_sql(entry.job)).then(waiting_message, () => undefined);
-  }));
+  // Each one is a query, and a job log can be very large. The list doesn't wait longer: then there is no text
+  const waiting = jobs.filter(is_waiting);
+  const read = async () => {
+    for (let entry = waiting.shift(); entry; entry = waiting.shift())
+      // The job log of another user can need more authority
+      entry.message = await connection.runSQL(waiting_message_sql(entry.job)).then(waiting_message, () => undefined);
+  };
+  let timer: NodeJS.Timeout | undefined;
+  await Promise.race([Promise.all(Array.from({ length: MESSAGE_QUERIES }, read)), new Promise(resolve => timer = setTimeout(resolve, MESSAGE_TIME))]);
+  clearTimeout(timer);
+  waiting.length = 0;
   return jobs;
 }
 

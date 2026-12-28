@@ -14,7 +14,7 @@ import { test } from "node:test";
 import { copy_members, file_names, opm_names, opm_variables } from "../shared/opmSource";
 import { table_counters } from "../shared/cobolSource";
 import { ccsid_number, find_job_name, host_command, job_name, qualified_name } from "../shared/names";
-import { call_stack_sql, lost_debugging_sql, to_active_jobs, to_called_programs, waiting_message, waiting_message_sql } from "../shared/jobs";
+import { call_stack_sql, lost_debugging_sql, other_programs, to_active_jobs, to_called_programs, waiting_message, waiting_message_sql } from "../shared/jobs";
 import { is_embedded_sql, is_sql_path, SqlFile } from "../shared/sqlSource";
 import { SQL_FILE, SQL_VIEWS } from "./sqlViews";
 import { decode_field, encode_command, encode_field, parse_line } from "../shared/protocol";
@@ -136,6 +136,16 @@ test("the call stack of a job: its own programs, the active one first", () => {
   assert.deepEqual(short(["L/A", "A", "1", ["*PGM"]], ["L/B", "B", "2", ["*PGM"]], ["L/A", "A", "7", ["*PGM"]]), ["L/A A 7", "L/B B 2"]);
   assert.deepEqual(short(["/A", "A", "1", ["*PGM"]]), []);
   assert.deepEqual(to_called_programs([]), []);
+});
+
+test("the other programs of a call stack: STRDBG accepts 20 of each type", () => {
+  const entries = (count: number, is_service_program: boolean) => Array.from({ length: count }, (_, i) => ({ name: `L/${is_service_program ? "S" : "P"}${i}`, is_service_program, procedure: "", statement: "" }));
+  assert.deepEqual(other_programs(entries(1, false), "L/P0"), {});
+  assert.deepEqual(other_programs([...entries(2, false), ...entries(1, true)], " l/p0 "), { additionalPrograms: ["L/P1"], servicePrograms: ["L/S0"] });
+  const { additionalPrograms = [], servicePrograms = [] } = other_programs([...entries(30, false), ...entries(30, true)], "L/P25");
+  // With the program itself, there are 20. The last called ones come first
+  assert.deepEqual([additionalPrograms.length, additionalPrograms[0], additionalPrograms[18]], [19, "L/P0", "L/P18"]);
+  assert.deepEqual([servicePrograms.length, servicePrograms[19]], [20, "L/S19"]);
 });
 
 test("queries about a job only accept its name", () => {
@@ -363,7 +373,7 @@ test("debug profiles", () => {
   assert.deepEqual([...merged.keys()], ["a", "b"]);
   assert.deepEqual(merged.get("a")?.configuration, { program: "W/A" });
   assert.equal(merge_profiles(undefined, undefined).size, 0);
-  assert.deepEqual(saved_configuration({ type: "i-debugger", name: "n", request: "attach", job: "123456/A/B", program: "L/P", __sessionId: "x", watch: [], profile: "p" }),
+  assert.deepEqual(saved_configuration({ type: "i-debugger", name: "n", request: "attach", job: "123456/A/B", program: "L/P", __sessionId: "x", __waitsFor: "", watch: [], profile: "p" }),
     { request: "attach", job: "${command:pickJob}", program: "L/P" });
 });
 

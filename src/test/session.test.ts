@@ -3879,10 +3879,71 @@ test("C: a watch doesn't slow down a program whose first statement is a loop", a
   await client.request("disconnect");
 });
 
-test("stopOnAttach: an active job shows at once where it is", async () => {
+test("C: a variable that can't be watched doesn't slow down such a program either", async () => {
+  client = new Client({ env: { FAKE_C: "1", FAKE_FAST: "1" } });
+  await client.request("initialize");
+  // The other one is still set again in the next call: the host program has its own breakpoint for that
+  await client.request("attach", { program: "TESTLIB/ORDERS", job: "123456/ME/LOOP", breakOnChange: ["missing", { variable: "count", hitCondition: "> 100000000" }] });
+  await client.event("initialized");
+  await client.request("configurationDone");
+  await client.wait(() => outputs(/^missing: can't be watched, and the program comes to the first statement of the main function very often/).length > 0);
+  await client.wait(() => break_commands().length >= 3);
+  const skips = () => client.commands.filter(command => /^SKIP/.test(command)).length;
+  assert.ok(skips() >= 19 && skips() <= 21, String(skips()));
+  const [first, removed, second] = break_commands().map(command => command.split("\t"));
+  assert.deepEqual([first[0], removed[0], second[0]], ["BREAK", "CLEAR", "BREAK"]);
+  assert.ok(second.includes("EQ 2000"), second.join());
+  await client.until_stopped("pause");
+  assert.equal(outputs(/^missing: can't/).length, 1);
+  await client.request("disconnect");
+});
+
+test("C: a local variable stays watched, however often its function is called", async () => {
+  client = new Client({ env: { FAKE_C: "1", FAKE_FAST: "1" } });
+  await client.request("initialize");
+  await client.request("attach", { program: "TESTLIB/ORDERS", job: "123456/ME/LOOP",
+    breakOnChange: [{ variable: "extra", procedure: "add", hitCondition: "> 100000000" }, { variable: "missing", procedure: "add" }] });
+  await client.event("initialized");
+  await client.request("configurationDone");
+  await client.wait(() => client.commands.filter(command => /^SKIP/.test(command)).length > 60);
+  assert.ok(!break_commands().some(command => command.startsWith("CLEAR")));
+  assert.ok(client.commands.filter(command => /^WATCH\textra\t/i.test(command)).length > 50);
+  assert.deepEqual(outputs(/very often/), []);
+  await client.until_stopped("pause");
+  await client.request("disconnect");
+});
+
+test("attach: a program that can't be debugged is left out", async () => {
+  const start = async (env: Record<string, string>, configuration: Record<string, unknown>) => {
+    client = new Client({ env });
+    await client.request("initialize");
+    return client.request("attach", { program: "TESTLIB/ORDERS", job: "123456/ME/LOOP", ...configuration });
+  };
+  await start({ FAKE_TAXES: "1" }, { additionalPrograms: ["OTHERLIB/MENU", "TESTLIB/INVOICE", "OTHERLIB/LAST"], servicePrograms: ["OTHERLIB/TOOLS", "TESTLIB/TAXES"] });
+  await client.event("initialized");
+  assert.deepEqual(outputs(/is not debugged/).map(({ output }) => output.split(":").slice(0, 2).join()).sort(),
+    ["CPF1910, OTHERLIB/LAST is not debugged", "CPF1910, OTHERLIB/MENU is not debugged", "CPF1910, OTHERLIB/TOOLS is not debugged"]);
+  await client.set_breakpoints(MEMBER, 7);
+  assert.equal((await client.until_stopped("configurationDone")).body.reason, "breakpoint");
+  assert.equal((await client.set_breakpoints(TAXES, 13)).breakpoints[0].verified, true);
+  await client.request("disconnect");
+
+  // The message has no name
+  await start({ FAKE_REFUSED: "unnamed" }, { servicePrograms: ["OTHERLIB/TOOLS"] });
+  assert.equal(outputs(/Only TESTLIB\/ORDERS is debugged/).length, 1);
+  await client.request("disconnect");
+
+  // The program itself, and a job that has not started yet: that is an error
+  await assert.rejects(start({}, { program: "OTHERLIB/MENU", additionalPrograms: ["TESTLIB/ORDERS"] }), /CPF1910/);
   client = new Client();
   await client.request("initialize");
-  await client.request("attach", { program: "TESTLIB/ORDERS", job: "123456/ME/LOOP", stopOnAttach: true });
+  await assert.rejects(client.request("launch", { program: "TESTLIB/ORDERS", additionalPrograms: ["OTHERLIB/MENU"] }), /CPF1910/);
+});
+
+for (const setting of [{ stopOnAttach: true }, { __waitsFor: "" }]) test(`${Object.keys(setting)[0]}: an active job shows at once where it is`, async () => {
+  client = new Client();
+  await client.request("initialize");
+  await client.request("attach", { program: "TESTLIB/ORDERS", job: "123456/ME/LOOP", ...setting });
   await client.event("initialized");
   assert.equal((await client.until_stopped("configurationDone")).body.reason, "pause");
   assert.ok((await client.top_frame()).line > 0);

@@ -13,7 +13,7 @@ The extension starts `env -i QIBM_MULTI_THREADED=N system -ebs "CALL PGM(IDEBUGG
 | Command | Arguments | Answer |
 |---|---|---|
 | `HELLO` | | host version |
-| `ATTACH` | job, held (0/1), update production files (0/1), programs, service programs, CCSID (empty: that of the job, see [CCSID of the job](#ccsid-of-the-job)). Lists are comma separated | |
+| `ATTACH` | job, held (0/1), update production files (0/1), programs, service programs, CCSID (empty: that of the job, see [CCSID of the job](#ccsid-of-the-job)). Lists are comma separated. If `STRDBG` refuses a program of an active job, `IDBG` leaves it out, see [Refused programs](#refused-programs) | |
 | `VIEWS` | | one data line per view: index, program, library, type, module, view type (`*TEXT`, `*LISTING` or `*STATEMENT`), description, language as a file extension (`rpgle`, `clle`, ..., empty = unknown) |
 | `FILES` | view | one data line per segment: file index, file, first line, number of lines |
 | `SOURCE` | view | one data line per source line |
@@ -178,6 +178,10 @@ EVAL, STEP, GO ...     ------>    handler returns  -------------->  runs
 
 An attached job is the same without `SBMJOB` and `RLSJOB`; `READY` follows the answer to `ATTACH`.
 
+### Refused programs
+
+`STRDBG` refuses all programs if one can't be debugged: no authority (CPF1910), not found (CPF1912), or more than 20 programs or service programs (CPD0045). For an active job, `IDBG` removes the program that the message names, sends a `LOG` and tries it again. If the message names none of them, only the first program stays. If the first one is refused, `ATTACH` fails. For a held job, every refused program is an error, because the user can still correct the name. (Seen on 7.5 and 7.6.)
+
 ## Service entry point
 
 Two host programs are needed: one catches the job, the other one debugs it.
@@ -219,7 +223,8 @@ For the last two, the extension sets a breakpoint with the hit count `< 0` at th
 The breakpoint isn't at the first statement with code, because that can be the head of a loop: then the program would stop at every pass. The statement for the call comes before it, and only once per call (seen on 7.5 and 7.6). It has the type 2 in RPG and ILE COBOL. In CL and OPM, it is line 1 of the statement view, with the type 6. The variables exist there, but local ones get their first values after it.
 
 - C and C++ have no such statement, so the breakpoint is at the first one with code. It has the hit count `= 2000`; then the extension removes it, with a message.
-- For `breakOnChange`, the same breakpoint stops the program in the extension, which sets the watches. In C, the breakpoint above replaces it as soon as all of them are set and global.
+- For `breakOnChange`, the same breakpoint stops the program in the extension, which sets the watches. In C, the breakpoint above replaces it as soon as all of them are set and global. The same after 20 stops if some can't be set and none is local, with a message: each of these stops takes about 0.3 seconds, and a function can be called often. A local variable needs it in every call.
+- In C, the first line of `while`, `do` and `for` only stops the program once per call. A loop with `goto` can stop it at every pass.
 - OPM CL: from the second call on, a watch that is set at line 1 notices nothing (seen on 7.5 and 7.6). At this stop, the extension sets another breakpoint at the first statement with code, sets the watches there, and removes it again.
 
 For a global variable, the extension uses the main procedure as the scope if it is in the same module and has no local variable with this name.

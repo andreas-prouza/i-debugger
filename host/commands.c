@@ -86,6 +86,64 @@ static void first_program(const char *list)
 
 static void restore_renewal(int view, int line);
 
+/* Remove a program from a comma separated list. The first one can have to stay. Returns 0 if nothing was removed */
+static int remove_program(char *list, const char *name, int is_first_needed)
+{
+  char *p = list;
+
+  while (*p != '\0') {
+    size_t len = strcspn(p, ",");
+    if (len == strlen(name) && strncmp(p, name, len) == 0) {
+      if (p == list && is_first_needed)
+        return 0;
+      if (p[len] == ',')
+        memmove(p, p + len + 1, strlen(p + len + 1) + 1);
+      else
+        *(p == list ? p : p - 1) = '\0';
+      return 1;
+    }
+    p += len;
+    if (*p == ',')
+      p++;
+  }
+  return 0;
+}
+
+/*
+ * STRDBG refuses all programs if one can't be debugged, for example without authority to it (CPF1910). Its name is in
+ * the message: leave this one out. If the message has none of the names, only the first program stays. Returns 0 if
+ * nothing can be left out.
+ */
+static int leave_out_program(char *programs, char *service_programs, const error_code_t *ec)
+{
+  char  name[22];
+  char  pgm[11];
+  char  lib[11];
+  char  text[80];
+  char *first = programs[0] != '\0' ? programs : service_programs;
+
+  name[0] = '\0';
+  if (ec->available >= 16 + 20) {
+    from_api(pgm, ec->data, 10);
+    from_api(lib, ec->data + 10, 10);
+    sprintf(name, "%s/%s", lib, pgm);
+  }
+  if (remove_program(service_programs, name, first == service_programs) || remove_program(programs, name, 1)) {
+    sprintf(text, "%s is not debugged", name);
+  } else {
+    size_t len = strcspn(first, ",");
+    if ((len == strlen(name) && strncmp(first, name, len) == 0)
+        || (first[len] == '\0' && (first == service_programs || service_programs[0] == '\0')))
+      return 0;
+    first[len] = '\0';
+    if (first == programs)
+      service_programs[0] = '\0';
+    sprintf(text, "Only %.21s is debugged", first);
+  }
+  log_api_error(text, ec);
+  return 1;
+}
+
 /* ATTACH job held update-production programs service-programs ccsid */
 static void cmd_attach(int id, char f[][MAX_FIELD])
 {
@@ -111,18 +169,23 @@ static void cmd_attach(int id, char f[][MAX_FIELD])
     return;
   }
 
-  strcpy(command, "STRDBG");
-  append_list(command, "PGM", f[5]);
-  append_list(command, "SRVPGM", f[6]);
-  strcat(command, " DSPMODSRC(*NO) OPMSRC(*YES) UPDPROD(");
-  strcat(command, f[4][0] == '1' ? "*YES" : "*NO");
-  strcat(command, ") SRCDBGPGM(");
-  strcat(command, g_own_lib);
-  strcat(command, "/" PROGRAM_NAME ")");
-  if (run_cl(command, &ec) != 0) {
-    send_api_error(id, &ec);
-    run_cl("ENDSRVJOB", &ec);
-    return;
+  for (;;) {
+    strcpy(command, "STRDBG");
+    append_list(command, "PGM", f[5]);
+    append_list(command, "SRVPGM", f[6]);
+    strcat(command, " DSPMODSRC(*NO) OPMSRC(*YES) UPDPROD(");
+    strcat(command, f[4][0] == '1' ? "*YES" : "*NO");
+    strcat(command, ") SRCDBGPGM(");
+    strcat(command, g_own_lib);
+    strcat(command, "/" PROGRAM_NAME ")");
+    if (run_cl(command, &ec) == 0)
+      break;
+    /* A held job has not started yet: there, the user can correct the names */
+    if (g_held || !leave_out_program(f[5], f[6], &ec)) {
+      send_api_error(id, &ec);
+      run_cl("ENDSRVJOB", &ec);
+      return;
+    }
   }
   g_attached = 1;
   use_job_ccsid();                  /* not before STRDBG: that converts the listings */

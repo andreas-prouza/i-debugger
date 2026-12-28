@@ -45,6 +45,8 @@ Only one session at a time can wait for a call of the same procedure by the same
 
 A watch (*Break on Value Change*, `breakOnChange`) costs time in IBM i itself. Most likely, it checks every change of the storage around the variable, also of other variables next to it. It is the same with and without i-debugger's own breakpoints. In a test, a loop that only adds 1 to a counter next to the watched variable ran about 200,000 passes in 5 seconds on 7.6, and more than 500 million without a watch. A program that does more than that in each pass slows down much less.
 
+A local variable in `breakOnChange` costs more: i-debugger has to set its watch again in every call of the procedure. That takes about 0.4 seconds per call, so it is not useful for a procedure that is called thousands of times.
+
 **What helps:** set the watch as late as possible: a breakpoint shortly before the interesting part, and *Break on Value Change* there. Remove it when you don't need it any more.
 
 ## Why does a watch in C or C++ miss a change?
@@ -53,6 +55,6 @@ If the last statement of a function changes the variable, IBM i doesn't notice l
 
 - Only the first 100 functions of a module have them, and a function has none where your own breakpoint is at its first statement.
 - If functions are called more than 2000 times without a change of the variable, i-debugger removes them, because they would make the program slow. The *Debug Console* tells you. The next stop of the watch sets them again.
-- For a global variable, i-debugger also stops at the first statement of the main function, to set the watch again in the next call of the program. If that statement is a loop, it removes this breakpoint after 2000 stops, with a message in the *Debug Console*. Then changes in the next call can be missed.
+- For a global variable, i-debugger also stops at the first statement of the main function, to set the watch again in the next call of the program. If the program comes there again and again, for example with `goto`, it removes this breakpoint after 2000 stops, with a message in the *Debug Console*. Then changes in the next call can be missed.
 
 **What helps:** set a breakpoint at the line that changes the variable, if you know it, or add a statement after it, for example `return;`.

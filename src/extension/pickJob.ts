@@ -2,6 +2,9 @@ import * as vscode from "vscode";
 import { ActiveJob, CalledProgram, is_waiting } from "../shared/jobs";
 import { job_name } from "../shared/names";
 
+/** If it isn't in the list, only its name is known */
+export type PickedJob = Pick<ActiveJob, "job"> & Partial<ActiveJob>;
+
 interface JobItem extends vscode.QuickPickItem {
   job?: ActiveJob;
 }
@@ -39,8 +42,8 @@ export async function pick_job(list: () => Promise<ActiveJob[]>): Promise<string
   return (await pick_active_job(list))?.job;
 }
 
-/** Choose an active job, or type its name. If that one is not in the list, only its name is known. Undefined = cancelled */
-export async function pick_active_job(list: () => Promise<ActiveJob[]>): Promise<Pick<ActiveJob, "job"> & Partial<ActiveJob> | undefined> {
+/** Choose an active job, or type its name. Undefined = cancelled */
+export async function pick_active_job(list: () => Promise<ActiveJob[]>): Promise<PickedJob | undefined> {
   // The list opens at once and is filled later. If it can't be read, the name can still be typed.
   let known: ActiveJob[] = [];
   const items = list().then(jobs => known = jobs).then(

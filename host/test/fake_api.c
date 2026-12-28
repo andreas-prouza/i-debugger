@@ -442,6 +442,9 @@ void QCAPCMD(char *cmd, int *len, void *cb, int *cblen, char *fmt, char *changed
   else if (!strncmp(c, "STRDBG", 6)) {
     if (!strstr(c, "TESTLIB/ORDERS") && !strstr(c, "SRVPGM(TESTLIB/")) { strcpy(diagnostic, "CPF1912NOPE      TESTLIB   "); fail(e, "CPF1999"); return; }
     if (!strstr(c, "SRCDBGPGM(IDEBUGGER/IDBG)")) { fail(e, "CPF9811"); return; }
+    /* FAKE_REFUSED: no authority to the programs of the library OTHERLIB, or a message without a name */
+    { const char *other = strstr(c, "OTHERLIB/"); int is_named = getenv("FAKE_REFUSED") == NULL || strcmp(getenv("FAKE_REFUSED"), "unnamed") != 0;
+      if (other != NULL) { snprintf(diagnostic, sizeof(diagnostic), is_named ? "CPF1910%-10.*sOTHERLIB  " : "CPD0045", (int) strcspn(other + 9, " )"), other + 9); fail(e, "CPF1999"); return; } }
     lists_taxes = strstr(c, "SRVPGM(TESTLIB/TAXES)") != NULL;
     debug_mode = 1; snprintf(session_program, sizeof(session_program), "IDBG"); held = serviced && !active; call_session("*START");
   }

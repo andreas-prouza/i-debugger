@@ -25,6 +25,7 @@ test("the extension runs a session over the connection of Code for IBM i", async
   let choose: (items: any[]) => unknown = () => undefined;
   let typed: string | undefined;
   let started: any;
+  let can_start = true;
   const last_started = () => started;
   /** Answers for the input boxes of the profile settings, by title */
   let inputs: Record<string, string> = {};
@@ -192,7 +193,7 @@ test("the extension runs a session over the connection of Code for IBM i", async
       get breakpoints() { return breakpoints; },
       addBreakpoints: (added: any[]) => { breakpoints = [...breakpoints, ...added]; },
       removeBreakpoints: (removed: any[]) => { breakpoints = breakpoints.filter(entry => !removed.includes(entry)); },
-      startDebugging: async (_folder: unknown, configuration: unknown) => { started = configuration; },
+      startDebugging: async (_folder: unknown, configuration: unknown) => { started = configuration; return can_start; },
     },
   };
 
@@ -258,8 +259,14 @@ test("the extension runs a session over the connection of Code for IBM i", async
   const waiting_job = await attached("JOB2");
   assert.deepEqual(waiting_job.lists.map(items => items.map(({ label }) => label)), [["Waiting for an answer to a message", "JOB3", "JOB2", "Batch jobs", "JOB1", "", "$(edit) Enter the job name..."]]);
   assert.deepEqual(waiting_job.lists[0].slice(1, 3).map(({ detail }) => detail), ["MSGW  ·  QBATCH", "MSGW  ·  QBATCH  ·  RNQ0102: Divide by zero"]);
-  assert.deepEqual(waiting_job.configuration, { job: "100002/ANNA/JOB2", program: "SHOPLIB/INVOICE", servicePrograms: ["SHOPLIB/TAXSRV"], stopOnAttach: true });
-  assert.ok(dialogs.some(text => /Job 100002\/ANNA\/JOB2 waits for an answer: RNQ0102: Divide by zero/.test(text)));
+  assert.deepEqual(waiting_job.configuration, { job: "100002/ANNA/JOB2", program: "SHOPLIB/INVOICE", servicePrograms: ["SHOPLIB/TAXSRV"], __waitsFor: "RNQ0102: Divide by zero" });
+  const told = () => dialogs.filter(text => /Job 100002\/ANNA\/JOB2 waits for an answer: RNQ0102: Divide by zero/.test(text)).length;
+  assert.equal(told(), 1);
+  // Not if the session can't start
+  can_start = false;
+  await attached("JOB2");
+  can_start = true;
+  assert.equal(told(), 1);
 
   // Several programs, or a job that doesn't wait: choose
   const running = await attached("JOB1", "SHOPLIB/INVOICE");
@@ -270,16 +277,36 @@ test("the extension runs a session over the connection of Code for IBM i", async
   const several = await attached("JOB3", "SHOPLIB/MENU");
   assert.deepEqual(several.lists[1].slice(0, 2).map(({ label, description }) => [label, description]),
     [["SHOPLIB/INVOICE", "active  ·  procedure PRINT  ·  statement 3"], ["SHOPLIB/MENU", "statement 2"]]);
-  assert.deepEqual(several.configuration, { job: "100003/ANNA/JOB3", program: "SHOPLIB/MENU", additionalPrograms: ["SHOPLIB/INVOICE"], stopOnAttach: true });
+  assert.deepEqual(several.configuration, { job: "100003/ANNA/JOB3", program: "SHOPLIB/MENU", additionalPrograms: ["SHOPLIB/INVOICE"], __waitsFor: "" });
   assert.deepEqual((await attached("JOB3")).configuration, {});
-  // Another program, no program at all, or the call stack can't be read: enter it
-  assert.deepEqual((await attached("JOB3", "$(edit) Enter another program...")).configuration, { job: "100003/ANNA/JOB3", program: "TESTLIB/ORDERS" });
+  // Another program, no program at all, or the call stack can't be read: enter it. The job is stopped at once, too
+  assert.deepEqual((await attached("JOB3", "$(edit) Enter another program...")).configuration,
+    { job: "100003/ANNA/JOB3", program: "TESTLIB/ORDERS", additionalPrograms: ["SHOPLIB/INVOICE", "SHOPLIB/MENU"], __waitsFor: "" });
   for (const no_program of [async () => [], async () => { throw new Error("No authority"); }]) {
     stack = no_program;
     const { lists, configuration } = await attached("JOB2");
     assert.equal(lists.length, 1);
-    assert.deepEqual(configuration, { job: "100002/ANNA/JOB2", program: "TESTLIB/ORDERS" });
+    assert.deepEqual(configuration, { job: "100002/ANNA/JOB2", program: "TESTLIB/ORDERS", __waitsFor: "RNQ0102: Divide by zero" });
   }
+  choose = items => items.find(item => item.label === "JOB2");
+  await handlers.get("i-debugger.attach")!({ object: { library: "SHOPLIB", name: "MENU", type: "*PGM" } });
+  assert.deepEqual([last_started().program, last_started().__waitsFor], ["SHOPLIB/MENU", "RNQ0102: Divide by zero"]);
+
+  // A job log that takes too long: the list has no text for this job, and there are never many queries at the same time
+  let [open, most] = [0, 0];
+  rows = async statement => {
+    if (!/JOBLOG_INFO/.test(statement))
+      return Array.from({ length: 9 }, (_, i) => ({ JOB_NAME: `10000${i}/ANNA/JOB${i}`, JOB_TYPE: "BCH", JOB_STATUS: "MSGW", SUBSYSTEM: "QBATCH", FUNCTION_TYPE: null, FUNCTION: null }));
+    most = Math.max(most, ++open);
+    if (/100005/.test(statement))
+      return new Promise(() => undefined);
+    await new Promise(resolve => setTimeout(resolve, 5));
+    open--;
+    return [{ MESSAGE_ID: "RNQ0102", MESSAGE_TEXT: "Divide by zero" }];
+  };
+  const { lists: [slow_list] } = await attached("none");
+  assert.deepEqual(slow_list.filter(({ job }) => job && !job.message).map(({ label }) => label), ["JOB5"]);
+  assert.equal(most, 4);
   rows = async () => { throw new Error("No authority"); };
 
   // Wait for a call
