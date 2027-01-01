@@ -3,7 +3,7 @@ import { BackgroundSession } from "./extension/BackgroundSession";
 import { DapMessage, DebugSession } from "./extension/DebugSession";
 import { History } from "./extension/history";
 import { browser_object, get_created, get_current_user, IBMiEnvironment, list_active_jobs, list_called_programs } from "./extension/IBMi";
-import { edit_profile } from "./extension/editProfile";
+import { create_profile, edit_profile } from "./extension/editProfile";
 import { ensure_host } from "./extension/installHost";
 import { move_breakpoints } from "./extension/moveBreakpoints";
 import { pick_active_job, pick_called_program, pick_job, PickedJob } from "./extension/pickJob";
@@ -14,6 +14,7 @@ import { ServiceEntries } from "./extension/serviceEntries";
 import { is_waiting, other_programs, WAITS_FOR } from "./shared/jobs";
 import { object_name, qualified_name } from "./shared/names";
 import { entry_configuration, SERVICE_ENTRY, ServiceEntryPoint } from "./shared/serviceEntry";
+import { ASK_FOR_JOB } from "./shared/profileSettings";
 import { HOVER_NAMES, hover_range } from "./shared/variables";
 
 const DEBUG_TYPE = "i-debugger";
@@ -56,15 +57,17 @@ export function activate(context: vscode.ExtensionContext): void {
 
   /** Node: the program in the Object Browser, if the command was started there */
   const ask_program = async (node: unknown): Promise<string | undefined> => {
-    const program = browser_object(node)?.name ?? await vscode.window.showInputBox({
+    const typed = browser_object(node)?.name ?? await vscode.window.showInputBox({
       title: "Program to debug",
       prompt: "LIBRARY/PROGRAM, compiled with DBGVIEW(*SOURCE)",
       value: context.workspaceState.get<string>("program"),
       ignoreFocusOut: true,
       validateInput: check(value => qualified_name(value, "The program")),
     });
-    if (program)
-      await context.workspaceState.update("program", program);
+    if (!typed)
+      return undefined;
+    const program = qualified_name(typed, "The program");
+    await context.workspaceState.update("program", program);
     return program;
   };
 
@@ -140,6 +143,22 @@ export function activate(context: vscode.ExtensionContext): void {
   const wait_for_call = async (node?: unknown): Promise<vscode.DebugConfiguration | undefined> => {
     const entry = await ask_entry(node);
     return entry && entry_configuration(DEBUG_TYPE, entry);
+  };
+
+  /** For a service program, there is no choice: it can only wait for a call */
+  const new_profile = async (node?: unknown): Promise<void> => {
+    const batch = { label: "Debug a program in batch", detail: "Submits a job that calls the program" };
+    const active = { label: "Attach to a job", detail: "Debugs the program in an active job, for example a 5250 session. You choose the job at every start" };
+    const call = { label: "Wait for a program call", detail: "Debugs the first job that calls the program, for example a web service" };
+    const picked = browser_object(node)?.is_service_program ? call
+      : await vscode.window.showQuickPick([batch, active, call], { title: "Create Debug Profile", placeHolder: "How does the session start?", ignoreFocusOut: true });
+    if (!picked)
+      return;
+    const entry = picked === call ? await ask_entry(node) : undefined;
+    const program = entry?.program ?? (picked === call ? undefined : await ask_program(node));
+    if (program)
+      await create_profile(context, entry ? entry_configuration(DEBUG_TYPE, entry)
+        : picked === active ? { request: "attach", program, job: ASK_FOR_JOB } : { request: "launch", program }, program);
   };
 
   const start_profile = async (selected?: string): Promise<vscode.DebugConfiguration | undefined> => {
@@ -247,6 +266,7 @@ export function activate(context: vscode.ExtensionContext): void {
     vscode.commands.registerCommand("i-debugger.deleteServiceEntry", (element: unknown) => service_entries.delete(element)),
     vscode.commands.registerCommand("i-debugger.startProfile", async (element: unknown) => start(await start_profile(selected_name(element)))),
     vscode.commands.registerCommand("i-debugger.saveProfile", () => save_profile(context, last_configuration, last_session)),
+    vscode.commands.registerCommand("i-debugger.createProfile", (node: unknown) => new_profile(node)),
     vscode.commands.registerCommand("i-debugger.editProfile", (element: unknown) => edit_profile(context, selected_name(element))),
     vscode.commands.registerCommand("i-debugger.deleteProfile", (element: unknown) => delete_profile(selected_name(element))),
     vscode.commands.registerCommand("i-debugger.startHistory", async (element: unknown) => start(await history.start(DEBUG_TYPE, element))),

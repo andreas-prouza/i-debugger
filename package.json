@@ -99,6 +99,12 @@
         "icon": "$(save)"
       },
       {
+        "command": "i-debugger.createProfile",
+        "title": "Create Debug Profile",
+        "category": "i-debugger",
+        "icon": "$(add)"
+      },
+      {
         "command": "i-debugger.editProfile",
         "title": "Edit Debug Profile",
         "category": "i-debugger",
@@ -185,7 +191,7 @@
     "viewsWelcome": [
       {
         "view": "i-debugger.profiles",
-        "contents": "Debug a program on IBM i:\n[Debug Program in Batch](command:i-debugger.debugBatch)\n[Attach to Job](command:i-debugger.attach)\n[Wait for a Program Call](command:i-debugger.waitForCall)\nA debug profile saves how a session is started, its breakpoints and the watched variables. There is none yet. Start a session, then save it:\n[Save Debug Profile](command:i-debugger.saveProfile)"
+        "contents": "Debug a program on IBM i:\n[Debug Program in Batch](command:i-debugger.debugBatch)\n[Attach to Job](command:i-debugger.attach)\n[Wait for a Program Call](command:i-debugger.waitForCall)\nA debug profile saves how a session is started, its breakpoints and the watched variables. There is none yet. Create one, or start a session and save it:\n[Create Debug Profile](command:i-debugger.createProfile)\n[Save Debug Profile](command:i-debugger.saveProfile)"
       },
       {
         "view": "i-debugger.serviceEntries",
@@ -232,6 +238,11 @@
           "group": "navigation@4"
         },
         {
+          "command": "i-debugger.createProfile",
+          "when": "view == i-debugger.profiles",
+          "group": "navigation@5"
+        },
+        {
           "command": "i-debugger.installHost",
           "when": "view == i-debugger.profiles",
           "group": "host"
@@ -267,6 +278,11 @@
           "command": "i-debugger.addServiceEntry",
           "group": "1@4",
           "when": "viewItem =~ /^object\\.(srvpgm|pgm\\.\\w*LE)/"
+        },
+        {
+          "command": "i-debugger.createProfile",
+          "group": "2@1",
+          "when": "viewItem =~ /^object\\.(pgm|srvpgm)/"
         }
       ],
       "view/item/context": [

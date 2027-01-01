@@ -1,6 +1,7 @@
 import * as vscode from "vscode";
 import { change_setting, other_entries, profile_settings, ProfileSetting } from "../shared/profileSettings";
-import { LAST_PROFILE, pick_profile, replace_profile, stored_profile, stored_names } from "./profiles";
+import { free_name, saved_configuration } from "../shared/profiles";
+import { LAST_PROFILE, pick_profile, replace_profile, store_profile, stored_profile, stored_names } from "./profiles";
 
 interface SettingItem extends vscode.QuickPickItem {
   /** Changes it. Returns the name of the profile, undefined = the list isn't needed any more */
@@ -16,6 +17,27 @@ function check(parse: (text: string) => unknown): (text: string) => string | und
       return error instanceof Error ? error.message : String(error);
     }
   };
+}
+
+const name_problem = (value: string, current?: string) => !value.trim() ? "Enter a name"
+  : value.trim() !== current && stored_names().includes(value.trim()) ? "There already is a profile with this name" : undefined;
+
+/**
+ * A profile that no session was saved for. The list for its other settings opens at once. It has no breakpoints: those
+ * that are set at the moment can belong to other programs.
+ */
+export async function create_profile(context: vscode.ExtensionContext, configuration: Record<string, unknown>, program: string): Promise<void> {
+  const name = (await vscode.window.showInputBox({
+    title: "Create Debug Profile",
+    prompt: "Name of the profile",
+    value: free_name(program.split("/")[1], stored_names()),
+    ignoreFocusOut: true,
+    validateInput: value => name_problem(value),
+  }))?.trim();
+  if (!name)
+    return;
+  await store_profile(name, { configuration: saved_configuration(configuration), breakpoints: [], watch: [] });
+  await edit_profile(context, name);
 }
 
 /** The list stays open until the user closes it. Every change is saved at once */
@@ -72,7 +94,7 @@ async function rename(context: vscode.ExtensionContext, name: string): Promise<s
     prompt: "Name of the profile. If launch.json uses the profile, change the name there, too",
     value: name,
     ignoreFocusOut: true,
-    validateInput: value => !value.trim() ? "Enter a name" : value.trim() !== name && stored_names().includes(value.trim()) ? "There already is a profile with this name" : undefined,
+    validateInput: value => name_problem(value, name),
   }))?.trim();
   const stored = stored_profile(name);
   if (!typed || typed === name || !stored)
