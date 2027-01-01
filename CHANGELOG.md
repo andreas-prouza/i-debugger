@@ -1,10 +1,10 @@
 # Changelog
 
-## [Unreleased]
+## [0.8.0]
 
 Changed:
 
-- `updateProductionFiles` has a default for each system: if it is not set in `launch.json` or in the debug profile, *Update production files* in the connection settings of Code for IBM i counts ([issue 2](https://github.com/andreas-prouza/i-debugger/issues/2)). **If this is on, your programs can now change files in production libraries, also with the profiles you already have.** The *Debug Console* tells you at the start. To prevent it, set `"updateProductionFiles": false`
+- `updateProductionFiles` has a default for each system: if it is not set in `launch.json` or in the debug profile, *Update production files* in the connection settings of Code for IBM i counts ([issue 2](https://github.com/andreas-prouza/i-debugger/issues/2)). **If this is on, your programs can now change files in production libraries, also with the profiles you already have, and even if you chose *No* there: until now, that was not saved.** The *Debug Console* tells you at the start. To prevent it, set `"updateProductionFiles": false` in `launch.json`, or choose *No* again with *Edit Debug Profile*
 - *Edit Debug Profile*: *Change files in production libraries* has the choices *As in the connection settings of Code for IBM i*, *Yes* and *No*
 
 ## [0.7.0]

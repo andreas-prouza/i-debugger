@@ -542,7 +542,7 @@ export class DebugSession {
     const can_update = is_default ? await this.env.update_production_files() : args.updateProductionFiles === true;
     if (is_default && can_update)
       this.output("The program can change files in production libraries: \"Update production files\" is on in the connection settings of Code for IBM i. "
-        + "To prevent it, add \"updateProductionFiles\": false to launch.json, or change it with \"Edit Debug Profile\".\n");
+        + "To prevent it, add \"updateProductionFiles\": false to launch.json. If you have started a debug profile, change it with \"Edit Debug Profile\".\n");
     return [can_update ? "1" : "0", ...others];
   }
 

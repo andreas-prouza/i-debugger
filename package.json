@@ -3,7 +3,7 @@
   "displayName": "i-debugger: Debugger for IBM i",
   "description": "Debug batch and interactive jobs on IBM i over your SSH connection",
   "publisher": "andreas-prouza",
-  "version": "0.7.0",
+  "version": "0.8.0",
   "preview": true,
   "icon": "images/i-debugger-logo.png",
   "keywords": [
@@ -539,7 +539,7 @@
               },
               "profile": {
                 "type": "string",
-                "description": "Name of a debug profile. Its breakpoints are set before the session starts."
+                "description": "Name of a debug profile. Its breakpoints are set before the session starts. Its settings are not used: they must be here."
               }
             }
           },
@@ -642,7 +642,7 @@
               },
               "profile": {
                 "type": "string",
-                "description": "Name of a debug profile. Its breakpoints are set before the session starts."
+                "description": "Name of a debug profile. Its breakpoints are set before the session starts. Its settings are not used: they must be here."
               },
               "serviceEntryPoint": {
                 "description": "Wait until a job calls the program and debug that job, instead of attaching to a job. true, or the details.",
