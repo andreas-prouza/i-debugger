@@ -115,7 +115,8 @@ export function profile_settings(profile: Values): ProfileSetting[] {
     // Waiting for a call always stops there
     ...waits ? [] : [choice("stopOnEntry", "Stop at the first statement", "When does the program stop at its first statement?",
       [{ label: "Only if no breakpoint is set", value: undefined }, { label: "Always", value: true }, { label: "Never", value: false }])],
-    choice("updateProductionFiles", "Change files in production libraries", "Is the program allowed to change files in production libraries?", [{ label: "No", value: undefined }, { label: "Yes", value: true }]),
+    choice("updateProductionFiles", "Change files in production libraries", "Is the program allowed to change files in production libraries?",
+      [{ label: "As in the connection settings of Code for IBM i", value: undefined }, { label: "Yes", value: true }, { label: "No", value: false }]),
     ...is_batch ? [choice("multiThreaded", "Threads", "Is the job allowed to start threads?", [{ label: "No", value: undefined }, { label: "Yes", value: true }])] : [],
     text("debugView", "Debug view", "The view that is shown first: source, listing, or a part of its description, for example copy. Empty: source", "source", optional(typed => typed)),
     text("ccsid", "CCSID", "CCSID of the texts in the variables, for example 1141. Empty: that of the job", "that of the job", optional(typed => Number(ccsid_number(typed)))),

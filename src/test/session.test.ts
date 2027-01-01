@@ -41,6 +41,8 @@ class Client {
     texts?: Record<string, string>,
     /** Called before a host program starts, with their number so far */
     before_open?: (count: number) => Promise<void>,
+    /** Setting of the connection */
+    update_production_files?: boolean,
     /** Has IBM i ended the debugging of the job? Called for every look into the job log */
     is_lost?: (job: string, seconds: number) => Promise<boolean> } = {}) {
     this.session = new DebugSession({
@@ -53,6 +55,7 @@ class Client {
         return this.options.job ?? "123456/ME/ORDERS";
       },
       current_user: async () => "me",
+      update_production_files: async () => this.options.update_production_files ?? false,
       end_job: async job => { this.ended_jobs.push(job); },
       has_lost_debugging: async (job, seconds) => this.options.is_lost?.(job, seconds) ?? false,
       lost_check: 20,
@@ -295,6 +298,33 @@ test("attach: breakpoint while the program runs, pause, detach without ending th
   await client.event("terminated");
   assert.ok(!client.cl.some(command => command.startsWith("RLSJOB") || command.startsWith("ENDJOB")));
   assert.deepEqual(client.cl.slice(-2), ["ENDDBG", "ENDSRVJOB"]);
+});
+
+test("files in production libraries: the configuration comes before the setting of the connection", async () => {
+  const runs: [boolean, unknown, string, number][] = [
+    [false, undefined, "NO", 0], [true, undefined, "YES", 1], [true, false, "NO", 0], [false, true, "YES", 0], [true, true, "YES", 0],
+    // Not a boolean: never allowed by mistake
+    [true, "no", "NO", 0],
+  ];
+  for (const [update_production_files, updateProductionFiles, expected, notices] of runs) {
+    await launch({ update_production_files }, { updateProductionFiles });
+    const text = JSON.stringify([update_production_files, updateProductionFiles]);
+    assert.match(client.cl.find(command => command.startsWith("STRDBG"))!, new RegExp(` UPDPROD\\(\\*${expected}\\) `), text);
+    assert.equal(client.messages.filter(({ event, body }) => event === "output" && /production libraries.*connection settings/.test(body.output)).length, notices, text);
+    await client.request("disconnect", { terminateDebuggee: true });
+  }
+  // An active job, and one that is caught at a service entry point
+  client = new Client({ update_production_files: true });
+  await client.request("initialize");
+  await client.request("attach", { program: "TESTLIB/ORDERS", job: "123456/ME/LOOP", stopOnEntry: false });
+  assert.ok(client.commands.some(command => command.startsWith("ATTACH\t123456/ME/LOOP\t0\t1\t")));
+  await client.request("disconnect");
+  client = new Client({ update_production_files: true });
+  await client.request("initialize");
+  await client.request("attach", { program: "TESTLIB/ORDERS", serviceEntryPoint: true });
+  await client.event("initialized");
+  assert.ok(client.commands.some(command => /^ATTACH\t[^\t]+\t0\t1\t/.test(command)));
+  await client.request("disconnect");
 });
 
 test("a failed start ends the submitted job", async () => {

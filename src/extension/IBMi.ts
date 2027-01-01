@@ -20,7 +20,7 @@ interface SshStream {
 interface Connection {
   client?: { connection?: { exec(command: string, callback: (error: Error | undefined, stream: SshStream) => void): void } | null };
   currentUser?: string;
-  getConfig(): { libraryList: string[], currentLibrary: string };
+  getConfig(): { libraryList: string[], currentLibrary: string, debugUpdateProductionFiles?: boolean };
   runSQL(statement: string): Promise<Record<string, unknown>[]>;
   runCL(command: string): Promise<{ success: boolean, error?: string, data: { id: string, text: string }[] }>;
 }
@@ -188,6 +188,10 @@ export class IBMiEnvironment implements SessionEnvironment {
 
   current_user(): Promise<string> {
     return get_current_user();
+  }
+
+  async update_production_files(): Promise<boolean> {
+    return (await get_connection()).getConfig().debugUpdateProductionFiles === true;
   }
 
   async end_job(job: string): Promise<void> {

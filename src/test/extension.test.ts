@@ -67,6 +67,7 @@ test("the extension runs a session over the connection of Code for IBM i", async
   /** The check if a missing host program only is one without authority */
   const checks: string[] = [];
   let check_result = "CPF9810";
+  let connection_settings: object = {};
 
   const connection = {
     client: {
@@ -101,7 +102,7 @@ test("the extension runs a session over the connection of Code for IBM i", async
         },
       },
     },
-    getConfig: () => ({ libraryList: ["TESTLIB", "QGPL"], currentLibrary: "TESTLIB" }),
+    getConfig: () => ({ libraryList: ["TESTLIB", "QGPL"], currentLibrary: "TESTLIB", ...connection_settings }),
     currentUser: "ANNA",
     runSQL: async (statement: string) => /STACK_INFO/.test(statement) ? stack() : /OBJECT_STATISTICS/.test(statement) ? program : rows(statement),
     runCL: async (command: string) => {
@@ -727,6 +728,11 @@ test("the extension runs a session over the connection of Code for IBM i", async
   assert.equal(await env.read_file("/work/orders/open.sql"), "not saved yet");
   assert.match(await env.read_file(__filename), /the text in the editor comes before/);
   await assert.rejects(env.read_file("/work/orders/missing.sql"));
+
+  // A setting of the connection, read again for every session. Older versions may not have it
+  assert.equal(await env.update_production_files(), false);
+  connection_settings = { debugUpdateProductionFiles: true };
+  assert.equal(await env.update_production_files(), true);
 
   // The job log tells whether IBM i has ended the debugging of a job
   rows = async () => [];

@@ -1011,6 +1011,10 @@ test("the settings of a debug profile can be changed one by one", () => {
   const never = change_setting(batch, stops.path, false);
   assert.equal(find(never, "Stop at the first statement").text, "Never");
   assert.deepEqual(change_setting(never, stops.path, undefined), batch);
+  // "No" must be stored: without it, the setting of the connection counts
+  const production = find(batch, "Change files in production libraries");
+  assert.deepEqual([production.text, production.fallback, production.choices!.map(({ value }) => value)], ["", "As in the connection settings of Code for IBM i", [undefined, true, false]]);
+  assert.equal(find(change_setting(batch, production.path, false), "Change files in production libraries").text, "No");
 
   // Attach: no command, but a job
   const attached = { configuration: { request: "attach", program: "A/B", job: "${command:pickJob}" } };

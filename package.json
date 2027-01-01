@@ -470,8 +470,7 @@
               },
               "updateProductionFiles": {
                 "type": "boolean",
-                "default": false,
-                "description": "Allow the program to change files in production libraries (UPDPROD)."
+                "description": "Allow the program to change files in production libraries (UPDPROD). Default: \"Update production files\" in the connection settings of Code for IBM i."
               },
               "watch": {
                 "type": "array",
@@ -570,8 +569,7 @@
               },
               "updateProductionFiles": {
                 "type": "boolean",
-                "default": false,
-                "description": "Allow the program to change files in production libraries (UPDPROD)."
+                "description": "Allow the program to change files in production libraries (UPDPROD). Default: \"Update production files\" in the connection settings of Code for IBM i."
               },
               "watch": {
                 "type": "array",

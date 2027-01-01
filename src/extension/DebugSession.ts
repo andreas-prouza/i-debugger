@@ -55,6 +55,8 @@ export interface SessionEnvironment {
   lost_check?: number;
   /** User profile of the connection */
   current_user(): Promise<string>;
+  /** Setting of the connection: can a debugged program change files in production libraries? */
+  update_production_files(): Promise<boolean>;
   /** Files in VS Code that have the name of this source: LIBRARY/FILE/MEMBER or an IFS path */
   find_files(host_file: string): Promise<string[]>;
   /** SQL files in VS Code. Only their text tells which routines they have */
@@ -510,7 +512,7 @@ export class DebugSession {
     const command = typeof args.command === "string" && args.command.trim() ? args.command.trim() : `CALL PGM(${program})`;
     const job_queue = args.jobQueue ? qualified_name(args.jobQueue, "jobQueue") : undefined;
 
-    const attach_fields = this.attach_fields(program, args);
+    const attach_fields = await this.attach_fields(program, args);
     await this.open_host();
     this.job = job_name(await this.env.submit_job({ program, command, job_queue, multi_threaded: args.multiThreaded === true }));
     this.own_job = true;
@@ -522,20 +524,26 @@ export class DebugSession {
       return this.start_service_entry(args);
     const program = qualified_name(args.program, "program");
     const job = job_name(args.job);
-    const attach_fields = this.attach_fields(program, args);
+    const attach_fields = await this.attach_fields(program, args);
     await this.open_host();
     this.job = job;
     await this.attach_to_job(false, attach_fields);
   }
 
-  private attach_fields(program: string, args: Record<string, unknown>, service_program?: string): string[] {
+  private async attach_fields(program: string, args: Record<string, unknown>, service_program?: string): Promise<string[]> {
     const list = (...names: string[]) => [...new Set(names)].filter(name => name).join(",");
-    return [
-      args.updateProductionFiles === true ? "1" : "0",
+    const others = [
       list(program, ...qualified_names(args.additionalPrograms, "additionalPrograms")),
       list(service_program ?? "", ...qualified_names(args.servicePrograms, "servicePrograms")),
       ccsid_number(args.ccsid),
     ];
+    // Not put into the configuration: a profile that is saved from this session still follows the connection
+    const is_default = args.updateProductionFiles === undefined;
+    const can_update = is_default ? await this.env.update_production_files() : args.updateProductionFiles === true;
+    if (is_default && can_update)
+      this.output("The program can change files in production libraries: \"Update production files\" is on in the connection settings of Code for IBM i. "
+        + "To prevent it, add \"updateProductionFiles\": false to launch.json, or change it with \"Edit Debug Profile\".\n");
+    return [can_update ? "1" : "0", ...others];
   }
 
   private async open_channel(): Promise<HostChannel> {
@@ -690,7 +698,7 @@ export class DebugSession {
       condition: options.condition ? parse_condition(text(options.condition)) : undefined,
       condition_text: text(options.condition),
     };
-    this.attach_arguments = this.attach_fields(program, args, service_program);
+    this.attach_arguments = await this.attach_fields(program, args, service_program);
 
     this.expect_caught_job();
     const catcher = this.catcher = new HostClient(await this.open_channel(), (name, fields) => {
