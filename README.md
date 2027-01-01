@@ -40,7 +40,7 @@ The i-debugger icon in the activity bar opens a view with your [debug profiles](
 
 **Web service, or a job that starts by itself:** run *i-debugger: Wait for a Program Call (Service Entry Point)*, enter the program and the user profile of the job. The first job that calls the program stops at its first statement. To wait for several programs, or again and again, add them to the view *Service Entry Points*. See [Service entry points](#service-entry-points).
 
-**From the Object Browser of Code for IBM i:** right-click a program and choose *Debug with i-debugger*. The submenu has the same three commands and *Set Service Entry Point*, and the program is already filled in. For a service program, you can wait for a call of one of its procedures.
+**From the Object Browser of Code for IBM i:** right-click a program and choose *Debug with i-debugger*. The submenu has the same three commands, *Set Service Entry Point* and *Create Debug Profile*, and the program is already filled in. For a service program, you can wait for a call of one of its procedures.
 
 Or use `launch.json`:
 
@@ -225,6 +225,7 @@ A profile saves how a session is started (program, command, service programs, ..
 3. Change it with the pencil in the i-debugger view, or with *i-debugger: Edit Debug Profile*.
 4. Start it again in the i-debugger view, with *i-debugger: Start Debug Profile*, or choose it in the view *Run and Debug* under *IBM i (i-debugger)*.
 
+- To make a profile without a session, choose *+* in the title bar of the profiles, or right-click a program in the *Object Browser* and choose *Debug with i-debugger* > *Create Debug Profile*. Choose how the session starts, and enter the program and a name. Then the list of *Edit Debug Profile* opens for the other settings. The new profile has no breakpoints. To add some, start it, set them, and save it again with the same name.
 - *Edit Debug Profile* lists the settings with their values, for example the program, its command, the job queue and the watched variables. Choose one to change it; it is saved at once. An empty value stands for the default. If you change the program, its call in the command changes, too. A session that is already running keeps its settings.
 - To change the breakpoints, start the profile, change them, and save it again with the same name. Or choose *Open settings.json* in the list, also for `breakOnChange`.
 - Starting a profile sets its breakpoints and removes those of other profiles. Breakpoints that are in no profile stay.

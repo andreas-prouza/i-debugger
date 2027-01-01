@@ -525,9 +525,10 @@ test("the extension runs a session over the connection of Code for IBM i", async
   // Which commands the Object Browser shows. OPM programs can't have a service entry point.
   const object_menu = (item: string) => [menus["view/item/context"].find((entry: any) => entry.submenu === "i-debugger.object"), ...menus["i-debugger.object"]]
     .filter(({ when }) => new RegExp(/viewItem =~ \/(.*)\/$/.exec(when)![1]).test(item)).map(({ submenu, command }) => submenu ? "menu" : command.replace("i-debugger.", ""));
-  const every_command = ["menu", "debugBatch", "attach", "waitForCall", "addServiceEntry"];
-  for (const [item, expected] of [["object.pgm.RPGLE", every_command], ["object.pgm.CLE_readonly", every_command], ["object.pgm.CLP", every_command.slice(0, 3)],
-      ["object.pgm.RPG", every_command.slice(0, 3)], ["object.srvpgm.CLLE", ["menu", "waitForCall", "addServiceEntry"]], ["object.file.PF", []]] as [string, string[]][])
+  const every_command = ["menu", "debugBatch", "attach", "waitForCall", "addServiceEntry", "createProfile"];
+  const for_opm = [...every_command.slice(0, 3), "createProfile"];
+  for (const [item, expected] of [["object.pgm.RPGLE", every_command], ["object.pgm.CLE_readonly", every_command], ["object.pgm.CLP", for_opm],
+      ["object.pgm.RPG", for_opm], ["object.srvpgm.CLLE", ["menu", "waitForCall", "addServiceEntry", "createProfile"]], ["object.file.PF", []]] as [string, string[]][])
     assert.deepEqual(object_menu(item), expected, item);
 
   for (const { command, when } of [...menus["view/title"], ...menus["view/item/context"].filter((entry: any) => !entry.submenu)]) {
@@ -703,6 +704,45 @@ test("the extension runs a session over the connection of Code for IBM i", async
   assert.equal(settings.profiles, workspace_profiles);
   assert.equal(executed_commands[1][0], "workbench.action.openSettingsJson");
   user_settings.profiles = undefined;
+  settings.profiles = { "night run": before_edit };
+  choose = () => { throw new Error("No list expected"); };
+
+  // A new one without a session. Its settings can be changed at once
+  const create = async (picks: string[], texts: Record<string, string> = {}, item?: unknown) => {
+    const wanted = [...picks];
+    const titles: string[] = [];
+    inputs = texts;
+    choose = items => {
+      titles.push(items[0].label);
+      const label = wanted.shift();
+      return items.find(entry => entry.label === label);
+    };
+    await handlers.get("i-debugger.createProfile")!(item);
+    inputs = {};
+    assert.deepEqual(wanted, []);
+    return titles.length;
+  };
+  breakpoints = [at("/work/orders/src/mine.rpgle", 3)];
+  const NEW = "Create Debug Profile";
+  assert.equal(await create(["Debug a program in batch", "Command"], { [NEW]: " new one ", Command: "CALL TESTLIB/ORDERS", "Program to debug": " testlib/orders " }), 3);
+  assert.deepEqual(profile("new one"), { configuration: { request: "launch", program: "TESTLIB/ORDERS", command: "CALL TESTLIB/ORDERS" }, breakpoints: [], watch: [] });
+  await create(["Attach to a job"], { [NEW]: "job" }, node("INVOICE"));
+  assert.deepEqual(profile("job").configuration, { request: "attach", program: "SHOPLIB/INVOICE", job: "${command:pickJob}" });
+  await create(["Wait for a program call"], { [NEW]: "call" }, node("INVOICE"));
+  assert.deepEqual(profile("call").configuration, { request: "attach", program: "SHOPLIB/INVOICE", serviceEntryPoint: { user: "BEN" } });
+  // A service program can only wait for a call, so the only list is the one of the settings
+  assert.equal(await create([], { [NEW]: "service", Procedure: "addTax" }, node("TAXSRV", "*SRVPGM")), 1);
+  assert.deepEqual(profile("service").configuration, { request: "attach", serviceEntryPoint: { user: "BEN", serviceProgram: "SHOPLIB/TAXSRV", procedure: "addTax" } });
+  assert.deepEqual(["job", "service"].map(name => view.getTreeItem(name).description), ["SHOPLIB/INVOICE", "SHOPLIB/TAXSRV"]);
+  // They start like the others
+  await handlers.get("i-debugger.startProfile")!("new one");
+  assert.deepEqual(last_started(), { type: "i-debugger", request: "launch", name: "new one", program: "TESTLIB/ORDERS", command: "CALL TESTLIB/ORDERS", watch: [], profile: "new one" });
+  // Cancelled, or the name is used already: nothing is saved
+  const all = settings.profiles;
+  await create([]);
+  await create(["Debug a program in batch"], { [NEW]: "job" });
+  assert.match(dialogs.at(-1)!, /already is a profile/);
+  assert.equal(settings.profiles, all);
   settings.profiles = { "night run": before_edit };
   choose = () => { throw new Error("No list expected"); };
 

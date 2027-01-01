@@ -93,6 +93,15 @@ export function saved_configuration(configuration: Record<string, unknown>): Rec
   return saved;
 }
 
+/** A name for a new profile, for example "ORDERS 2" if there already is "ORDERS" */
+export function free_name(name: string, used: string[]): string {
+  let number = 1;
+  const numbered = () => number === 1 ? name : `${name} ${number}`;
+  while (used.includes(numbered()))
+    number++;
+  return numbered();
+}
+
 const key = (breakpoint: SavedBreakpoint) => breakpoint.function ? `${breakpoint.function}()` : `${breakpoint.source}|${breakpoint.line}`;
 
 /**

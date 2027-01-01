@@ -10,7 +10,7 @@ export function all_profiles(): Map<string, Profile> {
 }
 
 /** Save or delete a profile. The settings of the workspace and of the user can both have profiles. */
-async function store(name: string, profile: Profile | undefined): Promise<void> {
+export async function store_profile(name: string, profile: Profile | undefined): Promise<void> {
   const settings = vscode.workspace.getConfiguration(SECTION);
   const { workspaceValue, globalValue } = settings.inspect<Record<string, unknown>>("profiles") ?? {};
   const save_in = vscode.workspace.workspaceFolders?.length ? vscode.ConfigurationTarget.Workspace : vscode.ConfigurationTarget.Global;
@@ -152,7 +152,7 @@ export async function save_as_profile(context: vscode.ExtensionContext, default_
   if (!name)
     return;
   const profile = content();
-  await store(name, profile);
+  await store_profile(name, profile);
   await context.workspaceState.update(LAST_PROFILE, name);
   void vscode.window.showInformationMessage(`Profile "${name}" is saved: ${counts(profile).join(", ")}.`);
 }
@@ -165,8 +165,9 @@ function counts({ breakpoints, watch, breakOnChange = [] }: Profile): string[] {
 /** Texts for the lists of profiles */
 export function profile_texts(profile: Profile): { description: string, detail: string } {
   const { configuration } = profile;
+  const { serviceProgram } = (configuration.serviceEntryPoint ?? {}) as Record<string, unknown>;
   return {
-    description: String(configuration.program ?? ""),
+    description: String(configuration.program ?? serviceProgram ?? ""),
     detail: [configuration.command, ...counts(profile)].filter(text => text).join("  ·  "),
   };
 }
@@ -218,5 +219,5 @@ export async function delete_profile(selected?: string): Promise<void> {
   const name = selected ?? await pick_profile("Delete Debug Profile");
   if (!name || await vscode.window.showWarningMessage(`Delete the debug profile "${name}"?`, { modal: true }, "Delete") !== "Delete")
     return;
-  await store(name, undefined);
+  await store_profile(name, undefined);
 }

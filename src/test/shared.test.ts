@@ -4,7 +4,7 @@ import { readdirSync, readFileSync } from "node:fs";
 import * as path from "node:path";
 import { HOST_FILES, HOST_VERSION, host_checksum, host_check_command, host_state, host_state_sql, install_commands, is_not_authorized } from "../shared/hostProgram";
 import { change_setting, profile_settings, split_list } from "../shared/profileSettings";
-import { breakpoint_changes, merge_profiles, read_profiles, saved_configuration, start_watches, with_watches } from "../shared/profiles";
+import { breakpoint_changes, free_name, merge_profiles, read_profiles, saved_configuration, start_watches, with_watches } from "../shared/profiles";
 import { check_condition, compare, condition_operands, debugger_condition, host_hit_condition, is_assignment, is_text, literal_value, parse_condition, parse_hit_condition, check_sql_quotes, is_own_check } from "../shared/condition";
 import { global_names } from "../shared/cSource";
 import { blocks_at, check_sql_names, find_sql_variable, listing_variables, mark_nearest, resolve_sql_names, sql_condition, sql_variables } from "../shared/sqlRoutine";
@@ -373,6 +373,7 @@ test("debug profiles", () => {
   assert.deepEqual([...merged.keys()], ["a", "b"]);
   assert.deepEqual(merged.get("a")?.configuration, { program: "W/A" });
   assert.equal(merge_profiles(undefined, undefined).size, 0);
+  assert.deepEqual([free_name("A", ["B"]), free_name("A", ["A"]), free_name("A", ["A 2", "A"])], ["A", "A 2", "A 3"]);
   assert.deepEqual(saved_configuration({ type: "i-debugger", name: "n", request: "attach", job: "123456/A/B", program: "L/P", __sessionId: "x", __waitsFor: "", watch: [], profile: "p" }),
     { request: "attach", job: "${command:pickJob}", program: "L/P" });
 });

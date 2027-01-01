@@ -31,7 +31,8 @@ function default_command(program: unknown): string {
   return `CALL PGM(${has_variable(name) ? name : name.toUpperCase()})`;
 }
 
-const ASK_FOR_JOB = "${command:pickJob}";
+/** The job of a debug configuration: VS Code asks for it at every start */
+export const ASK_FOR_JOB = "${command:pickJob}";
 
 /** Separated by commas, but not those in parentheses: TAB(3,2) is one variable */
 export function split_list(text: string): string[] {
