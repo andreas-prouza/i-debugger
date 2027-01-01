@@ -498,7 +498,8 @@ export class DebugSession {
         await this.pause();
         return undefined;
       case "disconnect":
-        await this.close_host(args.terminateDebuggee === undefined ? this.own_job : args.terminateDebuggee === true);
+        // At "Restart", VS Code always wants to end the program. But a job that wasn't started here must run on
+        await this.close_host(args.terminateDebuggee === undefined || args.restart === true ? this.own_job : args.terminateDebuggee === true);
         return undefined;
       default:
         throw new Error(`Not supported: ${command}`);
@@ -721,7 +722,7 @@ export class DebugSession {
     await catcher.request("SEP", [view, line, entry.user]).catch(error => {
       // IBM i allows only one session at a time for a procedure and a user (seen on 7.5)
       throw error instanceof HostError && error.message_id === "CPF7102" ? new Error(`IBM i can't wait for a call of ${procedure} by ${entry.user}. `
-        + `Most likely, another debug session already waits for it: end that one first, or wait for another user profile. ${error.message}`) : error;
+        + `Most likely, another debug session or an entry of the view "Service Entry Points" already waits for it: end that one first, or wait for another user profile. ${error.message}`) : error;
     });
     this.entry = entry;
     this.output(`Waiting until a job of ${entry.user} calls ${entry.program} (${procedure})\n`);

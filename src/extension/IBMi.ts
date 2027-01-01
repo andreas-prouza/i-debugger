@@ -2,6 +2,7 @@ import * as vscode from "vscode";
 import { ACTIVE_JOBS_SQL, ActiveJob, call_stack_sql, CalledProgram, is_waiting, lost_debugging_sql, to_active_jobs, to_called_programs, waiting_message, waiting_message_sql } from "../shared/jobs";
 import { host_check_command, host_state, host_state_sql, HostState, is_not_authorized } from "../shared/hostProgram";
 import { find_job_name, host_command, object_name, qualified_name } from "../shared/names";
+import { created_at, created_sql, ServiceEntryPoint } from "../shared/serviceEntry";
 import { search_pattern } from "../shared/sourceMap";
 import { SQL_EXTENSIONS } from "../shared/sqlSource";
 import { JobRequest, SessionEnvironment } from "./DebugSession";
@@ -77,6 +78,12 @@ export function browser_object(node: unknown): { name: string, is_service_progra
   if (type !== "*PGM" && !is_service_program)
     return undefined;
   return { name: qualified_name(`${library}/${name}`, "The object"), is_service_program };
+}
+
+/** When the program of each entry was created */
+export async function get_created(entries: ServiceEntryPoint[]): Promise<(string | undefined)[]> {
+  const rows = await (await get_connection()).runSQL(created_sql(entries));
+  return entries.map(entry => created_at(rows, entry));
 }
 
 export function host_library(): string {

@@ -26,7 +26,7 @@ You need:
 
 ## Use
 
-The i-debugger icon in the activity bar opens a view with your [debug profiles](#debug-profiles) and the [last sessions](#history). The title bar of the profiles has buttons for the commands below.
+The i-debugger icon in the activity bar opens a view with your [debug profiles](#debug-profiles) and the [last sessions](#history). The title bar of the profiles has buttons for the commands below. Between them is the list of your [service entry points](#service-entry-points).
 
 ![The view with three debug profiles and the history of the last sessions, with buttons to start, edit and delete them](images/screenshots/profiles.png)
 
@@ -38,9 +38,9 @@ The i-debugger icon in the activity bar opens a view with your [debug profiles](
 
 **5250 session:** run *i-debugger: Attach to Job* and choose the session from the list. You can filter the list by device, user or program. Then choose a program of its call stack, or enter another one, and call the program in the session. Without a breakpoint, it stops at its first statement. The list shows the 5250 sessions and batch jobs of all users, without the jobs of IBM i itself. For any other job, choose *Enter the job name...*; `DSPJOB` shows the name.
 
-**Web service, or a job that starts by itself:** run *i-debugger: Wait for a Program Call (Service Entry Point)*, enter the program and the user profile of the job. The first job that calls the program stops at its first statement. See [Service entry points](#service-entry-points).
+**Web service, or a job that starts by itself:** run *i-debugger: Wait for a Program Call (Service Entry Point)*, enter the program and the user profile of the job. The first job that calls the program stops at its first statement. To wait for several programs, or again and again, add them to the view *Service Entry Points*. See [Service entry points](#service-entry-points).
 
-**From the Object Browser of Code for IBM i:** right-click a program and choose *Debug with i-debugger*. The submenu has the same three commands, and the program is already filled in. For a service program, you can wait for a call of one of its procedures.
+**From the Object Browser of Code for IBM i:** right-click a program and choose *Debug with i-debugger*. The submenu has the same three commands and *Set Service Entry Point*, and the program is already filled in. For a service program, you can wait for a call of one of its procedures.
 
 Or use `launch.json`:
 
@@ -191,6 +191,19 @@ Every thread is in the *Call Stack* with its own position and variables, and can
 Programs that start threads need a job that allows them. For a batch job, add `"multiThreaded": true` to the configuration.
 
 ### Service entry points
+
+A service entry point waits until a job calls a program, and debugs that job. There are two ways to use one.
+
+**In the view *Service Entry Points***, for several programs or for more than one call: choose *+* there, or right-click a program in the *Object Browser* and choose *Debug with i-debugger* > *Set Service Entry Point*. Enter the program and the user profile of the job.
+
+- The checkbox switches an entry on and off. While it is on, it waits without a debug session. When a job calls the program, the session starts by itself, and the job stops at the first statement.
+- One job is debugged at a time. When you end the session with *Disconnect*, the job runs on, and the entry waits for the next call. Switch it off if you don't want that. You can do that during the session, too.
+- The pencil changes the user profile, the procedure and the condition.
+- If you compile the program again, the entry is set again. This can take 15 seconds.
+- At most 5 entries can be on at the same time, because each one needs its own channel of the SSH connection.
+- The entries belong to the workspace. After a start of VS Code, they are all off. If an entry fails, for example because the connection was lost, it is switched off, and its tooltip tells the reason.
+
+**In a debug configuration**, for one call, with all the other settings of `launch.json`. *i-debugger: Wait for a Program Call (Service Entry Point)* starts one without `launch.json`.
 
 | `serviceEntryPoint` | |
 |---|---|

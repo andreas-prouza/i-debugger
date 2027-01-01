@@ -29,6 +29,7 @@ npm run package:vsix
 - `host/bound.c`: other programs. `BOUND` finds bound service programs, `CALLED` called programs (slow, so only if a breakpoint isn't found otherwise).
 - `src/extension/history.ts`: the *History* view. `moveBreakpoints.ts`: breakpoints in sources without a local file, taken over from an ended session. The number of such a source (`source_reference`) contains the session; compare it with `is_same_source`.
 - *Attach to Job*: `attach` in `extension.ts` takes the programs from the call stack of the job (`to_called_programs` in `src/shared/jobs.ts`). IBM i lets a job stop while it waits for the answer to a message (seen on 7.5), so `stopOnAttach` is only a pause.
+- The view *Service Entry Points* (`serviceEntries.ts`) has one host program for each entry that is on. `BackgroundSession.ts` runs its `DebugSession` without VS Code until a job is caught, then `take` hands it over, and VS Code gets the events that were kept. From then on, the job waits: no questions to the user until the session has started. Only one job per entry at a time, and the entry waits again in `ended`. Every `wait` has a new `turn`: check it after each `await`.
 - `src/shared/profileSettings.ts`: the settings of a debug profile that *Edit Debug Profile* (`editProfile.ts`) can change. A new attribute of `launch.json` belongs there, too.
 - `src/extension/HostClient.ts`: requests, answers and events of the host program.
 - `src/extension/IBMi.ts`: the only file that uses the Code for IBM i API, also the entries of its *Object Browser* (`browser_object`).

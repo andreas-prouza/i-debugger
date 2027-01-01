@@ -31,6 +31,7 @@ test("the extension runs a session over the connection of Code for IBM i", async
   let inputs: Record<string, string> = {};
   const executed_commands: unknown[][] = [];
   let factory: any;
+  let change_checkbox: (event: unknown) => Promise<void> = async () => undefined;
   let hover: any;
   // Host program
   let program: Record<string, unknown>[] = [];
@@ -130,6 +131,10 @@ test("the extension runs a session over the connection of Code for IBM i", async
       showInformationMessage: dialog, showErrorMessage: dialog, showWarningMessage: dialog,
       withProgress: (_options: unknown, task: (progress: unknown) => Promise<void>) => task({ report: () => undefined }),
       registerTreeDataProvider: (id: string, provider: unknown) => { views.set(id, provider); return disposable; },
+      createTreeView: (id: string, { treeDataProvider }: { treeDataProvider: unknown }) => {
+        views.set(id, treeDataProvider);
+        return { ...disposable, onDidChangeCheckboxState: (listener: (event: unknown) => Promise<void>) => { change_checkbox = listener; return disposable; } };
+      },
       showQuickPick: async (items: Promise<any[]>) => choose(await items),
       showInputBox: async (options: { title: string, value?: string, validateInput?: (value: string) => string | undefined }) => {
         const { [options.title]: input } = inputs;
@@ -144,6 +149,7 @@ test("the extension runs a session over the connection of Code for IBM i", async
           : options.title === "Procedure" ? typed : options.title === "Command for the batch job" ? options.value : "TESTLIB/ORDERS";
       },
     },
+    TreeItemCheckboxState: { Unchecked: 0, Checked: 1 },
     TreeItem: class { constructor(readonly label: string) { } },
     ThemeIcon: class { constructor(readonly id: string) { } },
     QuickPickItemKind: { Separator: -1, Default: 0 },
@@ -509,7 +515,7 @@ test("the extension runs a session over the connection of Code for IBM i", async
   assert.match(cl[1], / ALWMLTTHD\(\*YES\)$/);
 
   // The view in the activity bar: empty until a profile is saved
-  const { views: { "i-debugger": [{ id: view_id }, { id: history_id }] }, menus, breakpoints: languages } = require("../../package.json").contributes;
+  const { views: { "i-debugger": [{ id: view_id }, { id: entries_id }, { id: history_id }] }, menus, breakpoints: languages } = require("../../package.json").contributes;
   // Languages in which VS Code lets the user click a breakpoint
   assert.ok(["rpgle", "sqlrpgle", "sql", "cl", "c", "cpp"].every(language => languages.some((entry: any) => entry.language === language)));
   const view = views.get(view_id);
@@ -519,14 +525,14 @@ test("the extension runs a session over the connection of Code for IBM i", async
   // Which commands the Object Browser shows. OPM programs can't have a service entry point.
   const object_menu = (item: string) => [menus["view/item/context"].find((entry: any) => entry.submenu === "i-debugger.object"), ...menus["i-debugger.object"]]
     .filter(({ when }) => new RegExp(/viewItem =~ \/(.*)\/$/.exec(when)![1]).test(item)).map(({ submenu, command }) => submenu ? "menu" : command.replace("i-debugger.", ""));
-  const every_command = ["menu", "debugBatch", "attach", "waitForCall"];
+  const every_command = ["menu", "debugBatch", "attach", "waitForCall", "addServiceEntry"];
   for (const [item, expected] of [["object.pgm.RPGLE", every_command], ["object.pgm.CLE_readonly", every_command], ["object.pgm.CLP", every_command.slice(0, 3)],
-      ["object.pgm.RPG", every_command.slice(0, 3)], ["object.srvpgm.CLLE", ["menu", "waitForCall"]], ["object.file.PF", []]] as [string, string[]][])
+      ["object.pgm.RPG", every_command.slice(0, 3)], ["object.srvpgm.CLLE", ["menu", "waitForCall", "addServiceEntry"]], ["object.file.PF", []]] as [string, string[]][])
     assert.deepEqual(object_menu(item), expected, item);
 
   for (const { command, when } of [...menus["view/title"], ...menus["view/item/context"].filter((entry: any) => !entry.submenu)]) {
     assert.ok(registered.includes(command), command);
-    assert.ok(when.includes(`view == ${view_id}`) || when.includes(`view == ${history_id}`));
+    assert.ok(when.includes(`view == ${view_id}`) || when.includes(`view == ${history_id}`) || when.includes(`view == ${entries_id}`));
   }
 
   // Save the session as a profile
@@ -739,4 +745,35 @@ test("the extension runs a session over the connection of Code for IBM i", async
   assert.equal(await env.has_lost_debugging("123456/ME/X", 10), false);
   rows = async () => [{ MESSAGE_ID: "CPF1965" }];
   assert.equal(await env.has_lost_debugging("123456/ME/X", 10), true);
+
+  // A service entry point from the Object Browser: the view waits, and VS Code only gets a session for the job that calls
+  connection_settings = {};
+  const entries = views.get("i-debugger.serviceEntries");
+  choose = () => { throw new Error("No list expected"); };
+  const open_adapters: any[] = [];
+  const handed_over: any[] = [];
+  vscode.debug.startDebugging = async (_folder: unknown, value: any) => {
+    program = [];                                            // a question for the host program would be too late now
+    const resolved = await resolve(value);
+    const { implementation } = await factory.createDebugAdapterDescriptor({ id: `sep${open_adapters.length}`, name: value.name, configuration: resolved });
+    open_adapters.push(implementation);
+    implementation.onDidSendMessage((message: unknown) => handed_over.push(message));
+    implementation.handleMessage({ seq: 1, type: "request", command: "attach", arguments: resolved });
+    return true;
+  };
+  program = [{ OBJTEXT: built_text() }];
+  await handlers.get("i-debugger.addServiceEntry")!({ object: { library: "TESTLIB", name: "ORDERS", type: "*PGM" } });
+  for (let i = 0; i < 300 && handed_over.length === 0; i++)
+    await new Promise(resolve => setTimeout(resolve, 20));
+  assert.deepEqual([handed_over[0].type, handed_over[0].request_seq, handed_over[0].success], ["response", 1, true]);
+  assert.ok(handed_over.some(({ event }) => event === "initialized"));
+  const [entry_in_view] = entries.getChildren();
+  assert.deepEqual([entry_in_view.program, entry_in_view.user, entries.getTreeItem(entry_in_view).description], ["TESTLIB/ORDERS", "BEN", "debugging  ·  BEN"]);
+  assert.equal(history.getChildren()[0].name, "Wait for a call of TESTLIB/ORDERS");
+  assert.deepEqual(history.getChildren()[0].profile.configuration, { request: "attach", program: "TESTLIB/ORDERS", serviceEntryPoint: { user: "BEN" } });
+  await change_checkbox({ items: [[entry_in_view, 0]] });
+  open_adapters.forEach(implementation => implementation.dispose());
+  assert.equal(entries.getTreeItem(entry_in_view).description, "BEN");
+  await handlers.get("i-debugger.deleteServiceEntry")!(entry_in_view);
+  assert.deepEqual(entries.getChildren(), []);
 });

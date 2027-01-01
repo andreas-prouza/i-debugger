@@ -1,5 +1,15 @@
 # Changelog
 
+## [Unreleased]
+
+New:
+
+- View *Service Entry Points*: a list of programs that wait for a call. Switch each one on and off with its checkbox. When a job calls the program, the debug session starts by itself, and after it, the entry waits for the next call. *Set Service Entry Point* in the *Object Browser* of Code for IBM i adds a program. A program that is compiled again is set again
+
+Fixed:
+
+- *Restart* ended the job if you had attached to it, for example a 5250 session or the job of a web service. It now runs on, and only the debug session starts again
+
 ## [0.8.0]
 
 Changed:
