@@ -23,11 +23,19 @@ If only some files of a debug view are missing, for example one copybook, the re
 
 IBM i has ended its debugging. This can happen to a job with a watch (*Break on Value Change*) if another debug session with the same program starts or ends. It then doesn't stop at breakpoints any more, either. The job log has CPF1965, "This job is no longer being debugged".
 
-This is an error of IBM i (seen on 7.5). `IDBG` isn't called any more and gets no message. While a job with a watch runs, i-debugger looks into its job log, after 5 seconds for the first time, and tells you in the *Debug Console* if this has happened. If the job ends before that, it only says that the job has ended.
+This is an error of IBM i (seen on 7.5 and 7.6). `IDBG` isn't called any more and gets no message. While a job with a watch runs, i-debugger looks into its job log, after 5 seconds for the first time, and tells you in the *Debug Console* if this has happened. If the job ends before that, it only says that the job has ended. Rarely, the job log has no message either (2 of 18 jobs in a test on 7.6): then nobody can tell you.
 
-It never happened if the other sessions debugged a copy of the program, if there were only breakpoints, or if other jobs ran the program without a debugger. Less often, only a few changes are missed, so a hit count stops too late, or a watch can't be set (CPF8E2B, "Watch cannot overlap another active watch"). With an SQL routine, that happens nearly every time: only one job at a time can have a watch in it.
+It never happened if the other sessions debugged a copy of the program, if there were only breakpoints, or if other jobs ran the program without a debugger. A watch can also fail then (CPF8E2B, "Watch cannot overlap another active watch"). With an SQL routine, that happens nearly every time: only one job at a time can have a watch in it.
 
 **What helps:** end the session and attach to the job to debug it again. To avoid it, only have one session at a time with the program, or use an own copy of it.
+
+## Why does a watch miss a change, or its hit count stop too late?
+
+Probably another debug session also had a watch at this moment. Then IBM i sometimes doesn't call `IDBG` for a change, and there is no message about it. This is an error of IBM i (seen on 7.5 and 7.6). The sessions don't need to debug the same program: it also happens with different ones. In a test with six sessions that set their watches again and again, 1 of 10 hit counts was wrong on 7.5 and 1 of 3 on 7.6, mostly by one or two changes.
+
+It never happened with only one session, or if the other sessions only had breakpoints. The hit counts of breakpoints were always right.
+
+**What helps:** start the session again when no other one has a watch. If you need an exact count, use a breakpoint after the change instead.
 
 ## Why is the source of my SQL routine a different one?
 

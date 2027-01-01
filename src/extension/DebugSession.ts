@@ -864,7 +864,10 @@ export class DebugSession {
   private async watch_job(first: StopInfo, condition: Condition, text: string, procedure: string, catcher: EntryPoint,
       next_stop: () => Promise<StopInfo | undefined>): Promise<StopInfo | undefined> {
     const { view, line } = await this.entry_position(first, procedure);
-    const view_text = await this.breakpoint_condition(view, line, text).then(({ condition }) => condition, () => text);
+    // In C, IBM i compares some types in a wrong way without an error, see Breakpoint.untested. The call waits, so they are known
+    const is_wrong = is_c(this.language(view)) && !await this.sql_declarations(view)
+      && await this.stop_frame(first).then(frame => this.variables.is_compared_wrong(condition, frame)).catch(() => true);
+    const view_text = is_wrong ? "" : await this.breakpoint_condition(view, line, text).then(({ condition }) => condition, () => text);
     const set = (condition: string) => this.request("BREAK", [view, line, ...condition ? [condition] : []]);
     // Without the condition, the job stops at every call, and only the extension checks it. That is slower
     const has_breakpoint = await set(view_text).catch(error => {

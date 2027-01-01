@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [0.9.0]
 
 The host program on IBM i needs an update; the extension offers it.
 
@@ -22,7 +22,7 @@ Fixed:
 - *Restart* ended the job if you had attached to it, for example a 5250 session or the job of a web service. It now runs on, and only the debug session starts again
 - The list of debug profiles and the history show the service program if a session waits for one of its procedures. Before, they showed nothing
 - C: in a condition, `<` and `>` compared the address of a text and not the text, for example `name > "ABC"`
-- C: in a condition, the decimals of a `decimal` were ignored if it was compared with a whole number: `price > 3` was not met by 3.25. IBM i does that. With decimals, for example `price > 2.5`, a breakpoint was refused (CPF7E2B). The same for a `DECIMAL` in an SQL routine. In breakpoints, such comparisons are now checked outside of IBM i, which takes longer
+- C: in a condition, the decimals of a `decimal` were ignored if it was compared with a whole number: `price > 3` was not met by 3.25. IBM i does that. With decimals, for example `price > 2.5`, a breakpoint was refused (CPF7E2B). The same for a `DECIMAL` in an SQL routine. In breakpoints, and for later calls of a job at a service entry point, such comparisons are now checked outside of IBM i, which takes longer
 - SQL routines: a text with its own CCSID, for example `VARCHAR(20) CCSID 1208`, was shown with wrong characters, and a new value was stored with wrong ones. Conditions with such a text were not met
 - RPG with `MAIN(...)`: if the module also has a procedure with the name of the module, i-debugger took that one for the main procedure. It now reads the name in the source
 - OPM RPG: after a program with a watch had ended with `LR`, the debug session could stop once more in its caller

@@ -302,6 +302,9 @@ static int main_name_in(const char *text, int len, int *is_open, char *name)
     for (i = 0; n < len && text[n] != ' ' && text[n] != ')' && i < MAX_NAME - 1; n++)
       name[i++] = (char) toupper((unsigned char) text[n]);
     name[i] = '\0';
+    for (; n < len; n++)
+      if (text[n] == ';')
+        *is_open = 0;
     return i > 0;
   }
   return 0;

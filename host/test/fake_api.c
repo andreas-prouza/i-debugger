@@ -261,7 +261,7 @@ static int one_condition(void) {
   if (is_c && is_word("nothing != 0")) return 0;
   /* As on a real system: for < and >, the address of a text is compared, and a decimal without its decimals. See evaluate_decimal */
   if (is_c && is_word("name > ")) { condition_text += strcspn(condition_text, "&|"); return 1; }
-  if (is_c && getenv("FAKE_DECIMAL") && sscanf(condition_text, " price > %d%n", &number, &n) == 1) { condition_text += n; return -12 > number; }
+  if (is_c && getenv("FAKE_DECIMAL") && sscanf(condition_text, " price %1[<>] %d%n", op, &number, &n) == 2) { condition_text += n; return *op == '<' ? -12 < number : -12 > number; }
   if (is_c && is_word("p->")) ;
   if (sscanf(condition_text, " %19[A-Z_a-z0-9.] %2[=<>!] %d%n", name, op, &number, &n) != 3) { condition_valid = 0; return 0; }
   condition_text += n;

@@ -726,6 +726,18 @@ test("service entry point with a condition that IBM i refuses: a later call of t
   }
 });
 
+test("service entry point in C: IBM i doesn't check later calls of the job if it compares something in a wrong way", async () => {
+  // The price is -12.34, and IBM i ignores its decimals
+  for (const [condition, is_given] of [["count == 1 && price < -12", false], ["count == 1 && price == -12.34", false], ["count == 1 && name > '0'", false], ["count == 1", true]] as const) {
+    await wait_for_call({ procedure: "add", condition }, {}, { FAKE_C: "1", FAKE_DECIMAL: "1" });
+    await client.until_stopped("configurationDone");
+    assert.equal((await client.request("threads")).threads[0].name, "123456/ME/CALL1", condition);
+    assert.equal((await evaluate("count")).result, "1");
+    assert.deepEqual(client.commands.filter(command => command.startsWith("BREAK\t")).map(command => command.split("\t")[3] ?? ""), [is_given ? condition : ""], condition);
+    await client.request("disconnect");
+  }
+});
+
 test("service entry point with a condition: an error in the program is not the call", async () => {
   await wait_for_call({ procedure: "ADD", condition: "count = 1" }, {}, { FAKE_ERROR: "1" });
   await client.until_stopped("configurationDone");
