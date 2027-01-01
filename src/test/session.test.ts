@@ -655,6 +655,26 @@ test("service entry point: the first job that calls the program is debugged", as
   assert.ok(!client.cl.some(command => command.startsWith("ENDJOB")));
 });
 
+test("restart: a job that was not started by the session runs on", async () => {
+  const restart = { restart: true, terminateDebuggee: true };
+  for (const start of [() => wait_for_call(true), async () => {
+    client = new Client();
+    await client.request("initialize");
+    await client.request("attach", { program: "TESTLIB/ORDERS", job: "123456/ME/X" });
+  }]) {
+    await start();
+    await client.request("disconnect", restart);
+    assert.ok(client.cl.includes("ENDSRVJOB"));
+    assert.ok(!client.cl.some(command => command.startsWith("ENDJOB")));
+  }
+  // An own batch job is started again, so the old one must end
+  client = new Client();
+  await client.request("initialize");
+  await client.request("launch", { program: "TESTLIB/ORDERS" });
+  await client.request("disconnect", restart);
+  assert.ok(client.cl.some(command => command.startsWith("ENDJOB")));
+});
+
 test("service entry point with a condition: other jobs run on", async () => {
   await wait_for_call({ user: "BEN", procedure: "ADD", condition: "count < 9 and count > 3" });
   assert.ok(client.cl.includes("SBREAK 15 USER BEN"));

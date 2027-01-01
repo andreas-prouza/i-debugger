@@ -200,7 +200,9 @@ What the system does (seen on 7.5, not documented):
 
 - The attached job stops at the service entry point again, also without a breakpoint. The stop reasons are `0110000000`.
 - `SBREAK ... WHEN condition` is accepted, but a job that comes there waits forever and the handler isn't called. So the extension checks the condition after `STOP`.
-- A job that was serviced isn't caught again. For its next calls, the extension sets a breakpoint with the condition.
+- A job that is serviced isn't caught again. For its next calls, the extension sets a breakpoint with the condition. After `ENDDBG` and `ENDSRVJOB`, a new service entry point catches it again.
+- If the program is compiled again, the service entry point never catches a job any more, and nothing tells that. The view *Service Entry Points* looks at the creation time of the program and sets it again.
+- SSH allows 10 channels per connection, so there can't be more host programs, and Code for IBM i needs some of them, too.
 - The job in the parameters of the handler is user, name, number. IBM documents name, user, number.
 
 ## Watches

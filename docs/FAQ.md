@@ -39,7 +39,9 @@ If IBM i reports that the source was changed, or if it is too short, the *Debug 
 
 Only one session at a time can wait for a call of the same procedure by the same user profile. IBM i refuses the second one with CPF7102, "Unable to add breakpoint or trace" (seen on 7.5).
 
-**What helps:** end the other session first, or wait for another user profile.
+An entry of the view *Service Entry Points* that is switched on counts as such a session, too.
+
+**What helps:** end the other session or switch off the entry first, or wait for another user profile.
 
 ## Why is my program so slow with a watch?
 
