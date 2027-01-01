@@ -1,11 +1,13 @@
 import * as vscode from "vscode";
-import { ACTIVE_JOBS_SQL, ActiveJob, call_stack_sql, CalledProgram, is_waiting, lost_debugging_sql, to_active_jobs, to_called_programs, waiting_message, waiting_message_sql } from "../shared/jobs";
+import { ACTIVE_JOBS_SQL, ActiveJob, call_stack_sql, CalledProgram, Inquiry, inquiry_sql, is_waiting, lost_debugging_sql, possible_replies, Reply, reply_command, to_active_jobs, to_called_programs, to_inquiry,
+  valid_replies_sql, waiting_message, waiting_message_sql } from "../shared/jobs";
 import { host_check_command, host_state, host_state_sql, HostState, is_not_authorized } from "../shared/hostProgram";
 import { find_job_name, host_command, object_name, qualified_name } from "../shared/names";
 import { created_at, created_sql, ServiceEntryPoint } from "../shared/serviceEntry";
 import { search_pattern } from "../shared/sourceMap";
 import { SQL_EXTENSIONS } from "../shared/sqlSource";
 import { JobRequest, SessionEnvironment } from "./DebugSession";
+import { EntryHosts } from "./EntryHosts";
 import { HostChannel } from "./HostClient";
 
 /** The parts of the Code for IBM i API that are used here */
@@ -69,6 +71,21 @@ export async function list_active_jobs(): Promise<ActiveJob[]> {
 /** The own programs in the call stack of a job, the active one first */
 export async function list_called_programs(job: string): Promise<CalledProgram[]> {
   return to_called_programs(await (await get_connection()).runSQL(call_stack_sql(job)));
+}
+
+/** The message that a job waits for, with its possible answers */
+export async function find_inquiry(job: string): Promise<{ inquiry: Inquiry, replies: Reply[] } | undefined> {
+  const connection = await get_connection();
+  const inquiry = to_inquiry(await connection.runSQL(inquiry_sql(job, false))) ?? to_inquiry(await connection.runSQL(inquiry_sql(job, true)));
+  // Without authority to the message file, the answer can still be typed
+  const rows = inquiry?.message_file ? await connection.runSQL(valid_replies_sql(inquiry)).catch(() => []) : [];
+  return inquiry && { inquiry, replies: possible_replies(rows, inquiry.help) };
+}
+
+export async function send_reply(inquiry: Inquiry, reply: string): Promise<void> {
+  const { success, error, data } = await (await get_connection()).runCL(reply_command(inquiry, reply));
+  if (!success)
+    throw new Error(`The answer was not sent. ${data.map(({ id, text }) => `${id}: ${text}`).join(" ") || error || ""}`.trim());
 }
 
 /** An entry of the Object Browser of Code for IBM i that was right-clicked */
@@ -138,7 +155,8 @@ export class IBMiEnvironment implements SessionEnvironment {
   constructor(private readonly output: vscode.LogOutputChannel,
     /** The debug views of a program are known, by their source references */
     readonly views_loaded: (references: number[]) => void,
-    readonly session_number: number) { }
+    readonly session_number: number,
+    readonly entry_hosts?: EntryHosts) { }
 
   log(text: string): void {
     this.output.debug(text);

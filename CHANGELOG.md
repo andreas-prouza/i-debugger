@@ -2,15 +2,31 @@
 
 ## [Unreleased]
 
+The host program on IBM i needs an update; the extension offers it.
+
 New:
 
-- View *Service Entry Points*: a list of programs that wait for a call. Switch each one on and off with its checkbox. When a job calls the program, the debug session starts by itself, and after it, the entry waits for the next call. *Set Service Entry Point* in the *Object Browser* of Code for IBM i adds a program. A program that is compiled again is set again
+- View *Service Entry Points*: a list of programs that wait for a call. Switch each one on and off with its checkbox. When a job calls the program, the debug session starts by itself, and after it, the entry waits for the next call. *Set Service Entry Point* in the *Object Browser* of Code for IBM i adds a program. A program that is compiled again is set again. Up to 50 entries can wait at the same time, over one channel of the SSH connection
 - *Create Debug Profile*: make a debug profile without a session before. Choose how it starts, and enter the program and a name; then the list of *Edit Debug Profile* opens for the other settings. Also in the *Object Browser* of Code for IBM i
+- *Answer Message*: answer the message that the debugged job waits for, without `WRKMSG`. It shows the possible answers with their meaning. After *Attach to Job*, there is a button for it if the job waits
+- `"profile": "name"` in `launch.json` now also uses the settings of the profile for everything that is missing there, and not only its breakpoints. So `"program"` isn't needed there any more. **Check your `launch.json` if you use `profile`:** for example, `updateProductionFiles` of the profile now counts, too
+- An entry of *Service Entry Points* can use the settings of a debug profile, for example more programs, watched variables and *Break on Value Change*: the pencil, then *Other settings*
+- If the source of a program was deleted or you have no authority to it (CPF9598, CPF9565), the listing is shown, if the program has one. Before, you had to choose it with *Switch Debug View*
+- If only a part of the source can't be read, for example a deleted copybook, the rest is shown. Before, there was only an error
+- i-debugger tells you when the debugged job waits for the answer to a message, for example after an error in the program. The message has a button for *Answer Message*
+- `breakOnChange` is about 100 times faster for local variables: 4 milliseconds for each call of their procedure instead of 0.4 seconds
+- Watches with a condition are about 100 times faster: a change that doesn't meet it takes 1 to 4 milliseconds instead of 0.3 seconds, because it is checked on IBM i, also together with a hit count. A few comparisons are still as slow as before, see the [FAQ](docs/FAQ.md#why-is-my-program-so-slow-with-a-watch)
 
 Fixed:
 
 - *Restart* ended the job if you had attached to it, for example a 5250 session or the job of a web service. It now runs on, and only the debug session starts again
 - The list of debug profiles and the history show the service program if a session waits for one of its procedures. Before, they showed nothing
+- C: in a condition, `<` and `>` compared the address of a text and not the text, for example `name > "ABC"`
+- C: in a condition, the decimals of a `decimal` were ignored if it was compared with a whole number: `price > 3` was not met by 3.25. IBM i does that. With decimals, for example `price > 2.5`, a breakpoint was refused (CPF7E2B). The same for a `DECIMAL` in an SQL routine. In breakpoints, such comparisons are now checked outside of IBM i, which takes longer
+- SQL routines: a text with its own CCSID, for example `VARCHAR(20) CCSID 1208`, was shown with wrong characters, and a new value was stored with wrong ones. Conditions with such a text were not met
+- RPG with `MAIN(...)`: if the module also has a procedure with the name of the module, i-debugger took that one for the main procedure. It now reads the name in the source
+- OPM RPG: after a program with a watch had ended with `LR`, the debug session could stop once more in its caller
+- `<` and `>` in a condition took two texts for equal if one of them goes on after a blank: `CITY > 'New'` was not met by `New York`
 
 ## [0.8.0]
 

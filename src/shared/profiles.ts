@@ -93,6 +93,28 @@ export function saved_configuration(configuration: Record<string, unknown>): Rec
   return saved;
 }
 
+/** Settings that only belong to one way to start a session */
+const ONLY_FOR: Record<string, string[]> = { launch: ["command", "jobQueue", "multiThreaded"], attach: ["job", "stopOnAttach", "serviceEntryPoint"] };
+
+/**
+ * A configuration of launch.json with the name of a profile: what is missing there comes from the profile. Not what
+ * belongs to another way to start the session, or to another program.
+ */
+export function with_profile<T extends Record<string, unknown>>(configuration: T, profile: Profile): T {
+  const request = configuration.request ?? "launch";
+  const unused = ["type", "name", "request", "profile", ...Object.entries(ONLY_FOR).flatMap(([other, names]) => other === request ? [] : names)];
+  const program = (value: unknown) => String(value ?? "").trim().toUpperCase();
+  if (configuration.program !== undefined && program(configuration.program) !== program(profile.configuration.program))
+    unused.push("command");
+  // Either a job or a call
+  if (configuration.serviceEntryPoint)
+    unused.push("job", "stopOnAttach");
+  if (configuration.job !== undefined)
+    unused.push("serviceEntryPoint");
+  const settings = Object.entries(profile.configuration).filter(([name]) => !unused.includes(name) && !name.startsWith("__"));
+  return { ...Object.fromEntries(settings), ...profile.watch.length > 0 && { watch: profile.watch }, ...profile.breakOnChange && { breakOnChange: profile.breakOnChange }, ...configuration };
+}
+
 /** A name for a new profile, for example "ORDERS 2" if there already is "ORDERS" */
 export function free_name(name: string, used: string[]): string {
   let number = 1;

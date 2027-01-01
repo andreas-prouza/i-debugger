@@ -158,6 +158,12 @@
         "title": "Change CCSID",
         "category": "i-debugger",
         "enablement": "debugType == 'i-debugger'"
+      },
+      {
+        "command": "i-debugger.answerMessage",
+        "title": "Answer Message",
+        "category": "i-debugger",
+        "enablement": "debugType == 'i-debugger'"
       }
     ],
     "viewsContainers": {
@@ -496,8 +502,17 @@
         },
         "configurationAttributes": {
           "launch": {
-            "required": [
-              "program"
+            "anyOf": [
+              {
+                "required": [
+                  "program"
+                ]
+              },
+              {
+                "required": [
+                  "profile"
+                ]
+              }
             ],
             "properties": {
               "program": {
@@ -602,7 +617,7 @@
               },
               "profile": {
                 "type": "string",
-                "description": "Name of a debug profile. Its breakpoints are set before the session starts. Its settings are not used: they must be here."
+                "description": "Name of a debug profile. Its breakpoints are set before the session starts, and its settings are used for everything that is missing here."
               }
             }
           },
@@ -705,7 +720,7 @@
               },
               "profile": {
                 "type": "string",
-                "description": "Name of a debug profile. Its breakpoints are set before the session starts. Its settings are not used: they must be here."
+                "description": "Name of a debug profile. Its breakpoints are set before the session starts, and its settings are used for everything that is missing here."
               },
               "serviceEntryPoint": {
                 "description": "Wait until a job calls the program and debug that job, instead of attaching to a job. true, or the details.",

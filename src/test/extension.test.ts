@@ -32,6 +32,7 @@ test("the extension runs a session over the connection of Code for IBM i", async
   const executed_commands: unknown[][] = [];
   let factory: any;
   let change_checkbox: (event: unknown) => Promise<void> = async () => undefined;
+  let receive_custom: (event: unknown) => void = () => undefined;
   let hover: any;
   // Host program
   let program: Record<string, unknown>[] = [];
@@ -196,6 +197,7 @@ test("the extension runs a session over the connection of Code for IBM i", async
       registerDebugAdapterDescriptorFactory: (_type: string, value: unknown) => { factory = value; return disposable; },
       registerDebugConfigurationProvider: (_type: string, provider: unknown) => { providers.push(provider); return disposable; },
       onDidTerminateDebugSession: (listener: (session: unknown) => Promise<void>) => { ended_listeners.push(listener); return disposable; },
+      onDidReceiveDebugSessionCustomEvent: (listener: (event: unknown) => void) => { receive_custom = listener; return disposable; },
       onDidChangeActiveStackItem: (listener: () => void) => { stack_listeners.add(listener); return { dispose: () => stack_listeners.delete(listener) }; },
       get breakpoints() { return breakpoints; },
       addBreakpoints: (added: any[]) => { breakpoints = [...breakpoints, ...added]; },
@@ -469,6 +471,75 @@ test("the extension runs a session over the connection of Code for IBM i", async
   breakpoints = saved_breakpoints;
   other_adapter.dispose();
 
+  // Answer the message of a job: that of the session, or directly after the start
+  const answer_message = handlers.get("i-debugger.answerMessage")!;
+  await answer_message();
+  assert.match(dialogs.at(-1)!, /no active debug session/);
+  let job = "123456/ANNA/ORDERS";
+  Object.assign(vscode.debug, { activeDebugSession: { id: "1", type: "i-debugger", customRequest: async () => ({ job }) } });
+  const inquiry = { MESSAGE_QUEUE_LIBRARY: "SHOPLIB", MESSAGE_QUEUE_NAME: "SHOPQ", MESSAGE_KEY: "000001F0", MESSAGE_ID: "RNQ0102", MESSAGE_TEXT: "Divide by zero", MESSAGE_FILE_LIBRARY: "QSYS",
+    MESSAGE_FILE_NAME: "QRNXMSG", MESSAGE_SECOND_LEVEL_TEXT: "&B C -- Cancel. &B G -- Go on." };
+  let queries: string[] = [];
+  rows = async statement => {
+    queries.push(statement);
+    // It is in another message queue, and the message file can't be read
+    if (/MESSAGE_FILE_DATA/.test(statement))
+      throw new Error("No authority");
+    return /QSYSOPR/.test(statement) ? [] : [inquiry];
+  };
+  const commands_before = cl.length;
+  const sent = () => cl.splice(commands_before);
+  choose = items => { shown = items; return items[1]; };
+  await answer_message();
+  assert.deepEqual(shown.map(({ label, detail }) => [label, detail]), [["C", "Cancel."], ["G", "Go on."], ["", undefined], ["$(edit) Enter another answer...", undefined]]);
+  assert.deepEqual(sent(), ["SNDRPY MSGKEY(X'000001F0') MSGQ(SHOPLIB/SHOPQ) RPY('G') RMV(*NO)"]);
+  assert.match(dialogs.at(-1)!, /has the answer G/);
+  assert.equal(queries.length, 3);
+  // Typed, also if nothing is known about the answers
+  inputs = { "Answer for job 123456/ANNA/ORDERS": "it's" };
+  choose = items => items.at(-1);
+  await answer_message();
+  rows = async () => [{ ...inquiry, MESSAGE_ID: null, MESSAGE_SECOND_LEVEL_TEXT: null }];
+  choose = () => assert.fail("no list");
+  await answer_message();
+  assert.deepEqual(sent(), Array(2).fill("SNDRPY MSGKEY(X'000001F0') MSGQ(SHOPLIB/SHOPQ) RPY('it''s') RMV(*NO)"));
+  inputs = {};
+  // Cancelled, no message, an error, and no job yet
+  rows = async () => [inquiry];
+  choose = () => undefined;
+  await answer_message();
+  rows = async () => [];
+  await answer_message();
+  assert.match(dialogs.at(-1)!, /No message queue has a message of job 123456\/ANNA\/ORDERS/);
+  rows = async () => { throw new Error("No authority"); };
+  await answer_message();
+  assert.equal(dialogs.at(-1), "No authority");
+  job = "";
+  await answer_message();
+  assert.match(dialogs.at(-1)!, /no active debug session/);
+  Object.assign(vscode.debug, { activeDebugSession: undefined });
+  // The button of the message for a job that waits
+  rows = async statement => /ACTIVE_JOB_INFO/.test(statement) ? [{ JOB_NAME: "100002/ANNA/JOB2", JOB_TYPE: "BCH", JOB_STATUS: "MSGW" }] : /JOBLOG_INFO/.test(statement) ? [] : (queries.push(statement), [inquiry]);
+  queries = [];
+  answer = "Answer Message";
+  choose = items => items.find(item => item.label === "JOB2" || item.label === "C");
+  await handlers.get("i-debugger.attach")!();
+  for (const end = Date.now() + 2_000; cl.length === commands_before && Date.now() < end;)
+    await new Promise(resolve => setTimeout(resolve, 5));
+  assert.match(queries[0], /100002\/ANNA\/JOB2/);
+  assert.deepEqual(sent(), ["SNDRPY MSGKEY(X'000001F0') MSGQ(SHOPLIB/SHOPQ) RPY('C') RMV(*NO)"]);
+  // The same when the job waits later. Not if the session was attached to a waiting job and has not stopped yet, nor for another debugger
+  const dialogs_before = dialogs.length;
+  receive_custom({ session: { id: "9", type: "i-debugger", configuration: last_started() }, event: "i-debugger.waits", body: { job: "100002/ANNA/JOB2" } });
+  receive_custom({ session: { id: "9", type: "node", configuration: {} }, event: "i-debugger.waits", body: { job: "100002/ANNA/JOB2" } });
+  assert.equal(dialogs.length, dialogs_before);
+  receive_custom({ session: { id: "9", type: "i-debugger", configuration: {} }, event: "i-debugger.waits", body: { job: "100002/ANNA/JOB2" } });
+  assert.match(dialogs.at(-1)!, /^Job 100002\/ANNA\/JOB2 waits for the answer to a message/);
+  for (const end = Date.now() + 2_000; cl.length === commands_before && Date.now() < end;)
+    await new Promise(resolve => setTimeout(resolve, 5));
+  answer = undefined;
+  assert.deepEqual(sent(), ["SNDRPY MSGKEY(X'000001F0') MSGQ(SHOPLIB/SHOPQ) RPY('C') RMV(*NO)"]);
+
   // Switch the debug view: without a session, with one view, with several
   const switch_view = handlers.get("i-debugger.switchView")!;
   const custom: unknown[] = [];
@@ -683,6 +754,15 @@ test("the extension runs a session over the connection of Code for IBM i", async
   const kept = settings.profiles;
   await edit("night run", ["Program"], { Program: "ORDERS" });
   assert.match(dialogs.at(-1)!, /LIBRARY\/OBJECT/);
+  // launch.json with the name of a profile
+  const complete = (value: object) => providers[0].resolveDebugConfiguration(undefined, value);
+  const named = { type: "i-debugger", request: "launch", name: "n", profile: "night run" };
+  const completed = complete(named);
+  assert.ok(completed.program && completed.profile === "night run" && completed.name === "n", JSON.stringify(completed));
+  assert.equal(complete({ ...named, program: "L/OTHER" }).program, "L/OTHER");
+  // A wrong name is reported later
+  const wrong = { ...named, profile: "unknown" };
+  assert.equal(complete(wrong), wrong);
   await edit("night run", ["Name"], { Name: "last" });
   assert.match(dialogs.at(-1)!, /already is a profile/);
   await edit("nix", []);

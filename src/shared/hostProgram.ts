@@ -3,10 +3,10 @@
 import { object_name, sh_quote } from "./names";
 
 /** Must be the HOST_VERSION of host/idbg.c */
-export const HOST_VERSION = "0.5.3";
+export const HOST_VERSION = "0.5.4";
 
 /** What is needed to build it. idbg.c includes the other sources. build.sh has the same list for the checksum. */
-export const HOST_FILES = ["idbg.c", "state.h", "text.c", "views.c", "breaks.c", "session.c", "commands.c", "variables.c", "run.c", "entries.c", "bound.c", "build.sh"];
+export const HOST_FILES = ["idbg.c", "state.h", "text.c", "views.c", "breaks.c", "session.c", "commands.c", "variables.c", "run.c", "conditions.c", "entries.c", "bound.c", "build.sh"];
 
 /** build.sh writes this text, the version and the checksum of HOST_FILES into the text of the program */
 const HOST_TEXT = "i-debugger host program";

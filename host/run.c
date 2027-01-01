@@ -626,6 +626,103 @@ static int renew_watches(int view, int statement_line, int is_breakpoint, int *i
   return is_renewal;
 }
 
+/* The command of a watch, after set_scope with the same view and line */
+static char *submit_watch(int view, int line, const char *command, int *size, error_code_t *ec)
+{
+  error_code_t ignored;
+  char        *result = submit_command(view, command, size, ec);
+
+  if (result == NULL && memcmp(ec->msgid, "CPF8E2B", 7) == 0 && clear_ended_watches() > 0 && set_scope(view, line, &ignored) == 0)
+    result = submit_command(view, command, size, ec);
+  return result;
+}
+
+/* The procedure of a watch has just been called: watch the variable of this call. Without one, the next call tries it again */
+static void keep_watch(watch_t *watch)
+{
+  char         text[100];
+  char        *result = NULL;
+  int          size;
+  int          watched;
+  int          i;
+  error_code_t ec;
+
+  if (read_stack(&g_stop_thread, &ec) != 0 || g_frame_count == 0)
+    return;
+  /* It has called itself: the first call goes on later, with its variable */
+  for (i = 1; i < g_frame_count && watch->number != 0; i++)
+    if (strcmp(g_frames[i].module, watch->module) == 0 && strcmp(g_frames[i].proc, watch->proc) == 0)
+      return;
+  watch->depth = g_frames[0].depth;
+  if (watch->number != 0)
+    clear_watch(watch, &ec);
+  if (set_scope(watch->view, watch->line, &ec) == 0)
+    result = submit_watch(watch->view, watch->line, watch->command, &size, &ec);
+  if (result != NULL) {
+    watch->number = watch_number(result, size, &watched);
+    free(result);
+  } else if (!watch->is_told) {
+    watch->is_told = 1;
+    sprintf(text, "%.40s is not watched in this call", watch->command + 6);
+    log_api_error(text, &ec);
+  }
+}
+
+/*
+ * The program has stopped at a breakpoint. If a procedure with kept watches is called there, they are set again. Returns
+ * 1 if the client has to do that, because they are all for other threads.
+ */
+static int keep_watches(int view, int statement_line)
+{
+  int          statement;
+  int          i;
+  int          is_known = 0;
+  int          is_own = 0;
+  error_code_t ec;
+
+  if (view < 0 || statement_line < 1 || (statement = statement_view(view, &ec)) < 0
+      || load_statements(statement, &ec) != 0 || statement_line > statement_count(statement))
+    return 0;
+  for (i = 0; i < MAX_WATCHES; i++) {
+    watch_t *watch = &g_watches[i];
+    if (!watch->is_kept || watch->call.view != statement || !same_statement(statement, watch->call.line, statement_line))
+      continue;
+    is_known = 1;
+    if (!same_thread(&watch->thread, &g_stop_thread))
+      continue;
+    is_own = 1;
+    keep_watch(watch);
+  }
+  return is_known && !is_own;
+}
+
+/*
+ * WKEEP number view line: the client has a breakpoint at this line, where the procedure of a local variable is called.
+ * From now on, this program sets the watch again there. The line is one of the statement view of this module.
+ */
+static void cmd_keep_watch(int id, char f[][MAX_FIELD])
+{
+  watch_t     *watch = atoi(f[2]) > 0 ? find_client_watch(atoi(f[2])) : NULL;
+  int          index;
+  int          statement;
+  error_code_t ec;
+
+  if (!valid_view(id, f[3], &index))
+    return;
+  if (watch == NULL || !watch->is_local || watch->command == NULL) {
+    send_error(id, "", "There is no such watch of a local variable");
+    return;
+  }
+  if ((statement = statement_view(index, &ec)) < 0) {
+    send_api_error(id, &ec);
+    return;
+  }
+  watch->call.view = statement;
+  watch->call.line = atoi(f[4]);
+  watch->is_kept = 1;
+  send_ok(id);
+}
+
 /*
  * WATCH expression view line thread local: stop when a variable changes. The answer has the number of
  * the watch, the number of watched bytes and the size of the variable.
@@ -651,7 +748,7 @@ static void cmd_watch(int id, char f[][MAX_FIELD])
   attributes_t attributes;
   error_code_t ec;
   line_t       line;
-  watch_t      *watch = find_watch(0);
+  watch_t      *watch = find_free_watch();
 
   if (!valid_view(id, f[3], &index))
     return;
@@ -687,10 +784,10 @@ static void cmd_watch(int id, char f[][MAX_FIELD])
   sprintf(command, "WATCH %s%s", stars, f[2]);
   if (stars[0] != '\0' || bytes > WATCH_LENGTH)
     sprintf(command + strlen(command), " : %d", bytes > WATCH_LENGTH ? WATCH_LENGTH : bytes);
-  result = submit_command(index, command, &size, &ec);
+  result = submit_watch(index, scope, command, &size, &ec);
   if (result == NULL && memcmp(ec.msgid, "CPF7E63", 7) == 0) {       /* its size was not known */
     sprintf(command, "WATCH %s : %d", f[2], WATCH_LENGTH);
-    result = submit_command(index, command, &size, &ec);
+    result = submit_watch(index, scope, command, &size, &ec);
   }
   if (result == NULL) {
     send_api_error(id, &ec);
@@ -705,6 +802,7 @@ static void cmd_watch(int id, char f[][MAX_FIELD])
   }
 
   free(watch->command);
+  free(watch->condition);
   memset(watch, 0, sizeof(*watch));
   watch->client = ++g_watch_count;
   watch->view = index;
@@ -769,7 +867,9 @@ static void cmd_unwatch(int id, char f[][MAX_FIELD])
   int          hits = watch != NULL && watch->counter.kind != HIT_NONE ? watch->counter.hits : -1;
   error_code_t ec;
 
-  if (watch != NULL && clear_watch(watch, &ec) != 0)
+  if (watch != NULL)
+    watch->is_kept = 0;
+  if (watch != NULL && watch->number != 0 && clear_watch(watch, &ec) != 0)
     send_api_error(id, &ec);
   else if (hits >= 0)
     send_number(id, hits);
@@ -778,13 +878,14 @@ static void cmd_unwatch(int id, char f[][MAX_FIELD])
 }
 
 /*
- * WCOUNT number count hits: the hit count of a watch as for BREAK, empty = none. The answer is the number of hits
- * of the last one.
+ * WCOUNT number count hits [1]: the hit count of a watch as for BREAK, empty = none. The answer is the number of hits
+ * of the last one. 1: only count the changes that meet WCOND. If that is not sure, the client gets the stop.
  */
 static void cmd_count_watch(int id, char f[][MAX_FIELD])
 {
   watch_t  *watch = atoi(f[2]) > 0 ? find_client_watch(atoi(f[2])) : NULL;
   counter_t counter;
+  hit_t     kind;
   int       hits;
 
   if (watch == NULL) {
@@ -796,8 +897,14 @@ static void cmd_count_watch(int id, char f[][MAX_FIELD])
     return;
   }
   counter.hits = atoi(f[4]);
+  /* A handler must not count with only a part of it */
+  kind = counter.kind;
+  counter.kind = HIT_NONE;
   hits = watch->counter.hits;
+  watch->counter.kind = HIT_NONE;
+  watch->counts_met = f[5][0] == '1';
   watch->counter = counter;
+  watch->counter.kind = kind;
   send_number(id, hits);
 }
 

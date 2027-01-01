@@ -1,10 +1,10 @@
-import { check_condition, Comparison, Condition, debugger_condition, is_assignment, is_c, is_text, literal_value } from "../shared/condition";
+import { check_condition, Comparison, Condition, debugger_condition, has_comparison, host_checks, HostChecks, host_comparison, is_assignment, is_c, is_null_check, is_text, literal_value } from "../shared/condition";
 import { global_names } from "../shared/cSource";
 import { table_counters } from "../shared/cobolSource";
 import { copy_members, CopyMember, file_names, opm_names, opm_variables } from "../shared/opmSource";
-import { find_sql_variable, internal_variables, mark_nearest, resolve_sql_names, SqlVariable, sql_variables } from "../shared/sqlRoutine";
+import { find_sql_variable, internal_variables, mark_nearest, resolve_sql_names, sql_checks, SqlVariable, sql_variables } from "../shared/sqlRoutine";
 import { decimal_format, is_number, is_same_packed, packed, packed_bytes } from "../shared/decimal";
-import { assignment_groups, c_text_assignment, CCSID_HEX, C_CHARACTER, debug_name, element_name, element_of, expression_parts, full_path, has_own_blank, hexadecimal, is_address, is_character, is_null,
+import { assignment_groups, c_text_assignment, CCSID_HEX, C_CHARACTER, C_NUMBERS, C_PACKED, debug_name, element_name, element_of, expression_parts, full_path, has_own_blank, hexadecimal, is_address, is_character, is_null,
   is_null_pointer, is_partial, is_precompiler_field, join_values, length_bytes, length_field, LENGTH_STORAGE, nested_expression, other_character, parse_variable, part_assignments, POINTER_TYPE, preview, quote, readable_start, shown_value,
   single_literal, structure_path, text_assignment, text_capacity, text_part, text_units, TextStorage, tree_level, unquote, value_level, value_path, Variable, whole_value } from "../shared/variables";
 import { HostAnswer, HostError } from "./HostClient";
@@ -15,6 +15,18 @@ interface ElementContainer {
   array: string;
   indexes: number;
   path: string[];
+}
+
+/** In C: how many characters this array has. Undefined for everything else */
+function characters([variable, ...others]: Variable[]): number | undefined {
+  return variable?.kind === "ARRAY" && variable.type === C_CHARACTER && variable.dimensions.length === 1 && others.length === 0
+    ? variable.dimensions[0][1] + 1 : undefined;
+}
+
+/** The side that is compared with a text in quotes, if it is no value */
+function compared_with_text(left: string, right: string): string | undefined {
+  const other = is_text(right) ? left : is_text(left) ? right : undefined;
+  return other !== undefined && literal_value(other) === undefined ? other : undefined;
 }
 
 /** Which elements of an array the program uses: the current occurrence of OCCURS, or the current number of elements */
@@ -69,6 +81,8 @@ const MAX_TEXT_LENGTH = 65535;
 const EVAL_LENGTH = 1024;
 /** Characters of a text in one request TEXT: a field has up to 2047 bytes */
 const TEXT_PART = 500;
+/** The same in hexadecimal: two digits for each of its up to four bytes */
+const HEX_PART = 250;
 /** Length of the expressions in one request. The host program reads up to 2047 bytes per field. */
 const EXPRESSIONS_LENGTH = 1500;
 const NOT_USED = "(not used)";
@@ -79,7 +93,8 @@ const UNKNOWN_NAME = "CPF7E12";
 const POINTER_NOT_SET = "CPF8E17";
 /** ... for a type that the debugger can't assign, for example decimal(9,2) in C. The second one if the value is a decimal, too */
 const WRONG_TYPE = ["CPF7E2B", "CPF8E03"];
-const text_parts = (text: string): string[] => text.match(new RegExp(`[\\s\\S]{1,${TEXT_PART}}`, "gu")) ?? [];
+const to_hex = (text: string): string => Buffer.from(text).toString("hex").toUpperCase();
+const text_parts = (text: string, size = TEXT_PART): string[] => text.match(new RegExp(`[\\s\\S]{1,${size}}`, "gu")) ?? [];
 
 /** The values of cached that are not loaded yet */
 const pending = new WeakSet<Promise<unknown>>();
@@ -295,6 +310,11 @@ export class Variables {
     return variables && is_ambiguous ? mark_nearest(variables, await this.context.sql_blocks(frame.view, frame.line)) : variables;
   }
 
+  /** The CCSID of a text that has an own one. It is only in the listing, so this is not read for other variables */
+  private async sql_ccsid({ kind, path }: SqlVariable, frame: Frame): Promise<number | undefined> {
+    return kind === "char" || kind === "varchar" ? (await this.context.sql_ccsids(frame.view)).get(path) : undefined;
+  }
+
   /** Names for suggestions in the Debug Console, with a dot between the parts */
   async names(frame: Frame): Promise<string[]> {
     const sql = await this.sql(frame);
@@ -502,7 +522,7 @@ export class Variables {
   /** Name, value and state, as from EVAL */
   private async sql_entry(variable: SqlVariable, frame: Frame, with_all = false): Promise<string[]> {
     const { path, kind, size } = variable;
-    const read = async (expression: string) => (await this.eval(expression, frame)).data[0] ?? [expression, ""];
+    const read = async (expression: string, ccsid?: number) => (await this.eval(expression, frame, false, ccsid)).data[0] ?? [expression, ""];
     if (await this.is_sql_null(variable, frame))
       return [path, "", "NULL"];
     if (kind === "number")
@@ -511,11 +531,12 @@ export class Variables {
     if (!(length > 0))
       return [path, ""];
     const all = Math.min(length, size);
+    const ccsid = await this.sql_ccsid(variable, frame);
     const data = `${path}${kind === "varchar" ? ".DAT" : ""}`;
-    let [, text = "", state = ""] = await read(`*${data} :s ${Math.min(all, MAX_TEXT_LENGTH)}`);
+    let [, text = "", state = ""] = await read(`*${data} :s ${Math.min(all, MAX_TEXT_LENGTH)}`, ccsid);
     let shown = MAX_TEXT_LENGTH;
     for (; with_all && shown < all && !state; shown += MAX_TEXT_LENGTH) {
-      const [, more = "", more_state = ""] = await read(`*(${data}+${shown}) :s ${Math.min(all - shown, MAX_TEXT_LENGTH)}`);
+      const [, more = "", more_state = ""] = await read(`*(${data}+${shown}) :s ${Math.min(all - shown, MAX_TEXT_LENGTH)}`, ccsid);
       text += more;
       state = more_state;
     }
@@ -636,13 +657,14 @@ export class Variables {
   }
 
   /** Name, value and state of everything that the expression returns, see join_values. With all: a number is a limit in bytes */
-  async eval(expression: string, frame?: Frame, with_all: boolean | number = false): Promise<HostAnswer> {
+  async eval(expression: string, frame?: Frame, with_all: boolean | number = false, ccsid?: number): Promise<HostAnswer> {
+    const all = with_all === true ? "ALL" : with_all ? `ALL ${with_all}` : "";
     const parts = expression_parts(expression);
     const last = parts.pop() ?? "";
     // All at once, so that no other EVAL comes in between. If a part fails, EVAL fails, too.
     for (const part of parts)
       this.context.request("PART", [part]).catch(error => this.context.log(`Expression: ${error}`));
-    const answer = await this.context.request("EVAL", [last, ...frame ? [...frame_position(frame), frame.thread] : with_all ? ["", "", ""] : [], ...with_all ? [with_all === true ? "ALL" : `ALL ${with_all}`] : []]);
+    const answer = await this.context.request("EVAL", [last, ...frame ? [...frame_position(frame), frame.thread] : all ? ["", "", ""] : [], ...all || ccsid ? [all] : [], ...ccsid ? [ccsid] : []]);
     return { ...answer, data: join_values(answer.data) };
   }
 
@@ -711,13 +733,18 @@ export class Variables {
 
   /** The text of an array of characters in C, or behind a pointer to characters. EVAL only returns the address. */
   private async c_operand_text(operand: string, frame: Frame): Promise<string[][] | undefined> {
-    const [variable, ...others] = await this.describe([operand], frame);
-    const is_pointer = variable?.kind === "POINTER" && variable.type === C_CHARACTER && others.length === 0;
-    const size = is_pointer ? TEXT_LENGTH : await this.c_text_size(operand, frame);
+    const size = await this.c_text_length(operand, frame);
     if (!size)
       return undefined;
     const { data } = await this.eval(`*${operand} :s ${Math.min(size, MAX_TEXT_LENGTH)}`, frame);
     return data.length === 1 && !is_null(data[0]) ? data : undefined;
+  }
+
+  /** How much of it is read. Undefined: it is something else */
+  private async c_text_length(operand: string, frame: Frame): Promise<number | undefined> {
+    const described = await this.describe([operand], frame);
+    const is_pointer = described.length === 1 && described[0].kind === "POINTER" && described[0].type === C_CHARACTER;
+    return is_pointer ? TEXT_LENGTH : characters(described);
   }
 
   /** Checks a condition that IBM i has not checked. Read: how to get the value of an operand */
@@ -729,6 +756,54 @@ export class Variables {
       bytes: async text => (await this.context.request("CHECK", [text, 1])).fields[1],
       is_text: operand => this.is_text_variable(operand, frame),
     });
+  }
+
+  /**
+   * What the host program can check of the condition of a watch, see host_checks. It must never rule out a change that
+   * is_met would accept. Changed: the variable that is watched.
+   */
+  async host_checks(condition: Condition, frame: Frame, changed: string): Promise<HostChecks | undefined> {
+    const sql = await this.sql(frame);
+    const language = this.context.language(frame.view);
+    const ccsids = sql ? await this.context.sql_ccsids(frame.view) : undefined;
+    return host_checks(condition, async comparison => {
+      if (sql)
+        return sql_checks(comparison, sql, changed, ccsids);
+      if (!is_c(language))
+        return host_comparison(comparison);
+      // As in compare_in_c
+      const { left, operator, right } = comparison;
+      const has_literal = literal_value(left) !== undefined || literal_value(right) !== undefined;
+      const variable = compared_with_text(left, right) ?? (has_literal ? undefined : left);
+      // For a text, the debugger compares the address. Without its type, nobody knows
+      const size = variable === undefined ? undefined : await this.c_text_length(variable, frame).catch(() => NaN);
+      if (size !== undefined && (!size || !has_literal))
+        return undefined;
+      if (size)
+        return host_comparison({ left: variable === left ? `*${left}` : left, operator, right: variable === right ? `*${right}` : right },
+          `:s ${Math.min(size, MAX_TEXT_LENGTH)}`);
+      const is_packed = await this.has_packed(left, right, frame);
+      if (is_packed !== false)
+        return is_packed ? host_comparison(comparison) : undefined;
+      const expression = debugger_condition(`${left} ${operator} ${right}`, language);
+      return is_null_check(comparison) || is_assignment(expression, language) ? undefined : ["IF", expression];
+    });
+  }
+
+  /**
+   * Is a packed number of C compared with another number? The debugger ignores its decimals if the other one has none
+   * (3.25 > 3 is not met, seen on 7.5), and all other comparisons are an error. But it shows the right value.
+   * Undefined: nobody knows, because a variable can't be described. An expression never can.
+   */
+  private async has_packed(left: string, right: string, frame: Frame): Promise<boolean | undefined> {
+    const names = [left, right].filter(side => literal_value(side) === undefined);
+    if (is_text(left) || is_text(right) || names.length === 0)
+      return false;
+    const described = await Promise.all(names.map(name => this.describe([name], frame).catch(() => /^\s*[\w.]+\s*$/.test(name) ? undefined : [])));
+    if (described.includes(undefined))
+      return undefined;
+    return (described as Variable[][]).every(([variable, ...others]) => variable?.kind === "SCALAR" && others.length === 0 && C_NUMBERS.includes(variable.type))
+      && (described as Variable[][]).some(([variable]) => variable.type === C_PACKED);
   }
 
   /** Is the operand of a condition a character variable? Its value doesn't tell it: 01 can be a text or a number */
@@ -746,7 +821,7 @@ export class Variables {
 
   /**
    * In C and C++, the debugger compares: a character is a number there, and a pointer can be 0. Undefined for an array
-   * of characters, because C only compares its address.
+   * of characters, because C only compares its address, and for a packed number.
    */
   private async compare_in_c({ left, operator, right }: Comparison, frame: Frame | undefined): Promise<boolean | undefined> {
     const language = frame ? this.context.language(frame.view) : "";
@@ -754,9 +829,11 @@ export class Variables {
       return undefined;
     const expression = debugger_condition(`${left} ${operator} ${right}`, language);
     try {
-      if (literal_value(left) === undefined && literal_value(right) === undefined && await this.c_text_size(left, frame).catch(() => undefined))
+      if (await this.has_address(left, right, frame))
         return undefined;
-      return await this.is_true(expression, frame);
+      const result = this.is_true(expression, frame);
+      result.catch(() => undefined);
+      return await this.has_packed(left, right, frame) ? undefined : await result;
     } catch (error) {
       // An array and a text, or the reason is the same for the shown values
       this.context.log(`${expression}: ${error}`);
@@ -903,29 +980,46 @@ export class Variables {
     }
   }
 
+  /** Would the debugger compare the address of a text? For < and >, it does that without an error (seen on 7.5) */
+  private async has_address(left: string, right: string, frame: Frame): Promise<boolean> {
+    const variable = compared_with_text(left, right);
+    if (variable && await this.c_text_length(variable, frame).catch(() => undefined))
+      return true;
+    return literal_value(left) === undefined && literal_value(right) === undefined
+      && Boolean(await this.c_text_size(left, frame).catch(() => undefined));
+  }
+
+  /** Does the debugger compare something in this condition of a C program in another way than is_met? */
+  is_compared_wrong(condition: Condition, frame: Frame): Promise<boolean> {
+    return has_comparison(condition, async ({ left, right }) =>
+      await this.has_address(left, right, frame) || await this.has_packed(left, right, frame) !== false);
+  }
+
   /** Size of an array of characters in C. Undefined for everything else. */
   private async c_text_size(name: string, frame: Frame): Promise<number | undefined> {
-    const [variable, ...others] = await this.describe([name], frame);
-    return variable?.kind === "ARRAY" && variable.type === C_CHARACTER && variable.dimensions.length === 1 && others.length === 0
-      ? variable.dimensions[0][1] + 1 : undefined;
+    return characters(await this.describe([name], frame));
   }
 
   /**
    * Before a text is assigned in several parts: does the job have all its characters? An error in the middle
    * would leave the variable with a mix of the old and the new text. Returns the number of bytes in the job.
    */
-  private async check_text(text: string): Promise<number> {
-    const answers = await Promise.all(text_parts(text).map(part => this.context.request("CHECK", [part])));
+  private async check_text(text: string, ccsid?: number): Promise<number> {
+    const answers = await Promise.all(text_parts(text, ccsid && HEX_PART).map(part => this.context.request("CHECK", ccsid ? [to_hex(part), "", ccsid] : [part])));
     return answers.reduce((bytes, { fields }) => bytes + Number(fields[0]), 0);
   }
 
-  /** The debugger can't assign a text in C, but the host program writes its bytes. Returns the position behind them. */
-  private async write_characters(array: string, text: string, size: number, frame: Frame, offset = 0): Promise<number> {
-    const parts = text_parts(text);
-    if (parts.length > 1 && offset + await this.check_text(text) > size)
+  /**
+   * The debugger can't assign a text in C, but the host program writes its bytes. Returns the position behind them.
+   * CCSID: that of the variable if it has an own one. The job may not have all characters, so they are sent in hexadecimal.
+   */
+  private async write_characters(array: string, text: string, size: number, frame: Frame, offset = 0, ccsid?: number): Promise<number> {
+    const parts = text_parts(text, ccsid && HEX_PART);
+    if (parts.length > 1 && offset + await this.check_text(text, ccsid) > size)
       throw new Error("The text is too long for this variable");
     for (const part of parts) {
-      const { fields } = await this.context.request("TEXT", [array, ...frame_position(frame), frame.thread, `${offset} ${size}`, part]);
+      const { fields } = await this.context.request("TEXT", [array, ...frame_position(frame), frame.thread,
+        ccsid ? `${offset} ${size} ${ccsid}` : `${offset} ${size}`, ccsid ? to_hex(part) : part]);
       offset += Number(fields[0]);
     }
     return offset;
@@ -968,9 +1062,10 @@ export class Variables {
         return this.assign_sql(variable, "NULL", frame);
       if (text.length > size)
         throw new Error(`The value is too long, ${label} has ${size} characters`);
-      const length = await this.write_characters(kind === "char" ? path : `${path}.DAT`, text, size, frame);
+      const ccsid = await this.sql_ccsid(variable, frame);
+      const length = await this.write_characters(kind === "char" ? path : `${path}.DAT`, text, size, frame, 0, ccsid);
       if (kind === "char")
-        await this.write_characters(path, " ".repeat(size - length), size, frame, length);
+        await this.write_characters(path, " ".repeat(size - length), size, frame, length, ccsid);
       else
         await this.eval(`${path}.LEN = ${length}`, frame);
     } else {

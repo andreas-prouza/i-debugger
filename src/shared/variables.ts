@@ -140,6 +140,10 @@ function field_label(name: string, array: string, indexes: number): string {
 export const POINTER_TYPE = 10;
 /** One character in C. An array of them, or a pointer to one, usually is a text */
 export const C_CHARACTER = 1;
+/** decimal(9,2) */
+export const C_PACKED = 17;
+/** All numbers of C: unsigned int, int, double and decimal. Not a character, its value is shown as a letter */
+export const C_NUMBERS = [5, 7, 9, C_PACKED];
 
 /** Element of an array: TAB(1,2), in C grid[1][2] */
 export function element_name(array: string, indexes: number[], is_c: boolean): string {

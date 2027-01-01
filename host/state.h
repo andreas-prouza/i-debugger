@@ -22,6 +22,7 @@
 #define MAX_NAME       256
 #define MAX_PATH_NAME  1024     /* source file of a view */
 #define MAX_PROCEDURES 500
+#define MAX_CONTROL_LINES 500   /* of a source, for the name in MAIN(...) */
 #define MAX_DIMENSIONS 8
 #define MAX_WATCHES    256
 #define MAX_RENEWALS   100      /* procedures of a module, see renew_watches */
@@ -37,9 +38,11 @@
 #define UNICODE_LENGTH 512      /* the same for UCS-2, or one more */
 
 /* Classes of variables, as returned by ATTR and EVAL */
+#define CLASS_CHARACTER 1       /* one character: also an indicator of RPG and a logical variable of CL */
 #define CLASS_POINTER  10
 #define CLASS_STRUCT   13
 #define CLASS_ARRAY    14
+#define CLASS_STRING   16       /* in C, with the format :s */
 #define CLASS_FIXED    30       /* character variable with a fixed length */
 #define CLASS_UNICODE  31       /* UCS-2, only in the result of EVAL */
 #define CCSID_HEX      65535    /* never converted */
@@ -128,6 +131,8 @@ typedef struct {
   int  optional;      /* found in the call stack, or bound: no messages if it has no debug data */
   int  bound;         /* its service programs were added */
   int  called;        /* the programs it calls were added */
+  int  is_entry;      /* this program waits for a service entry point in it, see cmd_start_service_entry */
+  int  is_caught;     /* a job was caught there, let all others run */
 } program_t;
 
 /* A line of a view, given by the index of the view */
@@ -162,7 +167,7 @@ typedef struct {
 
 /* A variable that stops the program when it changes */
 typedef struct {
-  int      number;        /* number of IBM i, 0 = this entry is free */
+  int      number;        /* number of IBM i, 0 = it doesn't watch at the moment. The entry is free if it isn't kept either */
   int      client;        /* number for the client: it stays the same if IBM i gets another one, see renew_watches */
   int      view;
   int      line;          /* its scope */
@@ -174,11 +179,19 @@ typedef struct {
   int      failures;      /* it could not be set again so often since then, for example because a pointer is not set yet */
   int      is_told;       /* the user knows about that */
   int      is_local;      /* its storage is used for something else when the procedure has ended */
+  int      is_kept;       /* a local variable that is watched again in every call of its procedure, see keep_watches */
+  position_t call;        /* where the program stops for that, in the statement view */
   thread_t thread;        /* the procedure it belongs to */
   int      depth;
   char     module[11];
   char     proc[MAX_NAME];
   counter_t counter;      /* its hit count, only the kind and the numbers. It counts the changes */
+  int      counts_met;    /* only the changes that meet the condition */
+  char    *condition;     /* see cmd_watch_condition. It has MAX_FIELD bytes */
+  int      condition_id;  /* the command that has set it, 0 = no condition */
+  int      condition_ccsid;
+  int      check_view;    /* its scope */
+  int      check_line;
 } watch_t;
 
 /* What ATTR returns */
@@ -223,6 +236,8 @@ static int       g_ended = 0;             /* ENDED was sent */
 static int       g_resume = 0;            /* leave the command loop of the handler */
 static int       g_quit = 0;
 static time_t    g_active_since = 0;
+static int       g_waits = 0;             /* checks since the job waits for an answer, see check_waiting */
+#define WAITS_TOLD 2
 
 static view_t   *g_views = NULL;
 static int       g_view_count = 0;
@@ -312,7 +327,7 @@ static struct timeval g_last_stop;        /* end of the last stop */
 static int       g_skipped = 0;           /* steps through generated code */
 
 static int       g_service_entry = 0;     /* this program waits for a service entry point */
-static int       g_caught = 0;            /* a job was caught, let all others run */
+static int       g_entry = -1;            /* the program of the last SEPSTART, for ENTRY. -1 = there was none */
 
 static int       g_wanted_ccsid = 0;      /* CCSID that the client wants instead of that of the debugged job, 0 = none */
 static int       g_first_ccsid = 0;       /* CCSID of this job at its start: that of the SSH connection */

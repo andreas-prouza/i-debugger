@@ -91,8 +91,11 @@ export class BackgroundSession {
   private receive(message: Message): void {
     if (message.type === "response") {
       const answer = this.answers.get(message.request_seq ?? 0);
-      if (answer)
+      if (answer) {
+        // The caller gets the reason, so the end of the session is no news
+        this.is_stopped ||= !message.success;
         answer(message);
+      }
       else if (message.request_seq !== 0)
         this.send?.(message);
       return;

@@ -11,8 +11,8 @@
  *   SQLP_L2.V_NAME.DAT
  */
 
-import { Condition, condition_operands, is_null_check, is_text, null_operands } from "./condition";
-import { C_CHARACTER, Variable } from "./variables";
+import { Comparison, Condition, condition_operands, host_comparison, is_null_check, is_text, literal_value, null_operands } from "./condition";
+import { C_CHARACTER, C_PACKED, Variable } from "./variables";
 
 export interface SqlVariable {
   /** As in the SQL source. With its block if several blocks have a variable with this name. */
@@ -36,6 +36,8 @@ const INDICATOR = /^SQLP_I\d+$/;
 const COMPILER_MEMBER = /^(AT_END|SQLCursorOpen_\d+)$/;
 /** If the source declares SQLSTATE or SQLCODE, the variable gets another name */
 const RENAMED = /^SQLP_(SQLSTATE|SQLCODE)$/;
+/** Bytes of a text that are read at once */
+const MAX_HOST_TEXT = 65535;
 
 /** The variables of the SQL source. Undefined if this is no SQL routine. */
 export function sql_variables(variables: Variable[]): SqlVariable[] | undefined {
@@ -90,6 +92,14 @@ function member_kind(path: string, parts: Variable[]): { kind: SqlVariable["kind
   return { kind: "other", size: 0 };
 }
 
+/**
+ * The CCSIDs of variables that have an own one, by their path. Only the listing has them, in comments for the SQL
+ * precompiler: EXEC SQL DECLARE :SQLP_L2.V_NAME VARIABLE CCSID 1208
+ */
+export function listing_ccsids(listing: string): Map<string, number> {
+  return new Map([...listing.matchAll(/\bEXEC\s+SQL\s+DECLARE\s+:\s*([^\s*]+)\s+VARIABLE\s+CCSID\s+(\d+)/gi)].map(([, path, ccsid]) => [path, Number(ccsid)]));
+}
+
 /** Variables of the compiler. They are only interesting for someone who knows the generated C program. */
 export function internal_variables(variables: Variable[], sql: SqlVariable[]): Variable[] {
   return variables.filter(({ name }) => !sql.some(({ path }) => name === path || name.startsWith(`${path}.`)));
@@ -120,7 +130,7 @@ export function mark_nearest(variables: SqlVariable[], blocks: string[]): SqlVar
 
 /**
  * The condition for a breakpoint. In C, a variable that is NULL has any value, so its indicator is compared, too.
- * Undefined: IBM i can't compare this, for example a text.
+ * Undefined: IBM i can't compare this, for example a text. With a packed number, it ignores the decimals: 3.25 > 3 is not met.
  */
 export function sql_condition(condition: Condition, variables: SqlVariable[]): string | undefined {
   if ("join" in condition) {
@@ -134,11 +144,43 @@ export function sql_condition(condition: Condition, variables: SqlVariable[]): s
   }
   const used: SqlVariable[] = [];
   const [left, right] = [condition.left, condition.right].map(operand => resolve_sql_names(operand, variables, variable => used.push(variable)));
-  if (is_text(left) || is_text(right) || used.some(({ kind }) => kind !== "number"))
+  if (is_text(left) || is_text(right) || used.some(({ kind, type }) => kind !== "number" || type === C_PACKED))
     return undefined;
   const operator = ({ "=": "==", "<>": "!=" } as Record<string, string>)[condition.operator] ?? condition.operator;
   const indicators = new Set(used.flatMap(({ indicator }) => indicator ? [`${indicator} >= 0`] : []));
   return `(${[...indicators, `${left} ${operator} ${right}`].join(" && ")})`;
+}
+
+/**
+ * The same for the host program, see host_checks. Changed: the path of the variable that has just been changed. Its
+ * indicator is set later, so nobody knows if it is NULL. CCSIDs: see listing_ccsids. The host program doesn't know them.
+ */
+export function sql_checks(comparison: Comparison, variables: SqlVariable[], changed: string, ccsids = new Map<string, number>()): string[] | undefined {
+  const { left, operator, right } = comparison;
+  const sides = (is_null_check(comparison) ? [left] : [left, right]).map(operand =>
+    ({ operand, variable: literal_value(operand) === undefined ? find_sql_variable(operand, variables) : undefined }));
+  if (sides.some(({ operand, variable }) => !variable && literal_value(operand) === undefined))
+    return undefined;
+  const indicators = sides.flatMap(({ variable }) => variable?.indicator && variable.path !== changed ? [variable.indicator] : []);
+  if (is_null_check(comparison))
+    return indicators.length > 0 ? [operator === "IS NULL" ? "LT" : "GE", indicators[0], "N", "0"] : undefined;
+
+  const used = sides.flatMap(({ variable }) => variable ?? []);
+  let compared: string[] | undefined;
+  if (used.every(({ kind }) => kind === "number"))
+    compared = is_text(left) || is_text(right) ? undefined : host_comparison({ left: sides[0].variable?.path ?? left, operator, right: sides[1].variable?.path ?? right });
+  else if (used.length === 1 && !ccsids.has(used[0].path))
+    compared = text_check(comparison, used[0], sides[0].variable !== undefined);
+  return compared && [...indicators.map(indicator => ["GE", indicator, "N", "0"]), compared].reduce((all, check) => [...all, ...check, "AND"]);
+}
+
+/** A text with a literal, read in the same way as in the extension. Behind the current length, there is old data */
+function text_check({ left, operator, right }: Comparison, { path, kind, size }: SqlVariable, is_left: boolean): string[] | undefined {
+  if (kind === "other" || size > MAX_HOST_TEXT)
+    return undefined;
+  const text = kind === "char" ? `*${path}` : `*${path}.DAT`;
+  const compared = host_comparison({ left: is_left ? text : left, operator, right: is_left ? right : text }, kind === "char" ? `:s ${size}` : ":s");
+  return compared && kind === "varchar" ? ["SIZE", `${path}.LEN`, String(size), ...compared] : compared;
 }
 
 /** A wrong name in a condition that is only checked at the breakpoint would be noticed too late */
@@ -285,7 +327,7 @@ function closing_brace(text: string, from: number): number {
   return text.length;
 }
 
-/** Members of a structure in C. The type is only known for characters. */
+/** Members of a structure in C. The type is only known for characters and packed numbers. */
 function declarations(text: string): Variable[] {
   const result: Variable[] = [];
   let rest = text;
@@ -304,7 +346,8 @@ function declarations(text: string): Variable[] {
     if (!member)
       return result;
     const dimensions = [...member[3].matchAll(/\d+/g)].map(([size]): [number, number] => [0, Number(size) - 1]);
-    result.push({ scope: "LOCAL", kind: dimensions.length > 0 ? "ARRAY" : "SCALAR", type: /\bchar$/.test(member[1]) ? C_CHARACTER : 0, dimensions, name: member[2] });
+    const type = /\bchar$/.test(member[1]) ? C_CHARACTER : /^(_Decimal|decimal)\b/.test(member[1]) ? C_PACKED : 0;
+    result.push({ scope: "LOCAL", kind: dimensions.length > 0 ? "ARRAY" : "SCALAR", type, dimensions, name: member[2] });
     rest = rest.slice(member[0].length);
   }
 }

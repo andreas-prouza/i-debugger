@@ -661,6 +661,7 @@ static int valid_scope(int id, char f[][MAX_FIELD], int *view, int *scope)
  * EVAL expression [view line [thread]] [ALL [bytes]], for example  COUNT  or  COUNT = 5
  * ALL: read more than MAX_VALUE bytes of a long text. With a number, only so many of a fixed length: what is
  * behind them can be old data that ends inside of a character.
+ * Behind ALL, there can be the CCSID of a text that is read with format s. The debugger doesn't know it.
  */
 static void cmd_eval(int id, char f[][MAX_FIELD])
 {
@@ -726,7 +727,7 @@ static void cmd_eval(int id, char f[][MAX_FIELD])
       char        *long_value = NULL;
       int          has_class = i + 1 < count && 12 + (i + 2) * 12 <= size && record[12] == 9;
       int          class = has_class ? (unsigned char) record[16] : 0;
-      int          ccsid = class == CLASS_FIXED ? get_int(record + 20) : 0;
+      int          ccsid = class == CLASS_FIXED ? get_int(record + 20) : class == CLASS_STRING ? atoi(f[7]) : 0;
       int          is_unicode = class == CLASS_UNICODE;
       int          has_asterisks = only_asterisks(text, text_length(text, len));
       int          is_ascii;
@@ -764,6 +765,9 @@ static void cmd_eval(int id, char f[][MAX_FIELD])
       if (!is_ascii && !is_trimmed) {
         len = text_length(text, len);
       } else if (is_ascii) {
+        /* Format s ends at a zero, and the rest has blanks of EBCDIC */
+        if (class == CLASS_STRING && memchr(text, '\0', (size_t) len) != NULL)
+          len = (int) ((const char *) memchr(text, '\0', (size_t) len) - text);
         if (state[0] != '\0')
           len = text_length(text, len);
         while (len > 0 && (text[len - 1] == U_BLANK || text[len - 1] == '\0'))
@@ -838,22 +842,70 @@ static void cmd_size(int id, char f[][MAX_FIELD])
 }
 
 /*
- * CHECK text: does the CCSID of the job have all its characters? If not, the command was refused already.
- * The answer is the number of bytes there.
+ * A text of the client for a variable with an own CCSID: the digits are its bytes in UTF-8, because the job may not have
+ * all its characters. Returns the number of bytes in this CCSID, -1 = it can't be converted, and the error was sent.
+ */
+static int from_client_text(int id, const char *digits, int ccsid, char *to, int to_size)
+{
+  char      utf8[MAX_FIELD];
+  char      back[MAX_FIELD * 2];
+  int       utf8_len = (int) strlen(digits) / 2;
+  int       len = 0;
+  int       opened = -1;
+  int       is_complete = 0;
+  iconv_t   cd;
+  QtqCode_T from;
+  QtqCode_T target;
+
+  from_hex(utf8, digits, utf8_len * 2);
+  if (use_ccsid(ccsid)) {
+    memset(&from, 0, sizeof(from));
+    memset(&target, 0, sizeof(target));
+    from.CCSID = CCSID_UTF8;
+    target.CCSID = ccsid;
+    target.shift_alternative = 1;      /* see open_iconv */
+    cd = QtqIconvOpen(&target, &from);
+    memcpy(&opened, &cd, sizeof(opened));
+  }
+  if (opened != -1) {
+    len = convert_all(cd, utf8, utf8_len, to, to_size, &is_complete);
+    iconv_close(cd);
+  }
+  /* Instead of a character that it doesn't have, there can also be a similar one */
+  if (!is_complete || convert_all(g_from_ccsid, to, len, back, (int) sizeof(back), &is_complete) != utf8_len
+      || memcmp(utf8, back, (size_t) utf8_len) != 0) {
+    send_error(id, "", "The CCSID of the variable doesn't have all characters of this text");
+    return -1;
+  }
+  return len;
+}
+
+/*
+ * CHECK text [bytes] [ccsid]: does the CCSID of the job have all its characters? If not, the command was refused already.
+ * The answer is the number of bytes there. With a CCSID, it is this one, and the text is in hexadecimal.
  */
 static void cmd_check(int id, char f[][MAX_FIELD])
 {
   char   bytes[2 * 32 + 1];
+  char   converted[MAX_FIELD * 2];
+  const char *text = f[2];
+  int    len = (int) strlen(f[2]);
   int    i;
   line_t line;
 
+  if (f[4][0] != '\0') {
+    len = from_client_text(id, f[2], atoi(f[4]), converted, (int) sizeof(converted));
+    if (len < 0)
+      return;
+    text = converted;
+  }
   begin(&line, "R", id);
   put(&line, "OK");
-  put_int(&line, (int) strlen(f[2]));
+  put_int(&line, len);
   if (f[3][0] != '\0') {
     bytes[0] = '\0';
-    for (i = 0; f[2][i] != '\0' && i < 32; i++)
-      sprintf(bytes + 2 * i, "%02X", (unsigned char) f[2][i]);
+    for (i = 0; i < len && i < 32; i++)
+      sprintf(bytes + 2 * i, "%02X", (unsigned char) text[i]);
     put(&line, bytes);
   }
   send_line(&line);
@@ -863,23 +915,33 @@ static void cmd_check(int id, char f[][MAX_FIELD])
  * TEXT variable view line thread position text: write the bytes of a text into a variable. For what the
  * debugger has no assignment for: an array of characters in C, where it can write numbers with 8 bytes, and
  * a variable without a CCSID. Position: the offset in the variable and the end of what may be written, with
- * a blank between them. The answer is the number of bytes.
+ * a blank between them. The answer is the number of bytes. If a CCSID is behind the end, the text is in
+ * hexadecimal, see from_client_text.
  */
 static void cmd_text(int id, char f[][MAX_FIELD])
 {
   char  command[MAX_FIELD + 128];
+  char  converted[MAX_FIELD * 2];
+  const char *text = f[7];
   char *result;
   int   view;
   int   scope;
   int   size;
   int   offset = 0;
   int   end = 0;
+  int   ccsid = 0;
   int   len = (int) strlen(f[7]);
   int   i;
   int   k;
   line_t line;
 
-  sscanf(f[6], "%d %d", &offset, &end);
+  sscanf(f[6], "%d %d %d", &offset, &end, &ccsid);
+  if (ccsid > 0) {
+    len = from_client_text(id, f[7], ccsid, converted, (int) sizeof(converted));
+    if (len < 0)
+      return;
+    text = converted;
+  }
   if (offset < 0 || offset + len > end) {
     send_error(id, "", "The text is too long for this variable");
     return;
@@ -895,7 +957,7 @@ static void cmd_text(int id, char f[][MAX_FIELD])
       sprintf(command, "QUAL %d EVAL %%SUBSTR(%s %d %d) = X'", scope, f[2], offset + i + 1, k);
     }
     for (size = 0; size < k; size++)
-      sprintf(command + strlen(command), "%02X", (unsigned char) f[7][i + size]);
+      sprintf(command + strlen(command), "%02X", (unsigned char) text[i + size]);
     strcat(command, !is_c(&g_views[view]) ? "'" : k == 8 ? "LL" : "");
     result = debug_command(id, view, command, &size);
     if (result == NULL)

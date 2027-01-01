@@ -1,8 +1,10 @@
 import * as vscode from "vscode";
+import { answer_message } from "./extension/answerMessage";
 import { BackgroundSession } from "./extension/BackgroundSession";
-import { DapMessage, DebugSession } from "./extension/DebugSession";
+import { DapMessage, DebugSession, JOB_WAITS } from "./extension/DebugSession";
+import { EntryHosts } from "./extension/EntryHosts";
 import { History } from "./extension/history";
-import { browser_object, get_created, get_current_user, IBMiEnvironment, list_active_jobs, list_called_programs } from "./extension/IBMi";
+import { browser_object, find_inquiry, get_created, get_current_user, IBMiEnvironment, list_active_jobs, list_called_programs, send_reply } from "./extension/IBMi";
 import { create_profile, edit_profile } from "./extension/editProfile";
 import { ensure_host } from "./extension/installHost";
 import { move_breakpoints } from "./extension/moveBreakpoints";
@@ -15,6 +17,7 @@ import { is_waiting, other_programs, WAITS_FOR } from "./shared/jobs";
 import { object_name, qualified_name } from "./shared/names";
 import { entry_configuration, SERVICE_ENTRY, ServiceEntryPoint } from "./shared/serviceEntry";
 import { ASK_FOR_JOB } from "./shared/profileSettings";
+import { with_profile } from "./shared/profiles";
 import { HOVER_NAMES, hover_range } from "./shared/variables";
 
 const DEBUG_TYPE = "i-debugger";
@@ -158,7 +161,7 @@ export function activate(context: vscode.ExtensionContext): void {
     const program = entry?.program ?? (picked === call ? undefined : await ask_program(node));
     if (program)
       await create_profile(context, entry ? entry_configuration(DEBUG_TYPE, entry)
-        : picked === active ? { request: "attach", program, job: ASK_FOR_JOB } : { request: "launch", program }, program);
+        : picked === active ? { request: "attach", program, job: ASK_FOR_JOB } : { request: "launch", program }, program, renamed);
   };
 
   const start_profile = async (selected?: string): Promise<vscode.DebugConfiguration | undefined> => {
@@ -179,12 +182,14 @@ export function activate(context: vscode.ExtensionContext): void {
   /** Also of the service entry points that wait */
   let next_number = 0;
   const numbers = new WeakMap<BackgroundSession, number>();
+  const entry_hosts = new EntryHosts(() => new IBMiEnvironment(output, () => undefined, -1).open_host(), text => output.debug(`(service entry points) ${text}`));
   const create_session = (number = next_number++) => {
-    const session = new BackgroundSession(views_loaded => new IBMiEnvironment(output, views_loaded, number));
+    const session = new BackgroundSession(views_loaded => new IBMiEnvironment(output, views_loaded, number, entry_hosts));
     numbers.set(session, number);
     return session;
   };
-  const service_entries = new ServiceEntries(context, { type: DEBUG_TYPE, create_session, ensure_host: () => ensure_host(context, output), created: get_created });
+  const service_entries = new ServiceEntries(context, { type: DEBUG_TYPE, create_session, ensure_host: () => ensure_host(context, output), created: get_created, profiles: all_profiles });
+  const renamed = (name: string, new_name: string) => service_entries.profile_renamed(name, new_name);
   const entry_view = vscode.window.createTreeView("i-debugger.serviceEntries", { treeDataProvider: service_entries, manageCheckboxStateManually: true });
 
   const start_session = (session: vscode.DebugSession, background: BackgroundSession) => {
@@ -197,12 +202,18 @@ export function activate(context: vscode.ExtensionContext): void {
     return new vscode.DebugAdapterInlineImplementation(adapter);
   };
 
+  const messages = { find: find_inquiry, send: send_reply, answered: (job: string) => sessions.forEach(session => session.message_answered(job)) };
+  const offer_answer = (job: string, text: string) => {
+    const answer = "Answer Message";
+    void vscode.window.showInformationMessage(text, answer).then(picked => picked === answer ? answer_message(DEBUG_TYPE, messages, job) : undefined);
+  };
   const start = async (configuration: vscode.DebugConfiguration | undefined) => {
     if (!configuration || !await vscode.debug.startDebugging(undefined, configuration))
       return;
     const message = configuration[WAITS_FOR];
-    if (typeof message === "string")
-      void vscode.window.showInformationMessage(`Job ${configuration.job} waits for an answer${message ? `: ${message}` : ""}. The debugger shows where. Set breakpoints, choose Continue and answer the message on IBM i.`);
+    if (typeof message !== "string")
+      return;
+    offer_answer(String(configuration.job), `Job ${configuration.job} waits for an answer${message ? `: ${message}` : ""}. The debugger shows where. Set breakpoints, answer the message and choose Continue.`);
   };
 
   // The view passes the name of the selected profile. The command palette passes nothing.
@@ -214,9 +225,17 @@ export function activate(context: vscode.ExtensionContext): void {
     profile_view,
     history,
     service_entries,
+    entry_hosts,
     entry_view,
     entry_view.onDidChangeCheckboxState(({ items }) => service_entries.change(items)),
+    vscode.workspace.onDidChangeConfiguration(event => event.affectsConfiguration("i-debugger.profiles") ? service_entries.profiles_changed() : undefined),
     vscode.window.registerTreeDataProvider("i-debugger.history", history),
+    vscode.debug.onDidReceiveDebugSessionCustomEvent(({ session, event, body }) => {
+      // Attached to a job that waits: that was already told, see start
+      const is_told = typeof session.configuration[WAITS_FOR] === "string" && !sessions.get(session.id)?.has_stopped;
+      if (session.type === DEBUG_TYPE && event === JOB_WAITS && !is_told)
+        offer_answer(body.job, `Job ${body.job} waits for the answer to a message, and the program doesn't run until then.`);
+    }),
     vscode.debug.onDidTerminateDebugSession(async session => {
       const ended = sessions.get(session.id);
       if (!ended)
@@ -236,7 +255,13 @@ export function activate(context: vscode.ExtensionContext): void {
     }),
     vscode.debug.registerDebugConfigurationProvider(DEBUG_TYPE, {
       // F5 without launch.json: VS Code passes an empty configuration
-      resolveDebugConfiguration: (_folder, configuration) => configuration.type ? configuration : debug_batch(),
+      // Here, because the settings of the profile can have variables, too. A wrong name is reported later
+      resolveDebugConfiguration: (_folder, configuration) => {
+        if (!configuration.type)
+          return debug_batch();
+        const profile = typeof configuration.profile === "string" ? all_profiles().get(configuration.profile) : undefined;
+        return profile ? with_profile(configuration, profile) : configuration;
+      },
       // After the questions of the configuration, for example for the job
       resolveDebugConfigurationWithSubstitutedVariables: async (_folder, configuration) => {
         // A caught job waits, so there must be no question
@@ -267,7 +292,7 @@ export function activate(context: vscode.ExtensionContext): void {
     vscode.commands.registerCommand("i-debugger.startProfile", async (element: unknown) => start(await start_profile(selected_name(element)))),
     vscode.commands.registerCommand("i-debugger.saveProfile", () => save_profile(context, last_configuration, last_session)),
     vscode.commands.registerCommand("i-debugger.createProfile", (node: unknown) => new_profile(node)),
-    vscode.commands.registerCommand("i-debugger.editProfile", (element: unknown) => edit_profile(context, selected_name(element))),
+    vscode.commands.registerCommand("i-debugger.editProfile", (element: unknown) => edit_profile(context, renamed, selected_name(element))),
     vscode.commands.registerCommand("i-debugger.deleteProfile", (element: unknown) => delete_profile(selected_name(element))),
     vscode.commands.registerCommand("i-debugger.startHistory", async (element: unknown) => start(await history.start(DEBUG_TYPE, element))),
     vscode.commands.registerCommand("i-debugger.saveHistory", (element: unknown) => history.save_profile(element)),
@@ -276,6 +301,7 @@ export function activate(context: vscode.ExtensionContext): void {
     vscode.commands.registerCommand("i-debugger.installHost", () => ensure_host(context, output, true)),
     vscode.commands.registerCommand("i-debugger.switchView", () => switch_debug_view(DEBUG_TYPE)),
     vscode.commands.registerCommand("i-debugger.changeCcsid", () => change_ccsid(DEBUG_TYPE)),
+    vscode.commands.registerCommand("i-debugger.answerMessage", () => answer_message(DEBUG_TYPE, messages)),
     // For launch.json: "job": "${command:pickJob}"
     vscode.commands.registerCommand("i-debugger.pickJob", () => pick_job(list_active_jobs)),
   );

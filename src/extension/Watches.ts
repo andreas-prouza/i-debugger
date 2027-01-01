@@ -6,6 +6,8 @@ import { EntryProcedure, Frame, frame_position, SessionContext } from "./session
 import { NULL_NEEDS_SQL, Variables } from "./Variables";
 
 const OVERLAPS_WATCH = "CPF8E2B";
+/** Bytes of a field for the host program */
+const MAX_CHECKS = 2000;
 
 /** A variable that stops the program when it changes */
 export interface Watch {
@@ -24,12 +26,18 @@ export interface Watch {
   hit?: (hits: number) => boolean;
   hit_text?: string;
   hits: number;
-  /** The host program counts them. It can't check a condition, then the extension counts */
+  /** The host program counts them. With a condition, only if it can check all of it */
   is_counted?: boolean;
+  /** The host program has got the condition, to rule out changes that don't meet it */
+  is_filtered?: boolean;
+  /** It has got all of it, so it also knows the changes that meet it */
+  is_checked?: boolean;
   /** VS Code has it in its list */
   is_wanted?: boolean;
   /** From the debug configuration. It comes back when its procedure is called again */
   is_start?: boolean;
+  /** A local variable that the host program watches again in every call of its procedure, at the breakpoint for that */
+  is_kept?: boolean;
   /** Its options there. Those of VS Code are used as long as that has it in its list, too */
   start_options?: [condition?: string, hit_condition?: string];
 }
@@ -41,8 +49,8 @@ export class Watches {
   /** Those of the debug configuration, "breakOnChange" */
   start: StartWatch[] = [];
   private readonly failed = new Set<StartWatch>();
-  /** The one in the list above for each of them */
-  private readonly started = new Map<StartWatch, string>();
+  /** Those in the list above for each of them: several modules can have the procedure, and several threads can run it */
+  private readonly started = new Map<StartWatch, Set<string>>();
 
   /** IBM i watches at least one variable */
   get is_active(): boolean {
@@ -62,24 +70,25 @@ export class Watches {
   }
 
   /**
-   * Does the host program watch all variables that the debug configuration has for this procedure, without help? It sets
-   * those of global variables again in the next call of the program, see renew_watches in DebugSession.
+   * The variables that the debug configuration has for this procedure, which several modules can have. Is covered: the host
+   * program sets all watches again without help, in every call of the procedure, or for global variables in the next call
+   * of the program, see renew_watches in DebugSession. Is kept: for that, it needs the breakpoint at the call of the
+   * procedure. Missing: these can't be watched.
    */
-  are_renewed(procedure: string): boolean {
-    return this.start.filter(entry => (entry.procedure ?? "") === procedure).every(entry => {
-      const watch = this.watches.get(this.started.get(entry) ?? "");
-      return watch?.number && watch.entry && !watch.is_local;
-    });
-  }
-
-  /**
-   * The variables that the debug configuration has for this procedure and that can't be watched. None if a local one is
-   * watched: that has to be set again in every call.
-   */
-  missing(procedure: string): string[] {
-    const entries = this.start.filter(entry => (entry.procedure ?? "") === procedure);
-    const watch_of = (entry: StartWatch) => this.watches.get(this.started.get(entry) ?? "");
-    return entries.some(entry => watch_of(entry)?.is_local) ? [] : entries.filter(entry => !watch_of(entry)?.number).map(({ variable }) => variable);
+  coverage(procedure: string, module: string): { is_covered: boolean, is_kept: boolean, missing: string[] } {
+    const missing: string[] = [];
+    let is_covered = true;
+    let is_kept = false;
+    for (const entry of this.start.filter(other => (other.procedure ?? "") === procedure)) {
+      // For the main procedure, it can also be a global variable of another module
+      const active = [...this.started.get(entry) ?? []].map(id => this.watches.get(id)!)
+        .filter(({ number, frame }) => number && (!procedure || this.context.module_key(frame.view) === module));
+      if (active.length === 0)
+        missing.push(entry.variable);
+      is_covered &&= active.length === 0 || active.some(watch => watch.is_local ? watch.is_kept : watch.entry);
+      is_kept ||= active.some(({ is_local }) => is_local);
+    }
+    return { is_covered, is_kept, missing };
   }
 
   /** Can this expression be watched? */
@@ -106,9 +115,11 @@ export class Watches {
   /**
    * At a stop: set the watches of the debug configuration that are not active. Main: the call of the main
    * procedure, if it is in the call stack. New call: the procedure of the stop position has just been called.
-   * Is called: is the procedure of this frame in the call stack?
+   * Is called: is the procedure of this frame in the call stack? Call: the breakpoint that stops every call of this
+   * procedure, with its line of the statement view, if the program has stopped there.
    */
-  async set_start(frame: Frame, main: Frame | undefined, is_new_call: boolean, is_called: (frame: Frame) => boolean): Promise<void> {
+  async set_start(frame: Frame, main: Frame | undefined, is_new_call: boolean, is_called: (frame: Frame) => boolean,
+      call?: { view: number, statement: number }): Promise<void> {
     for (const entry of this.start) {
       const { variable, procedure } = entry;
       if (procedure && procedure.toUpperCase() !== frame.procedure.toUpperCase())
@@ -119,7 +130,8 @@ export class Watches {
       let is_set = false;
       for (const place of places) {
         try {
-          is_set = await this.start_watch(entry, place, procedure !== undefined || place === main, is_new_call && place === frame, is_called);
+          is_set = await this.start_watch(entry, place, procedure !== undefined || place === main, is_new_call && place === frame, is_called,
+            place === frame ? call : undefined);
         } catch (error) {
           problem ??= error;
         }
@@ -137,14 +149,14 @@ export class Watches {
 
   /** Returns false if it is a local variable, and those of this procedure are not wanted */
   private async start_watch(entry: StartWatch, frame: Frame, with_local: boolean, is_new_call: boolean,
-      is_called: (frame: Frame) => boolean): Promise<boolean> {
+      is_called: (frame: Frame) => boolean, call?: { view: number, statement: number }): Promise<boolean> {
     const { variable, condition, hitCondition } = entry;
     const id = await this.prepare(variable, frame);
     let watch = this.watches.get(id)!;
     if (watch.is_local && !with_local)
       return false;
-    this.started.set(entry, id);
-    if (watch.is_local && watch.number && is_new_call) {
+    this.started.set(entry, (this.started.get(entry) ?? new Set()).add(id));
+    if (watch.is_local && watch.number && is_new_call && !watch.is_kept) {
       // It still belongs to the storage of the last call. This one can have another place in storage
       await this.remove(watch);
       await this.prepare(variable, frame);
@@ -169,7 +181,17 @@ export class Watches {
         await this.set(watch, ...options);
       }
     }
+    if (watch.is_local && watch.number && !watch.is_kept && call)
+      await this.keep(watch, call);
     return true;
+  }
+
+  /** From now on, the host program watches the variable in every call of its procedure. Without it, the extension does */
+  private async keep(watch: Watch, { view, statement }: { view: number, statement: number }): Promise<void> {
+    watch.is_kept = await this.context.request("WKEEP", [watch.number, view, statement]).then(() => true, error => {
+      this.context.log(`${watch.label}: ${error}`);
+      return false;
+    });
   }
 
   /** For a debug profile: what stops the program when it changes */
@@ -254,8 +276,12 @@ export class Watches {
     watch.condition_text = condition;
     watch.hit_text = hit_condition;
     if (watch.number) {
-      if (is_changed)
+      if (is_changed) {
+        // It must not count with another condition
+        await this.stop_count(watch);
+        await this.send_checks(watch);
         await this.count_hits(watch);
+      }
       return undefined;
     }
 
@@ -267,6 +293,8 @@ export class Watches {
     const scope = await this.global_scope(watch);
     const { fields: [number, watched, size] } = scope === frame ? await request(frame) : await request(scope).catch(() => request(frame));
     watch.number = Number(number);
+    watch.is_filtered = false;
+    await this.send_checks(watch);
     await this.count_hits(watch);
     if (Number(watched) >= Number(size))
       return undefined;
@@ -290,6 +318,7 @@ export class Watches {
       return "";
     });
     watch.number = 0;
+    watch.is_kept = false;
     this.take_hits(watch, hits);
   }
 
@@ -299,16 +328,66 @@ export class Watches {
       watch.hits = Number(hits);
   }
 
-  /** The host program counts the changes, so that not each of them has to come here. But it can't check a condition */
+  /** The texts for the host program have the CCSID of the job, which has another one now */
+  async ccsid_changed(): Promise<void> {
+    for (const watch of this.watches.values())
+      if (watch.number)
+        await this.send_checks(watch);
+  }
+
+  /**
+   * The host program only lets the program stop if the condition can be met. That is much faster than a stop here, but
+   * it can't check everything, so the condition is checked here again.
+   */
+  private async send_checks(watch: Watch): Promise<void> {
+    const { number, condition, frame, expression } = watch;
+    const request = (...fields: (string | number)[]) => this.context.request("WCOND", [number, ...fields]).then(() => true, error => {
+      this.context.log(`Condition of ${watch.label}: ${error}`);
+      return false;
+    });
+    // First of all: if something fails, the last condition must not stay
+    if (watch.is_filtered)
+      watch.is_filtered = !await request();
+    watch.is_checked = false;
+    const wanted = condition && await this.variables.host_checks(condition, frame, expression).catch(error => {
+      this.context.log(`Condition of ${watch.label}: ${error}`);
+      return undefined;
+    });
+    const checks = wanted?.checks.join("\t") ?? "";
+    if (!wanted || wanted.checks.some(part => /[\t\r\n]/.test(part)) || Buffer.byteLength(checks) > MAX_CHECKS)
+      return;
+    // It can have been removed or changed in the meantime
+    if (watch.number !== number || watch.condition !== condition)
+      return;
+    // Even if there is an error, for example because the answer is late
+    watch.is_filtered = true;
+    watch.is_checked = await request(...frame_position(frame), checks) && wanted.is_complete;
+  }
+
+  /**
+   * The host program counts the changes, so that not each of them has to come here. With a condition, it only counts those
+   * that certainly meet it, and not the ones that it sends because it is not sure.
+   */
   private async count_hits(watch: Watch): Promise<void> {
-    const wanted = watch.hit_text && !watch.condition ? host_hit_condition(watch.hit_text) : undefined;
+    const wanted = watch.hit_text && (!watch.condition || watch.is_checked) ? host_hit_condition(watch.hit_text) : undefined;
     if (!wanted && !watch.is_counted)
       return;
     // The variable can change before the answer comes
     watch.is_counted = wanted !== undefined;
-    await this.context.request("WCOUNT", [watch.number, wanted ?? "", watch.hits]).catch(error => {
+    await this.context.request("WCOUNT", [watch.number, wanted ?? "", watch.hits, ...watch.condition ? [1] : []]).catch(error => {
       watch.is_counted = false;
       this.context.log(`Hit count of ${watch.label}: ${error}`);
+    });
+  }
+
+  /** From now on, the extension counts. Returns the hits that the host program has counted so far */
+  private async stop_count(watch: Watch): Promise<number> {
+    if (!watch.is_counted)
+      return 0;
+    watch.is_counted = false;
+    return this.context.request("WCOUNT", [watch.number, "", 0]).then(({ fields }) => Number(fields[0]) || 0, error => {
+      this.context.log(`Hit count of ${watch.label}: ${error}`);
+      return 0;
     });
   }
 
@@ -324,9 +403,13 @@ export class Watches {
     }
     if (!await this.is_condition_met(watch, thread))
       return false;
+    // The host program did not have the hit count yet, or it was not sure about the condition
+    const is_counted = watch.is_counted;
+    if (is_counted)
+      watch.hits = Math.max(watch.hits, await this.stop_count(watch));
     watch.hits++;
-    if (watch.is_counted)
-      await this.count_hits(watch);                 // The host program did not have the hit count yet
+    if (is_counted)
+      await this.count_hits(watch);
     return !watch.hit || watch.hit(watch.hits);
   }
 
@@ -355,6 +438,7 @@ export class Watches {
     if (!watch)
       return;
     watch.number = 0;
+    watch.is_kept = false;
     this.take_hits(watch, hits);
     if (watch.is_start)
       return;

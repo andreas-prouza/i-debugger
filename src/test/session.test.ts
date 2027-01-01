@@ -34,13 +34,15 @@ class Client {
   readonly processes: ChildProcess[] = [];
   private waiting: (() => void)[] = [];
   private seq = 1;
-  private readonly session: DebugSession;
+  readonly session: DebugSession;
 
   constructor(private readonly options: { job?: string, env?: NodeJS.ProcessEnv, files?: string[],
     /** SQL files with their texts */
     texts?: Record<string, string>,
     /** Called before a host program starts, with their number so far */
     before_open?: (count: number) => Promise<void>,
+    /** An old host program doesn't know this command */
+    refused?: string,
     /** Setting of the connection */
     update_production_files?: boolean,
     /** Has IBM i ended the debugging of the job? Called for every look into the job log */
@@ -80,7 +82,7 @@ class Client {
     host.stderr.on("data", (chunk: Buffer) =>
       this.cl.push(...chunk.toString().split("\n").filter(line => line.startsWith("CL: ")).map(line => line.slice(4))));
     return {
-      write: data => host.stdin.write(data),
+      write: data => host.stdin.write(this.options.refused ? String(data).replace(`\t${this.options.refused}\t`, "\tUNKNOWN\t") : data),
       on_data: callback => host.stdout.on("data", callback),
       on_error_data: () => undefined,
       on_close: callback => host.on("close", () => callback()),
@@ -539,18 +541,25 @@ test("C program: = compares in a condition, it doesn't change the variable", asy
 
 test("a handler that runs between select() and read() doesn't block the host program", async () => {
   client = new Client({ env: { FAKE_LATE_HANDLER: "1" } });
-  await client.request("initialize");
-  await client.request("attach", { program: "TESTLIB/ORDERS", job: "123456/ME/LOOP" });
-  await client.event("initialized");
-  await client.set_breakpoints(MEMBER, 5);
-  // The job is only stopped while a request is on its way, and the handler reads that request
+  const events: string[] = [];
+  const host = new HostClient(client.open(), name => events.push(name), () => undefined);
+  const wait = async (name: string) => {
+    for (const limit = Date.now() + 9_000; !events.includes(name); await new Promise(resolve => setTimeout(resolve, 5)))
+      assert.ok(Date.now() < limit, `No event ${name}`);
+    events.length = 0;
+  };
+  await host.request("ATTACH", ["123456/ME/LOOP", "0", "0", "TESTLIB/ORDERS"]);
+  const { data: views } = await host.request("VIEWS");
+  await host.request("BREAK", [views.find(fields => fields.includes("*TEXT"))![0], 9]);
+  // The job is only stopped while a request is on its way, and the handler reads that request.
+  // Afterwards, the host program has to wait for input again (event of the simulation).
   for (let i = 0; i < 5; i++) {
-    const from = client.messages.length;
-    await client.request("pause");
-    await client.wait(message => message.event === "stopped", from);
-    await client.request("continue");
+    const paused = host.request("PAUSE");
+    await wait("STOP");
+    await host.request("GO");
+    await wait("WAITING");
+    await paused;
   }
-  await client.request("disconnect");
 });
 
 test("lines are complete and not repeated when a handler interrupts the output", async () => {
@@ -1324,6 +1333,117 @@ test("watch with a condition", async () => {
   await client.request("disconnect");
 });
 
+/** The commands WCOND, without the number of the watch and its position */
+const sent_checks = () => client.commands.filter(command => command.startsWith("WCOND")).map(command => decodeURIComponent(command.split("\t").slice(4).join()).replace(/\t/g, " "));
+const skips = () => client.commands.filter(command => command === "SKIP").length;
+
+test("the host program rules out changes that don't meet the condition of a watch", async () => {
+  // COUNT is 1 and 2 by turns, VAR is "some text", VAR4 is "text"
+  for (const [condition, checks, stops] of [
+    ["COUNT = 99", "EQ COUNT N 99", false],
+    ["3 <= COUNT", "GE COUNT N 3", false],
+    ["NOT (COUNT <> 2.0)", "EQ COUNT N 2.0", true],
+    ["COUNT = -1 OR COUNT > 2 AND VAR = 'some text'", "EQ COUNT N -1 GT COUNT N 2 EQ VAR T some text AND OR", false],
+    ["VAR <> 'some text '", "NE VAR T some text", false],
+    ["VAR = 'some'", "EQ VAR T some", false],
+    ["VAR = VAR4", "EQ VAR V VAR4", false],
+    ["VAR = 'some text' AND COUNT = 1", "EQ VAR T some text EQ COUNT N 1 AND", true],
+    ["VAR < 'a'", "LT VAR T a", false],
+    ["VAR >= 'some texts'", "GE VAR T some texts", false],
+    ["'some' > VAR", "LT VAR T some", false],
+    ["VAR > 'some'", "GT VAR T some", true],
+    ["VAR <= VAR4", "LE VAR V VAR4", true],
+    // Different types are compared as texts, except for two numbers
+    ["VAR = COUNT", "EQ VAR V COUNT", false],
+    ["VAR = 5", "EQ VAR N 5", false],
+    ["VAR <> 5", "NE VAR N 5", true],
+    ["COUNT = 'x'", "EQ COUNT T x", false],
+    ["COUNT = 99 OR VAR > 'zzz'", "EQ COUNT N 99 GT VAR T zzz OR", false],
+    // Unicode and other CCSIDs
+    ["UNI = VAR", "EQ UNI V VAR", false],
+    ["UNI = 'abc' AND COUNT = 2", "EQ UNI T abc EQ COUNT N 2 AND", true],
+    ["UNI > 'abd'", "GT UNI T abd", false],
+    ["UTF = 'Grüße'", "EQ UTF T Grüße", true],
+    ["UTF <> 'Grüße'", "NE UTF T Grüße", false],
+    ["UTFV = 'ü '", "EQ UTFV T ü", true],
+    ["UTFV > 'ü'", "GT UTFV T ü", false],
+    ["UTFL = 'longer'", "EQ UTFL T longer", false],
+    ["UTFL = 'long'", "EQ UTFL T long", true],
+    // A variable that doesn't exist: the other part is not met in any case
+    ["NIX = 1 AND COUNT = 99", "EQ NIX N 1 EQ COUNT N 99 AND", false],
+  ] as const) {
+    await watch_count(condition, { FAKE_TEXTS: "1", FAKE_UTF8: "1" });
+    await client.request("continue");
+    const stop = () => client.messages.filter(({ event }) => event === "stopped").length > 1;
+    for (const limit = Date.now() + (stops ? 9_000 : 300); !stop() && Date.now() < limit;)
+      await new Promise(resolve => setTimeout(resolve, 10));
+    assert.equal(stop(), stops, condition);
+    assert.deepEqual(sent_checks(), [checks]);
+    assert.equal(skips(), 0, condition);
+    await client.request("disconnect");
+  }
+});
+
+test("the host program isn't sure about the condition of a watch: it is checked in the extension", async () => {
+  for (const [condition, checks] of [["COUNT = 12345678901234567", ["EQ COUNT N 12345678901234567"]], ["P = 'x'", ["EQ P T x"]],
+    // A character at the end that could be ignored
+    ["VAR = 'some text\u0001'", ["EQ VAR T some text\u0001"]]] as const) {
+    await watch_count(condition, { FAKE_TEXTS: "1" });
+    await client.request("continue");
+    for (const limit = Date.now() + 9_000; skips() < 3 && Date.now() < limit;)
+      await new Promise(resolve => setTimeout(resolve, 10));
+    assert.ok(skips() >= 3, condition);
+    assert.deepEqual(sent_checks(), checks);
+    assert.equal(client.messages.filter(({ event }) => event === "stopped").length, 1);
+    await client.request("disconnect");
+  }
+});
+
+test("another condition of a watch, another CCSID and wrong commands", async () => {
+  const { set } = await watch_count("COUNT = 99");
+  await set("COUNT = 2");
+  assert.deepEqual(sent_checks(), ["EQ COUNT N 99", "", "EQ COUNT N 2"]);
+  await client.until_stopped("continue");
+  assert.equal(await count_is(), "2");
+  // Its texts have to be converted again
+  await client.request("changeCcsid", { ccsid: 819 });
+  assert.deepEqual(sent_checks().slice(3), ["", "EQ COUNT N 2"]);
+  await set();
+  assert.deepEqual(sent_checks().slice(5), [""]);
+  const view = client.commands.filter(command => command.startsWith("WCOND")).map(command => command.split("\t"))[0][2];
+  await assert.rejects(client.session_request("WCOND", [99, view, 7, "EQ\tCOUNT\tN\t1"]), /no such watch/);
+  await assert.rejects(client.session_request("WCOND", [1, 999, 7, "EQ\tCOUNT\tN\t1"]), /Unknown view/);
+  // Whatever it doesn't understand is no reason to hide a change
+  for (const wrong of ["AND", "EQ", "XX\tCOUNT\tN\t99", "EQ\tCOUNT\tN\t99\tEQ\tCOUNT\tN\t99", "EQ\tCOUNT\tN\t99\tAND", "EQ\tCOUNT\tX\t99", "EQ\tCOUNT\tN\t", "EQ\tCOUNT\tN\t1E999", "IF\tNIX", "EQ\tCOUNT\tN\t99\t",
+    Array.from({ length: 40 }, () => "EQ\tCOUNT\tN\t99").join("\t") + "\tAND".repeat(39)]) {
+    await client.session_request("WCOND", [1, view, 7, wrong]);
+    assert.equal((await client.until_stopped("continue")).body.reason, "data breakpoint", wrong);
+  }
+  // All of these are numbers that are not equal to COUNT
+  for (const right of ["EQ\tCOUNT\tN\t0.1E+1\tEQ\tCOUNT\tN\t+002.00\tAND", "LT\tCOUNT\tN\t-3", "GT\tCOUNT\tN\t10", "EQ\tCOUNT\tN\t-1", "LE\tCOUNT\tN\t0.5"]) {
+    await client.session_request("WCOND", [1, view, 7, right]);
+    const from = client.messages.length;
+    await client.request("continue");
+    await new Promise(resolve => setTimeout(resolve, 100));
+    assert.ok(!client.messages.slice(from).some(({ event }) => event === "stopped"), right);
+    await client.until_stopped("pause");
+  }
+  await client.request("disconnect");
+});
+
+test("a host program without WCOND: the extension checks the condition", async () => {
+  client = new Client({ refused: "WCOND" });
+  await client.request("initialize");
+  await client.request("attach", { program: "TESTLIB/ORDERS", job: "123456/ME/LOOP", breakOnChange: [{ variable: "COUNT", condition: "COUNT = 2" }] });
+  await client.event("initialized");
+  for (const command of ["configurationDone", "continue"]) {
+    assert.equal((await client.until_stopped(command)).body.reason, "data breakpoint");
+    assert.equal(await count_is(), "2");
+  }
+  assert.ok(skips() >= 1);
+  await client.request("disconnect");
+});
+
 test("watch with a condition that can't be checked: rather stop", async () => {
   await watch_count("NIX = 1");
   assert.equal((await client.until_stopped("continue")).body.reason, "data breakpoint");
@@ -2000,11 +2120,11 @@ async function step_in_rpg(env: NodeJS.ProcessEnv, options: { view?: RegExp, tex
 
 test("embedded SQL: a step runs the whole SQL statement, but only there", async () => {
   assert.deepEqual(await step_in_rpg({ FAKE_EMBEDDED: "1" }), { steps: ["STEP\tOVER", "STEP\tOVER\tLINE"], lines: [6, 7, 10], sources: 1 });
-  // Several RPG statements in a line, and a program without SQL: its source isn't read
-  assert.deepEqual(await step_in_rpg({}, { count: 3 }), { steps: ["STEP\tOVER", "STEP\tOVER", "STEP\tOVER"], lines: [6, 7, 7, 10], sources: 0 });
+  // Several RPG statements in a line, and a program without SQL. Its source is only read to show it
+  assert.deepEqual(await step_in_rpg({}, { count: 3 }), { steps: ["STEP\tOVER", "STEP\tOVER", "STEP\tOVER"], lines: [6, 7, 7, 10], sources: 1 });
   // In the listing, the statements of the precompiler can be seen
   const listing = await step_in_rpg({ FAKE_EMBEDDED: "1" }, { view: /LISTING/, count: 3 });
-  assert.deepEqual([listing.steps, listing.sources], [["STEP\tOVER", "STEP\tOVER", "STEP\tOVER"], 0]);
+  assert.deepEqual([listing.steps, listing.sources], [["STEP\tOVER", "STEP\tOVER", "STEP\tOVER"], 1]);
 });
 
 test("embedded SQL: the text of a local file is enough", async () => {
@@ -2152,6 +2272,37 @@ test("SQL: conditions of breakpoints with a text and with NULL", async () => {
   await client.request("configurationDone");
   await client.event("terminated");
   assert.ok(!client.messages.some(message => message.event === "stopped"));
+});
+
+test("SQL: a text with its own CCSID", async () => {
+  // The job has no UTF-8. Only the listing tells the CCSID
+  const env = { FAKE_SQL_CCSID: "\u00fc4\u20ac", FAKE_LATIN1: "1" };
+  await launch_sql([{ line: 10, condition: "V_NAME = '\u00fc5'" }, { line: 11, condition: "V_NAME = '\u00fc4\u20ac'" }], env);
+  await client.until_stopped("configurationDone");
+  assert.equal((await client.top_frame()).line, 11);
+  const entry = async () => (await children(await scope("Locals"))).find(({ name }) => name === "V_NAME").value;
+  assert.equal(await entry(), "\u00fc4\u20ac");
+  for (const value of ["\u6f22 \u0416!", "abc", "x".repeat(20)]) {
+    await entry();
+    const variablesReference = await scope("Locals");
+    await children(variablesReference);
+    assert.equal((await client.request("setVariable", { variablesReference, name: "V_NAME", value })).value, value);
+    assert.equal(await entry(), value);
+  }
+  const variablesReference = await scope("Locals");
+  await children(variablesReference);
+  assert.match((await client.raw("setVariable", { variablesReference, name: "V_NAME", value: "\u6f22".repeat(7) })).message, /too long/);
+  await client.request("disconnect");
+  client.processes.forEach(process => process.kill());
+
+  // The host program doesn't know the CCSID, so it leaves the condition of a watch to the extension
+  client = new Client({ env: { FAKE_C: "1", FAKE_SQL: "1", ...env } });
+  await client.request("initialize");
+  await client.request("attach", { program: "TESTLIB/ORDERS", job: "123456/ME/LOOP", breakOnChange: [{ variable: "COUNT", condition: "V_NAME = '\u00fc4\u20ac'" }] });
+  await client.event("initialized");
+  await client.until_stopped("configurationDone");
+  assert.deepEqual(sent_checks(), []);
+  await client.request("disconnect");
 });
 
 test("SQL: IS NULL in conditions", async () => {
@@ -2929,7 +3080,8 @@ test("SQL: the source is shown as SQL, the other views as C", async () => {
   await client.until_stopped("configurationDone");
   assert.equal((await client.top_frame()).source.name, "ORDERS.sql");
   await client.request("source", { source, ...source });
-  assert.ok(outputs(/SQL routine TESTLIB\/ORDERS was changed .* SPECIFIC$/m).length > 0);
+  // HostClient passes messages on later than answers
+  await client.wait(({ body }) => /SQL routine TESTLIB\/ORDERS was changed .* SPECIFIC$/m.test(body?.output));
   await client.request("selectDebugView", (await client.request("debugViews")).views.find(({ description }: any) => /LISTING/.test(description)));
   assert.match((await client.top_frame()).source.name, /^ORDERS \(.*\)\.c$/);
   await client.request("disconnect");
@@ -3234,7 +3386,7 @@ test("RPG: only an assignment in the Watch view tells to use the Debug Console",
 });
 
 test("C: the text of an array of characters in the condition of a watch", async () => {
-  for (const [condition, stops] of [["name = 'A' AND count > 0", true], ["name = 'B'", false], ["nothing = 0", true], ["nothing <> 0", false]] as const) {
+  for (const [condition, stops] of [["name = 'A' AND count > 0", true], ["name = 'B'", false], ["name > 'Z'", false], ["name < 'Z'", true], ["nothing = 0", true], ["nothing <> 0", false]] as const) {
     await launch({ env: { FAKE_C: "1" } }, { breakOnChange: [{ variable: "count", condition }] });
     await client.request("configurationDone");
     const { event } = await client.wait(message => message.event === "stopped" || message.event === "terminated");
@@ -3620,6 +3772,162 @@ test("only the temporary source of the SQL precompiler, and no listing", async (
   await client.request("disconnect");
 });
 
+const list_notices = () => client.messages.filter(({ body }) => /its listing is shown/.test(body?.output)).map(({ body }) => body.output);
+
+test("the job of the session, for the command that answers its message", async () => {
+  await launch();
+  assert.deepEqual(await client.request("job"), { job: "123456/ME/ORDERS" });
+  await client.request("disconnect");
+});
+
+test("the source is gone: the listing is shown, and told once", async () => {
+  client = new Client({ env: { FAKE_NO_SOURCE: "ORDERS" } });
+  await client.request("initialize", { supportsInvalidatedEvent: true });
+  await client.request("launch", { program: "TESTLIB/ORDERS" });
+  await client.event("initialized");
+  await set_function("orders");
+  await client.until_stopped("configurationDone");
+  const { source, line } = await client.top_frame();
+  assert.deepEqual([source.origin, source.sourceReference, line], ["LISTING VIEW", LISTING, 7]);
+  assert.match((await client.request("source", { source })).content, /count = 1;/);
+  assert.deepEqual(await debug_views(), ["1 SOURCE FILE", "2 LISTING VIEW *"]);
+  await client.request("setBreakpoints", { source, breakpoints: [{ line: 10 }] });
+  await client.until_stopped("continue");
+  assert.deepEqual([(await client.top_frame()).source.origin, (await client.top_frame()).line], ["LISTING VIEW", 10]);
+  assert.match(list_notices().join(), /^The source of module ORDERS can't be read, so its listing is shown\. CPF9598: .*\n$/);
+  // The text was read once only
+  assert.equal(client.commands.filter(command => command === "SOURCE\t1").length, 1);
+
+  // The user can still choose the source, and gets the error
+  const events = client.messages.filter(({ event }) => event === "invalidated").length;
+  await client.request("selectDebugView", { view: 1 });
+  const { source: chosen } = await client.top_frame();
+  assert.equal(chosen.origin, "SOURCE FILE");
+  assert.match((await client.raw("source", { source: chosen })).message, /CPF9598/);
+  assert.equal(client.messages.filter(({ event }) => event === "invalidated").length, events + 1);
+  await client.request("disconnect");
+});
+
+test("the source is gone: further down in the call stack, it is noticed when it is opened", async () => {
+  client = new Client({ env: { FAKE_TAXES: "1", FAKE_NO_SOURCE: "ORDERS", FAKE_NO_MEMBER: "1" } });
+  await client.request("initialize", { supportsInvalidatedEvent: true });
+  await client.request("launch", { program: "TESTLIB/ORDERS", servicePrograms: ["TESTLIB/TAXES"] });
+  await client.event("initialized");
+  await set_function("add");
+  await client.until_stopped("configurationDone");
+  const sources = async () => (await client.request("stackTrace", { threadId: 1 })).stackFrames.slice(0, 2).map(({ source, line }: any) => [source.origin, line]);
+  assert.deepEqual(await sources(), [["SOURCE FILE", 15], ["SOURCE FILE", 9]]);
+  // No other text than that of the first entry was read, and that one only once
+  const [top, caller] = (await client.request("stackTrace", { threadId: 1 })).stackFrames;
+  await client.request("source", { source: top.source });
+  assert.equal(client.commands.filter(command => command.startsWith("SOURCE")).length, 1);
+  assert.match((await client.raw("source", { source: caller.source })).message, /CPF9565/);
+  assert.deepEqual((await client.event("invalidated")).body, { areas: ["stacks"] });
+  assert.deepEqual(await sources(), [["SOURCE FILE", 15], ["LISTING VIEW", 10]]);
+  assert.equal(list_notices().length, 1);
+  await client.request("disconnect");
+});
+
+test("the source is gone: a local file is still used", async () => {
+  await launch({ env: { FAKE_NO_SOURCE: "ORDERS" }, files: ["/work/qrpglesrc/orders.rpgle"] });
+  await set_function("orders");
+  await client.until_stopped("configurationDone");
+  const { source, line } = await client.top_frame();
+  assert.deepEqual([source.path, line], ["/work/qrpglesrc/orders.rpgle", 4]);
+  assert.deepEqual(list_notices(), []);
+  await client.request("disconnect");
+});
+
+test("the source is gone: a step still runs a whole SQL statement", async () => {
+  assert.deepEqual(await step_in_rpg({ FAKE_EMBEDDED: "1", FAKE_NO_SOURCE: "ORDERS" }), { steps: ["STEP\tOVER", "STEP\tOVER\tLINE"], lines: [7, 8, 11], sources: 2 });
+});
+
+const gap_notices = () => client.messages.filter(({ body }) => /lines of the source/.test(body?.output)).map(({ body }) => body.output);
+
+test("a part of the source is gone: the rest is shown, with the same line numbers", async () => {
+  client = new Client({ env: { FAKE_GAP: "4-5" } });
+  await client.request("initialize", { supportsInvalidatedEvent: true });
+  await client.request("launch", { program: "TESTLIB/ORDERS" });
+  await client.event("initialized");
+  await set_function("orders");
+  await client.until_stopped("configurationDone");
+  const { source, line } = await client.top_frame();
+  assert.deepEqual([source.origin, line], ["SOURCE FILE", 6]);
+  const lines = (await client.request("source", { source })).content.split("\n");
+  assert.match(lines[3], /^\(This part of the source can't be read: .*consts/);
+  assert.equal(lines[4], "");
+  assert.match(lines[5], /count = 1;/);
+  assert.equal(gap_notices().length, 1);
+  assert.match(gap_notices()[0], /^2 lines of the source of module ORDERS can't be read: .*consts.* For positions in them, the listing is shown\.\n$/);
+  assert.deepEqual(list_notices(), []);
+  await client.request("disconnect");
+});
+
+test("a part of the source is gone: the listing is only shown for positions in it", async () => {
+  client = new Client({ env: { FAKE_GAP: "1-7" } });
+  await client.request("initialize", { supportsInvalidatedEvent: true });
+  await client.request("launch", { program: "TESTLIB/ORDERS" });
+  await client.event("initialized");
+  await set_function("orders");
+  await client.until_stopped("configurationDone");
+  const position = async () => { const { source, line } = await client.top_frame(); return [source.origin, line]; };
+  assert.deepEqual(await position(), ["LISTING VIEW", 7]);
+  const positions = [];
+  for (let i = 0; i < 3; i++) {
+    await client.until_stopped("next");
+    positions.push(await position());
+  }
+  assert.deepEqual(positions, [["LISTING VIEW", 8], ["SOURCE FILE", 9], ["SOURCE FILE", 10]]);
+  assert.equal(gap_notices().length, 1);
+  await client.request("disconnect");
+});
+
+test("a part of the source is gone: an entry further down in the call stack", async () => {
+  client = new Client({ env: { FAKE_TAXES: "1", FAKE_GAP: "8-10" } });
+  await client.request("initialize", { supportsInvalidatedEvent: true });
+  await client.request("launch", { program: "TESTLIB/ORDERS", servicePrograms: ["TESTLIB/TAXES"] });
+  await client.event("initialized");
+  await set_function("add");
+  await client.until_stopped("configurationDone");
+  const frames = async () => (await client.request("stackTrace", { threadId: 1 })).stackFrames.slice(0, 2);
+  const [, caller] = await frames();
+  assert.deepEqual([caller.source.origin, caller.line], ["SOURCE FILE", 9]);
+  assert.match((await client.request("source", { source: caller.source })).content, /This part of the source can't be read/);
+  assert.deepEqual((await client.event("invalidated")).body, { areas: ["stacks"] });
+  const [, again] = await frames();
+  assert.deepEqual([again.source.origin, again.line], ["LISTING VIEW", 10]);
+  await client.request("disconnect");
+});
+
+test("all files of the source are gone: this is an error as before", async () => {
+  client = new Client({ env: { FAKE_GAP: "1-16" } });
+  await client.request("initialize", {});
+  await client.request("launch", { program: "TESTLIB/ORDERS" });
+  await client.event("initialized");
+  await set_function("orders");
+  await client.until_stopped("configurationDone");
+  assert.equal((await client.top_frame()).source.origin, "LISTING VIEW");
+  assert.match(list_notices().join(), /CPF9598/);
+  assert.deepEqual(gap_notices(), []);
+  await client.request("disconnect");
+});
+
+test("the job waits for the answer to a message: it is told once, and again after an answer", async () => {
+  await launch({ job: "123456/ME/LOOP", env: { FAKE_MSGW: "1" } });
+  await client.request("configurationDone");
+  assert.deepEqual((await client.event("i-debugger.waits")).body, { job: "123456/ME/LOOP" });
+  const waits = () => client.messages.filter(({ event }) => event === "i-debugger.waits").length;
+  await new Promise(resolve => setTimeout(resolve, 2_500));
+  assert.equal(waits(), 1);
+  client.session.message_answered("123456/ME/OTHER");
+  client.session.message_answered("123456/me/loop");
+  for (const end = Date.now() + 8_000; waits() < 2 && Date.now() < end;)
+    await new Promise(resolve => setTimeout(resolve, 50));
+  assert.equal(waits(), 2);
+  assert.match(client.messages.find(({ body }) => /waits for the answer/.test(body?.output))!.body.output, /^Job 123456\/ME\/LOOP waits .*"Answer Message"\.\n$/);
+  await client.request("disconnect");
+});
+
 test("OPM: source, variables, watches and steps", async () => {
   await launch({ env: { FAKE_OPM: "1" } });
   await client.set_breakpoints(MEMBER, 8);
@@ -3869,11 +4177,37 @@ test("breakOnChange: the hidden breakpoint is at the call of the procedure, not 
   await client.request("attach", { program: "TESTLIB/ORDERS", job: "123456/ME/LOOP", breakOnChange: ["COUNT"] });
   await client.event("initialized");
   await client.until_stopped("configurationDone");
-  assert.equal(break_commands().length, 1);
-  assert.match(break_commands()[0], /^BREAK\t\d+\t1\b/);
+  // The second time, the host program gets a hit count that is never met: from then on, it does everything by itself
+  assert.deepEqual(break_commands().map(command => command.replace(/^BREAK\t\d+/, "")), ["\t1", "\t1\t\tLT 0\t0"]);
   // Also in the next calls, with the variables at another place
   for (let i = 0; i < 6; i++)
     assert.equal((await client.until_stopped("continue")).body.reason, "data breakpoint");
+  assert.equal(client.commands.filter(command => command === "SKIP").length, 1);
+  await client.request("disconnect");
+});
+
+test("breakOnChange: the host program sets the watch of a local variable again in every call", async () => {
+  client = new Client({ env: { FAKE_STORAGE: "1", FAKE_FAST: "1" } });
+  await client.request("initialize");
+  await client.request("attach", { program: "TESTLIB/ORDERS", job: "123456/ME/LOOP", breakOnChange: [{ variable: "EXTRA", procedure: "ADD", hitCondition: "% 100" }] });
+  await client.event("initialized");
+  const count = (command: string) => client.commands.filter(text => text.startsWith(command)).length;
+  for (const command of ["configurationDone", "continue", "continue"])
+    assert.equal((await client.until_stopped(command)).body.description, "EXTRA has changed");
+  assert.deepEqual([count("WATCH"), count("WKEEP"), count("UNWATCH"), count("SKIP")], [1, 1, 0, 1]);
+  assert.match((await stack())[0], /^ADD/);
+
+  // With a breakpoint of the user at the same statement, the program stops there, and the watch still works
+  const source = { path: MEMBER };
+  await client.request("setBreakpoints", { source, breakpoints: [{ line: 13, hitCondition: "= 3" }] });
+  assert.equal((await client.until_stopped("continue")).body.reason, "breakpoint");
+  assert.equal((await client.top_frame()).line, 13);
+  await client.request("setBreakpoints", { source, breakpoints: [] });
+  const skips = count("SKIP");
+  assert.equal((await client.until_stopped("continue")).body.description, "EXTRA has changed");
+  assert.equal(count("SKIP"), skips);
+  assert.deepEqual([count("WATCH"), count("UNWATCH")], [1, 0]);
+  assert.deepEqual(outputs(/not watched/), []);
   await client.request("disconnect");
 });
 
@@ -3955,11 +4289,14 @@ test("C: a local variable stays watched, however often its function is called", 
     breakOnChange: [{ variable: "extra", procedure: "add", hitCondition: "> 100000000" }, { variable: "missing", procedure: "add" }] });
   await client.event("initialized");
   await client.request("configurationDone");
-  await client.wait(() => client.commands.filter(command => /^SKIP/.test(command)).length > 60);
-  assert.ok(!break_commands().some(command => command.startsWith("CLEAR")));
-  assert.ok(client.commands.filter(command => /^WATCH\textra\t/i.test(command)).length > 50);
-  assert.deepEqual(outputs(/very often/), []);
+  // The other one can't be watched, and after 20 calls, that is only tried again at a stop
+  await client.wait(() => outputs(/^missing: can't be watched, and the program comes to the first statement of the function add very often/).length > 0);
+  await client.wait(() => break_commands().length === 2);
+  assert.match(break_commands()[1], /^BREAK\t\d+\t\d+\t\tLT 0\t/);
+  assert.equal(client.commands.filter(command => /^WATCH\textra\t/i.test(command)).length, 1);
   await client.until_stopped("pause");
+  const skips = client.commands.filter(command => /^SKIP/.test(command)).length;
+  assert.ok(skips >= 19 && skips <= 21, String(skips));
   await client.request("disconnect");
 });
 
@@ -4163,6 +4500,24 @@ test("OPM RPG: a watch also works in the next call of the program", async () => 
   await client.request("disconnect");
 });
 
+test("OPM RPG: no stop after the program of a watch has ended", async () => {
+  // Then something else uses the storage of the variable
+  client = new Client({ env: { FAKE_OPM: "1", FAKE_TAXES: "1", FAKE_SLEEP: "REUSED" } });
+  await client.request("initialize");
+  await client.request("attach", { program: "TESTLIB/ORDERS", job: "123456/ME/LOOP", servicePrograms: ["TESTLIB/TAXES"] });
+  await client.event("initialized");
+  await set_function("taxes");
+  await client.until_stopped("configurationDone");
+  const dataId = await watch("Globals", "COUNT");
+  await client.request("setDataBreakpoints", { breakpoints: [{ dataId }] });
+  await client.request("setFunctionBreakpoints", { breakpoints: [] });
+  for (let i = 0; i < 3; i++) {
+    assert.equal((await client.until_stopped("continue")).body.reason, "data breakpoint");
+    assert.match((await stack())[0], /^TESTLIB\/TAXES/);
+  }
+  await client.request("disconnect");
+});
+
 test("OPM RPG: a hidden breakpoint for the watches is tried again after an error", async () => {
   client = new Client({ env: { FAKE_OPM: "1", FAKE_TAXES: "1", FAKE_SLEEP: "1", FAKE_BREAK_ERROR: "2" } });
   await client.request("initialize");
@@ -4297,6 +4652,32 @@ test("C: a breakpoint with a text in its condition", async () => {
   }
 });
 
+test("C: IBM i gets the condition of a breakpoint when its types are known, and only if it compares them right", async () => {
+  // The price is -12.34. The debugger takes the address of a text for < and >
+  for (const [condition, is_met, is_given] of [["count > 0", true, true], ["count >= 9", false, true], ['name > "B"', false, false], ['name > "0" && count > 0', true, false],
+    ["price > -13", true, false], ["price > -12", false, false], ["price > -12.5", true, false], ["price > -12.3", false, false]] as const) for (const hitCondition of [undefined, "2"]) {
+    client = new Client({ env: { FAKE_C: "1", FAKE_DECIMAL: "1" } });
+    await client.request("initialize");
+    await client.request("attach", { program: "TESTLIB/ORDERS", job: "123456/ME/LOOP" });
+    await client.event("initialized");
+    const { breakpoints: [breakpoint] } = await client.request("setBreakpoints", { source: { path: MEMBER }, breakpoints: [{ line: 8, condition, hitCondition }] });
+    assert.equal(breakpoint.verified, true, breakpoint.message);
+    const stopped = () => client.messages.some(({ event }) => event === "stopped");
+    await client.request("configurationDone");
+    for (const limit = Date.now() + (is_met ? 9_000 : 300); !stopped() && Date.now() < limit;)
+      await new Promise(resolve => setTimeout(resolve, 10));
+    assert.equal(stopped(), is_met, condition);
+    const sent = client.commands.filter(command => command.startsWith("BREAK\t")).map(command => command.split("\t")[3] ?? "");
+    assert.deepEqual(sent, [condition, "", ...is_given ? [condition] : []], condition);
+    assert.equal(messages_like(/could not be checked/), 0);
+    await client.request("disconnect");
+  }
+  // A wrong name is still refused at once
+  await launch({ env: { FAKE_C: "1" } });
+  assert.match((await client.request("setBreakpoints", { source: { path: MEMBER }, breakpoints: [{ line: 8, condition: "nix > 1" }] })).breakpoints[0].message, /CPF7E12/);
+  await client.request("disconnect");
+});
+
 test("arrays inside of arrays, the current occurrence and the used elements", async () => {
   await launch({ env: { FAKE_NESTED: "1" } });
   await client.set_breakpoints(MEMBER, 8);
@@ -4339,14 +4720,15 @@ test("the host program counts the changes of a variable", async () => {
     assert.equal(await count_is(), "1");
   }
   assert.equal(skips(), before);
-  // Another one starts again, with a condition the extension counts
+  // Another one starts again
   await set("= 3");
   await client.until_stopped("continue");
   assert.equal(await count_is(), "2");
   assert.equal(skips(), before);
+  // It also counts the changes that meet a condition. COUNT is 2 now
   await set("= 2", "COUNT = 2");
   await client.until_stopped("continue");
-  assert.deepEqual([await count_is(), skips() > before], ["2", true]);
+  assert.deepEqual([await count_is(), skips()], ["2", before]);
   // It is not met any more, so only a pause stops the program
   await client.request("continue");
   assert.equal((await client.until_stopped("pause")).body.reason, "pause");
@@ -4356,6 +4738,59 @@ test("the host program counts the changes of a variable", async () => {
   await assert.rejects(client.session_request("WCOUNT", [1, "XX 3", 0]), /Wrong hit count/);
   await assert.rejects(client.session_request("WCOUNT", [99, "EQ 3", 0]), /no such watch/);
   await client.request("disconnect");
+});
+
+test("the hit count of a watch with a condition that the host program is not always sure about", async () => {
+  const { dataId } = await watch_count("COUNT = 1");
+  const set = (condition: string, hitCondition: string) => client.request("setDataBreakpoints", { breakpoints: [{ dataId, hitCondition, condition }] });
+  await client.until_stopped("continue");
+  // The host program counts if COUNT is 1, and the extension if it is 2. COUNT is 1 now
+  await set("COUNT = 1 OR COUNT <> 12345678901234567", "% 5");
+  for (const count of ["2", "1", "2"]) {
+    assert.equal((await client.until_stopped("continue")).body.reason, "data breakpoint");
+    assert.equal(await count_is(), count);
+  }
+  assert.ok(skips() > 0);
+  // With another condition, it starts again
+  await set("COUNT = 1", "2");
+  await client.until_stopped("continue");
+  assert.equal(await count_is(), "1");
+  const counts = client.commands.filter(command => command.startsWith("WCOUNT")).map(command => decodeURIComponent(command.split("\t").slice(2).join()).replace(/\t/g, " "));
+  assert.deepEqual([counts[0], counts.slice(-2)], ["MOD 5,0,1", [",0", "EQ 2,0,1"]]);
+  await client.request("disconnect");
+});
+
+test("the host program checks texts and packed numbers in C and SQL", async () => {
+  // count is 1 and 2 by turns
+  for (const [env, condition, checks, stops] of [
+    [{}, 'name == "nix"', "EQ *name :s 200 T nix", false],
+    [{}, 'count == 2 && "A" <= name', "IF count == 2 GE *name :s 200 T A AND", true],
+    [{}, 'name > "B"', "GT *name :s 200 T B", false],
+    [{ FAKE_LONG: "1" }, "name = 'abc'", "EQ *name :s 3000 T abc", false],
+    [{ FAKE_DECIMAL: "1" }, "price > 5", "GT price N 5", false],
+    // The debugger ignores the decimals: -12.34 < -12 isn't met there
+    [{ FAKE_DECIMAL: "1" }, "price < -12", "LT price N -12", true],
+    [{ FAKE_DECIMAL: "1" }, "price == -12.34", "EQ price N -12.34", true],
+    [{ FAKE_SQL: "1" }, "V_NAME = 'nix'", "GE SQLP_L2.SQLP_I2 N 0 SIZE SQLP_L2.V_NAME.LEN 20 EQ *SQLP_L2.V_NAME.DAT :s T nix AND", false],
+    [{ FAKE_SQL: "1" }, "V_NAME >= 'bolt'", "GE SQLP_L2.SQLP_I2 N 0 SIZE SQLP_L2.V_NAME.LEN 20 GE *SQLP_L2.V_NAME.DAT :s T bolt AND", true],
+    [{ FAKE_SQL: "1" }, "COUNT = 99 AND COUNT IS NOT NULL", "EQ SQLP_L2.COUNT N 99", false],
+  ] as const) for (const hitCondition of [undefined, "1"]) {
+    client = new Client({ env: { FAKE_C: "1", ...env } });
+    await client.request("initialize");
+    await client.request("attach", { program: "TESTLIB/ORDERS", job: "123456/ME/LOOP", breakOnChange: [{ variable: "FAKE_SQL" in env ? "COUNT" : "count", condition, hitCondition }] });
+    await client.event("initialized");
+    const stop = () => client.messages.some(({ event, body }) => event === "stopped" && body.reason === "data breakpoint");
+    await client.request("configurationDone");
+    for (const limit = Date.now() + (stops ? 9_000 : 400); !stop() && Date.now() < limit;)
+      await new Promise(resolve => setTimeout(resolve, 10));
+    assert.equal(stop(), stops, condition);
+    assert.deepEqual(sent_checks(), [checks]);
+    // The extension only skips the call of the program, where the watch is set
+    assert.equal(skips(), 1, condition);
+    const counts = client.commands.filter(command => command.startsWith("WCOUNT")).length;
+    assert.equal(counts, hitCondition && !condition.includes("NULL") ? 1 : 0, condition);
+    await client.request("disconnect");
+  }
 });
 
 test("the hits of a watch from the configuration go on in the next call", async () => {
@@ -4370,7 +4805,7 @@ test("the hits of a watch from the configuration go on in the next call", async 
   for (let i = 0; i < 6 && !reasons.includes("data breakpoint"); i++)
     reasons.push((await client.until_stopped("continue")).body.reason);
   assert.deepEqual(reasons, ["breakpoint", "breakpoint", "data breakpoint"]);
-  assert.deepEqual(client.commands.filter(command => command.startsWith("WCOUNT")).map(command => command.split("\t").slice(1).join(" ")), ["1 EQ 3 0", "2 EQ 3 1", "3 EQ 3 2"]);
+  assert.deepEqual(client.commands.filter(command => command.startsWith("WCOUNT")).map(command => command.split("\t").slice(1).join(" ")), ["1 EQ 3 0"]);
   await client.request("disconnect");
 });
 
@@ -4562,6 +4997,24 @@ test("the main procedure is not known: not the procedures of a service program",
   assert.equal(client.commands.filter(text => /^BREAK\t/.test(text)).length, 2);
   assert.match((await client.top_frame()).name, /^PROCESS|ORDERS/);
   await client.request("disconnect");
+});
+
+test("RPG with MAIN(...): the source has the name of the main procedure", async () => {
+  // The other procedure has the name of the module
+  for (const control of ["ctl-opt dftactgrp(*no) Main( process );", "     H DEBUG MAIN(PROCESS)", "ctl-opt copyright('a; // main(orders)') main(process);", "  10 ctl-opt main(process); // main(orders)"]) {
+    await start({}, { FAKE_MAIN: "PROCESS", FAKE_CONTROL: control });
+    assert.equal((await client.until_stopped("configurationDone")).body.reason, "entry");
+    assert.match((await client.top_frame()).name, /^PROCESS /, control);
+    assert.deepEqual(entry_commands().map(text => text.split("\t")[1] ?? ""), [""]);
+    await client.request("disconnect");
+  }
+  // No name that is a procedure: as without MAIN(...)
+  for (const control of ["// ctl-opt main(process);", "ctl-opt text('a'); // main(process)", "     H* MAIN(PROCESS)", "ctl-opt main(other);", "dcl-s domain char(1);", "main(process);"]) {
+    await start({}, { FAKE_MAIN: "PROCESS", FAKE_CONTROL: control });
+    assert.equal((await client.until_stopped("configurationDone")).body.reason, "entry");
+    assert.doesNotMatch((await client.top_frame()).name, /^PROCESS /, control);
+    await client.request("disconnect");
+  }
 });
 
 test("no breakpoint is possible at the first statement: the program runs, with a message", async () => {

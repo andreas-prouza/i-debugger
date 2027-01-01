@@ -1,4 +1,5 @@
 import { object_name, qualified_name } from "./names";
+import { Profile } from "./profiles";
 
 /** An entry of the view Service Entry Points: the first job that calls the program is debugged */
 export interface ServiceEntryPoint {
@@ -11,14 +12,29 @@ export interface ServiceEntryPoint {
   procedure?: string;
   user: string;
   condition?: string;
+  /** Name of a debug profile for the other settings, see entry_settings */
+  profile?: string;
 }
 
 /** Internal field of a debug configuration: the ID of the entry that has caught a job */
 export const SERVICE_ENTRY = "__serviceEntry";
 
+/** What an entry takes from a debug profile. The entry itself has the program, the user and the condition */
+const ENTRY_SETTINGS = ["additionalPrograms", "servicePrograms", "updateProductionFiles", "debugView", "ccsid"];
+
+export function entry_settings({ configuration, watch, breakOnChange }: Profile): Record<string, unknown> {
+  const settings = { ...Object.fromEntries(Object.entries(configuration).filter(([name]) => ENTRY_SETTINGS.includes(name))),
+    ...watch.length > 0 && { watch }, ...breakOnChange && { breakOnChange } };
+  const variable = /\$\{[^}]*\}/.exec(JSON.stringify(settings))?.[0];
+  if (variable)
+    throw new Error(`The debug profile has ${variable}. VS Code only knows its value at the start of a debug session, not for a service entry point`);
+  return settings;
+}
+
 /** The debug configuration that waits for the call */
-export function entry_configuration(type: string, { program, is_service_program, procedure, user, condition }: Omit<ServiceEntryPoint, "id">) {
+export function entry_configuration(type: string, { program, is_service_program, procedure, user, condition }: Omit<ServiceEntryPoint, "id">, profile?: Profile) {
   return {
+    ...profile && entry_settings(profile),
     type, request: "attach", name: `Wait for a call of ${procedure ? `${procedure} in ` : ""}${program}`,
     ...!is_service_program && { program },
     serviceEntryPoint: { user, ...is_service_program && { serviceProgram: program }, ...procedure && { procedure }, ...condition && { condition } },

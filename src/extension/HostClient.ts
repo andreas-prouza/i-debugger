@@ -31,6 +31,7 @@ interface Pending {
 }
 
 const DEFAULT_TIMEOUT = 60_000;
+const QUIT_TIMEOUT = 5_000;
 /** The job has stopped, maybe in the middle of a command. The answer of that one only comes when the job goes on. */
 const STOP_EVENTS = ["STOP", "SEP"];
 const RUN_COMMANDS = ["GO", "STEP", "SKIP"];
@@ -98,6 +99,13 @@ export class HostClient {
 
   close(): void {
     this.channel.close();
+  }
+
+  /** Let it end by itself, so that IBM i forgets the debug session. Closes the channel if that takes too long */
+  async quit(end_job: boolean): Promise<void> {
+    const limit = new Promise<void>(resolve => setTimeout(resolve, QUIT_TIMEOUT).unref());
+    await Promise.race([this.request("QUIT", [end_job ? "1" : "0"]).then(() => this.closed).catch(() => undefined), limit]);
+    this.close();
   }
 
   private closed_error(): Error {

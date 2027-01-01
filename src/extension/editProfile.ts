@@ -22,11 +22,14 @@ function check(parse: (text: string) => unknown): (text: string) => string | und
 const name_problem = (value: string, current?: string) => !value.trim() ? "Enter a name"
   : value.trim() !== current && stored_names().includes(value.trim()) ? "There already is a profile with this name" : undefined;
 
+/** Called before a profile gets its new name */
+export type Renamed = (name: string, new_name: string) => Promise<void>;
+
 /**
  * A profile that no session was saved for. The list for its other settings opens at once. It has no breakpoints: those
  * that are set at the moment can belong to other programs.
  */
-export async function create_profile(context: vscode.ExtensionContext, configuration: Record<string, unknown>, program: string): Promise<void> {
+export async function create_profile(context: vscode.ExtensionContext, configuration: Record<string, unknown>, program: string, renamed: Renamed): Promise<void> {
   const name = (await vscode.window.showInputBox({
     title: "Create Debug Profile",
     prompt: "Name of the profile",
@@ -37,11 +40,11 @@ export async function create_profile(context: vscode.ExtensionContext, configura
   if (!name)
     return;
   await store_profile(name, { configuration: saved_configuration(configuration), breakpoints: [], watch: [] });
-  await edit_profile(context, name);
+  await edit_profile(context, renamed, name);
 }
 
 /** The list stays open until the user closes it. Every change is saved at once */
-export async function edit_profile(context: vscode.ExtensionContext, selected?: string): Promise<void> {
+export async function edit_profile(context: vscode.ExtensionContext, renamed: Renamed, selected?: string): Promise<void> {
   let name = selected ?? await pick_profile("Edit Debug Profile");
   while (name !== undefined) {
     const current = name;
@@ -49,7 +52,7 @@ export async function edit_profile(context: vscode.ExtensionContext, selected?: 
     if (!profile)
       return;
     const items: SettingItem[] = [
-      { label: "Name", description: current, run: () => rename(context, current) },
+      { label: "Name", description: current, run: () => rename(context, current, renamed) },
       ...profile_settings(profile).map(setting => ({
         label: setting.label,
         description: setting.text || `(${setting.fallback})`,
@@ -88,7 +91,7 @@ async function change(name: string, { path, label, prompt, text, fallback, propo
   return name;
 }
 
-async function rename(context: vscode.ExtensionContext, name: string): Promise<string> {
+async function rename(context: vscode.ExtensionContext, name: string, renamed: Renamed): Promise<string> {
   const typed = (await vscode.window.showInputBox({
     title: "Name",
     prompt: "Name of the profile. If launch.json uses the profile, change the name there, too",
@@ -99,6 +102,7 @@ async function rename(context: vscode.ExtensionContext, name: string): Promise<s
   const stored = stored_profile(name);
   if (!typed || typed === name || !stored)
     return name;
+  await renamed(name, typed);
   await replace_profile(name, typed, stored.profile);
   if (context.workspaceState.get(LAST_PROFILE) === name)
     await context.workspaceState.update(LAST_PROFILE, typed);

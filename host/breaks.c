@@ -586,12 +586,21 @@ static watch_t *find_watch(int number)
   return NULL;
 }
 
+static watch_t *find_free_watch(void)
+{
+  int i;
+  for (i = 0; i < MAX_WATCHES; i++)
+    if (g_watches[i].number == 0 && !g_watches[i].is_kept)
+      return &g_watches[i];
+  return NULL;
+}
+
 /* The same with the number that the client knows */
 static watch_t *find_client_watch(int client)
 {
   int i;
   for (i = 0; i < MAX_WATCHES; i++)
-    if (g_watches[i].number != 0 && g_watches[i].client == client)
+    if ((g_watches[i].number != 0 || g_watches[i].is_kept) && g_watches[i].client == client)
       return &g_watches[i];
   return NULL;
 }
@@ -613,7 +622,7 @@ static int watch_number(const char *result, int size, int *watched)
   return number;
 }
 
-/* Returns 0 if it worked. The entry is free in any case: IBM i removes some watches by itself. */
+/* Returns 0 if it worked. The entry is free in any case, if it isn't kept: IBM i removes some watches by itself. */
 static int clear_watch(watch_t *watch, error_code_t *ec)
 {
   char  command[40];
@@ -652,6 +661,24 @@ static int is_watch_valid(const watch_t *watch)
 }
 
 /*
+ * After an OPM program has ended with LR or STOP RUN, IBM i uses the storage of its variables for something else, but the
+ * watch stays for the next call. No other program can change such a variable before that.
+ */
+static int is_program_gone(const watch_t *watch)
+{
+  const view_t *view = &g_views[watch->view];
+  int           i;
+  error_code_t  ec;
+
+  if (watch->is_local || view->module[0] != '\0' || read_stack(&g_stop_thread, &ec) != 0)
+    return 0;
+  for (i = 0; i < g_frame_count; i++)
+    if (strcmp(g_frames[i].pgm, view->pgm) == 0 && strcmp(g_frames[i].lib, view->lib) == 0)
+      return 0;
+  return g_frame_count > 0 && g_frame_count < MAX_FRAMES;      /* otherwise, there can be more */
+}
+
+/*
  * Is the stop position in a new call of the procedure of a watch, which has got the same storage? Not
  * if the procedure has called itself: then the call with the watched variable is still in the stack.
  */
@@ -668,4 +695,23 @@ static int is_new_call(const watch_t *watch)
       return 0;
   }
   return g_frame_count > 0;
+}
+
+/*
+ * IBM i uses the storage of a procedure again when it has ended. Then the watch of a variable there overlaps with a new
+ * one. The kept ones come back with the next call of their procedure. Returns the number of watches that are cleared.
+ */
+static int clear_ended_watches(void)
+{
+  int          i;
+  int          count = 0;
+  error_code_t ec;
+
+  for (i = 0; i < MAX_WATCHES; i++) {
+    if (!g_watches[i].is_kept || g_watches[i].number == 0 || is_watch_valid(&g_watches[i]))
+      continue;
+    clear_watch(&g_watches[i], &ec);
+    count++;
+  }
+  return count;
 }

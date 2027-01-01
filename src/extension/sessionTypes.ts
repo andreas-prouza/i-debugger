@@ -44,4 +44,6 @@ export interface SessionContext {
   entry_procedure(frame: Frame): Promise<EntryProcedure | undefined>;
   /** Structures of the blocks of an SQL source around a position, the inner one first */
   sql_blocks(view: number, line: number): Promise<string[]>;
+  /** The CCSIDs of the texts of an SQL routine that have an own one, by their path */
+  sql_ccsids(view: number): Promise<Map<string, number>>;
 }

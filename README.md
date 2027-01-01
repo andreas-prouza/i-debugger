@@ -34,7 +34,7 @@ The i-debugger icon in the activity bar opens a view with your [debug profiles](
 
 **A program without a local source**, for example one that somebody else has built: start it in the same way, you only need its name. If no breakpoint is set in it, the program stops at its first statement, and the source from IBM i is shown. Set your breakpoints there and choose *Continue*. The program needs debug data, for example from `DBGVIEW(*SOURCE)`, and IBM i must still have the source, unless the program has a listing view.
 
-**A job that waits for the answer to a message (`MSGW`):** run *i-debugger: Attach to Job* and choose the job. Those that wait are at the top of the list, with the text of their message. i-debugger takes the program from the call stack of the job and stops it at once: you see the line, the callers and the variables. Set breakpoints, choose *Continue*, and answer the message on IBM i as usual. If there are several programs in the call stack, choose one; the others are debugged, too, if you have the authority. For jobs of other users, IBM i needs the special authority `*JOBCTL` to show the call stack. Without it, enter the program; the job is stopped at once, too.
+**A job that waits for the answer to a message (`MSGW`):** run *i-debugger: Attach to Job* and choose the job. Those that wait are at the top of the list, with the text of their message. i-debugger takes the program from the call stack of the job and stops it at once: you see the line, the callers and the variables. Set breakpoints, answer the message with *i-debugger: Answer Message*, and choose *Continue*. The command shows the possible answers with their meaning. It also works later in the session, and for every other debugged job, but not for a message that is shown on a 5250 screen: answer that one there. If there are several programs in the call stack, choose one; the others are debugged, too, if you have the authority. For jobs of other users, IBM i needs the special authority `*JOBCTL` to show the call stack. Without it, enter the program; the job is stopped at once, too. If the job starts to wait later, during the session, i-debugger tells you after about two seconds, with a button for *Answer Message*. Without that, the program only seems to run.
 
 **5250 session:** run *i-debugger: Attach to Job* and choose the session from the list. You can filter the list by device, user or program. Then choose a program of its call stack, or enter another one, and call the program in the session. Without a breakpoint, it stops at its first statement. The list shows the 5250 sessions and batch jobs of all users, without the jobs of IBM i itself. For any other job, choose *Enter the job name...*; `DSPJOB` shows the name.
 
@@ -90,7 +90,7 @@ Or use `launch.json`:
 - If the texts have wrong characters because the data has another CCSID than the job, set it in `launch.json` or in a debug profile, for example `"ccsid": 1141`. Then it is also used for new values and conditions. *i-debugger: Change CCSID* changes it during a session. If IBM i refuses it, the *Debug Console* tells you, and the one of the job is used.
 - Click an entry of the *Call Stack* to see the variables of that caller. Grey entries have no debug data.
 - *Step Out* runs until the caller continues. If no caller has debug data, it shows an error: use *Continue*.
-- The program can only change files in production libraries if *Update production files* is on in the connection settings of Code for IBM i (tab *Debugger*). It is off by default, and each system has its own setting. Code for IBM i only shows it there if the IBM i Debug Service is installed. Otherwise, add `"debugUpdateProductionFiles": true` to the connection in `code-for-ibmi.connectionSettings` in `settings.json`. `"updateProductionFiles": true` or `false` in `launch.json`, or *Edit Debug Profile* for a profile, comes before it. If `launch.json` names a `profile`, only the breakpoints of that profile are used, so the value must be in `launch.json`. If the setting of the connection allows it, the *Debug Console* tells you at the start.
+- The program can only change files in production libraries if *Update production files* is on in the connection settings of Code for IBM i (tab *Debugger*). It is off by default, and each system has its own setting. Code for IBM i only shows it there if the IBM i Debug Service is installed. Otherwise, add `"debugUpdateProductionFiles": true` to the connection in `code-for-ibmi.connectionSettings` in `settings.json`. `"updateProductionFiles": true` or `false` in `launch.json`, or *Edit Debug Profile* for a profile, comes before it. If `launch.json` names a `profile`, its value counts if there is none in `launch.json`. If the setting of the connection allows it, the *Debug Console* tells you at the start.
 - A batch job is submitted to the job queue `QSYS/QUSRNOMAX`. For another one, change the setting `i-debugger.jobQueue`, or add `"jobQueue": "MYLIB/MYJOBQ"` to `launch.json`.
 - Stopping a batch session ends the job. Stopping an attached session leaves the job running.
 
@@ -112,7 +112,7 @@ If a breakpoint isn't in any of these, i-debugger also looks in the programs tha
 
 Add programs that aren't found to `additionalPrograms`, and service programs to `servicePrograms`. Without that, their breakpoints stay inactive until the debugger stops there for the first time, for example after *Step Into*. Then i-debugger sets them. If the main program has a source with the same name, they are set there until then.
 
-At a breakpoint with a log point, or with a condition that IBM i can't check (for example a text in SQL or C, or `AND` in an OPM program), the program stops for a moment each time, and i-debugger lets it go on. That makes a loop with many thousand passes slow. A hit count is much faster, because it is checked on IBM i.
+At a breakpoint with a log point, or with a condition that IBM i can't check (for example a text in SQL or C, a `DECIMAL` in SQL, or `AND` in an OPM program), the program stops for a moment each time, and i-debugger lets it go on. That makes a loop with many thousand passes slow. A hit count is much faster, because it is checked on IBM i.
 
 ### Debug views
 
@@ -132,7 +132,7 @@ To see another one, run *i-debugger: Switch Debug View* while the program is sto
 - The program stops after the statement that changed the variable, also if another program or an API changed it.
 - IBM i watches up to 128 bytes. Of a longer variable, only the first 128 bytes are watched; the *Debug Console* tells you.
 - A local variable is watched until its procedure ends. After that, i-debugger removes the watch and tells you.
-- A watch can have a condition, for example `TOTAL > 500`: right-click it in the *Breakpoints* view and choose *Edit Condition...*. It has the same form as the `condition` of [service entry points](#service-entry-points), also in C and C++. The program waits for a moment at every change while i-debugger checks it. A hit count without a condition is much faster, because it is checked on IBM i.
+- A watch can have a condition, for example `TOTAL > 500`: right-click it in the *Breakpoints* view and choose *Edit Condition...*. It has the same form as the `condition` of [service entry points](#service-entry-points), also in C and C++. Most conditions are checked on IBM i, and that is fast. With some, the program waits for a moment at every change, see the [FAQ](docs/FAQ.md#why-is-my-program-so-slow-with-a-watch).
 - Don't debug the same program twice at the same time if one of the sessions has a watch. When another debug session with this program starts or ends, IBM i can end the debugging of the job with the watch: the job runs on and doesn't stop any more. i-debugger tells you if the job runs for at least 5 seconds after that. Attach to it to debug it again. Sessions that only have breakpoints are safe, and so are other jobs that run the program without a debugger.
 - A watch is gone when the session ends. To have it from the start, add it to `launch.json`, or save a [debug profile](#debug-profiles):
 
@@ -140,7 +140,7 @@ To see another one, run *i-debugger: Switch Debug View* while the program is sto
   "breakOnChange": ["TOTAL", { "variable": "EXTRA", "procedure": "ADD", "condition": "EXTRA > 5" }]
   ```
 
-  Such a watch is set whenever its procedure is called. Without `procedure`, it is a global variable or one of the main procedure. `"hitCondition": "% 10"` only stops at every tenth change.
+  Such a watch is set whenever its procedure is called, on IBM i itself, so that is also fast for a local variable of a procedure that is called often. Without `procedure`, it is a global variable or one of the main procedure. `"hitCondition": "% 10"` only stops at every tenth change.
 
 ![The program has stopped because TOTAL has changed, and its new value is more than 500](images/screenshots/watch.png)
 
@@ -198,9 +198,9 @@ A service entry point waits until a job calls a program, and debugs that job. Th
 
 - The checkbox switches an entry on and off. While it is on, it waits without a debug session. When a job calls the program, the session starts by itself, and the job stops at the first statement.
 - One job is debugged at a time. When you end the session with *Disconnect*, the job runs on, and the entry waits for the next call. Switch it off if you don't want that. You can do that during the session, too.
-- The pencil changes the user profile, the procedure and the condition.
+- The pencil changes the user profile, the procedure and the condition. For more settings, make a [debug profile](#debug-profiles) and choose it under *Other settings*. The entry then uses its additional programs and service programs, the watched variables, *Break on Value Change*, the debug view, the CCSID and the setting for production files. It doesn't set the breakpoints of the profile: a job can call the program while you debug something else. If you change the profile, the entry waits again with the new settings.
 - If you compile the program again, the entry is set again. This can take 15 seconds.
-- At most 5 entries can be on at the same time, because each one needs its own channel of the SSH connection.
+- Up to 50 entries can be on at the same time, but only 5 for the same program, for example for other user profiles: each of these needs its own channel of the SSH connection. So does every debug session, so about 5 caught jobs can be debugged at once.
 - The entries belong to the workspace. After a start of VS Code, they are all off. If an entry fails, for example because the connection was lost, it is switched off, and its tooltip tells the reason.
 
 **In a debug configuration**, for one call, with all the other settings of `launch.json`. *i-debugger: Wait for a Program Call (Service Entry Point)* starts one without `launch.json`.
@@ -232,6 +232,7 @@ A profile saves how a session is started (program, command, service programs, ..
 - VS Code doesn't let extensions fill the *Watch* view. The variables of a profile are shown in the *Variables* view under *Watched*.
 - A variable in *Watch* is saved after the program has stopped at least once.
 - If you were attached to a job, the profile asks for the job when it starts.
+- `"profile": "name"` in `launch.json` sets the breakpoints of the profile and uses its settings for everything that is missing there. With another program in `launch.json`, the command of the profile isn't used. The name can't be a variable of VS Code.
 - The profiles are in the setting `i-debugger.profiles` of the workspace. You can also edit them there and share them. If your user settings have a profile with the same name, the one of the workspace is used.
 
 ### History

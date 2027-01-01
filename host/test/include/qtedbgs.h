@@ -11,6 +11,7 @@ void QteMapViewPosition(void *, int *, int *, int *, int *, int *, void *);
 void QteAddBreakpoint(int *, int *, int *, int *, void *);
 void QteRemoveBreakpoint(int *, int *, int *, int *, void *);
 void QteRemoveAllBreakpoints(int *, char *, void *);
+void QteRemoveDebugView(int *, void *);
 void QteStep(int *, int *, char *, void *);
 void QteSubmitDebugCommand(void *, int *, int *, char *, int *, char *, void *);
 

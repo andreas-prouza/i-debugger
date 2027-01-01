@@ -67,10 +67,13 @@ static int is_opm(void) { return getenv("FAKE_OPM") != NULL; }
 static int is_opm_cl(void) { return is_opm() && !strcmp(getenv("FAKE_OPM"), "CL"); }
 /* FAKE_CALLS: the numbers of statements that only call something, for example 14 for the statements 1 and 4 */
 static int is_call(int s) { return getenv("FAKE_CALLS") && strchr(getenv("FAKE_CALLS"), '0' + s); }
-/* FAKE_SLEEP: after TAXES has ended, its watch notices nothing until the debugger stops there, as in OPM RPG */
+/*
+ * FAKE_SLEEP: after TAXES has ended, its watch notices nothing until the debugger stops there, as in OPM RPG. REUSED: but
+ * before that, something else uses the storage of its variable.
+ */
 static int is_asleep;
 /* FAKE_EMBEDDED: SQL in RPG. Line 7 is an SQL statement, with FAKE_SAME_LINE it has two statements */
-#define SOURCE_LINE(i) (getenv("FAKE_EMBEDDED") && (i) == 6 ? "Exec SQL set :name = 'A';" : is_opm_cl() ? OPM_CL_SOURCE[i] : is_opm() ? OPM_SOURCE[i] : getenv("FAKE_SQL_SOURCE") ? SQL_SOURCE[i] : getenv("FAKE_C") ? C_SOURCE[i] : SOURCE[i])
+#define SOURCE_LINE(i) (getenv("FAKE_CONTROL") && (i) == 0 ? getenv("FAKE_CONTROL") : getenv("FAKE_EMBEDDED") && (i) == 6 ? "Exec SQL set :name = 'A';" : is_opm_cl() ? OPM_CL_SOURCE[i] : is_opm() ? OPM_SOURCE[i] : getenv("FAKE_SQL_SOURCE") ? SQL_SOURCE[i] : getenv("FAKE_C") ? C_SOURCE[i] : SOURCE[i])
 #define LINES 16
 #define PART_LINES 12
 #define STATEMENTS 8
@@ -108,7 +111,13 @@ static char bp_condition[STATEMENTS + 1][200];
 static int  bp[STATEMENTS + 1], step_pending, step_depth, stop_requested, late_pause;
 static int  pc[RECURSION + 1] = { 0, 1 }, depth = 1;      /* statement per call level */
 #define statement (pc[depth])
-static int  sep_statement, sep_handler, sep_calls, sep_ticks, caught; static char sep_user[11];
+static int  sep_handler, caught;
+/* Service entry points, one for each program. The programs PGM1, PGM2, ... are like ORDERS, but their view IDs are higher */
+#define MAX_SEPS 20
+static struct { char pgm[20], type[10], user[11]; int ids, line, calls, ticks; } seps[MAX_SEPS];
+static int  sep_count;
+#define IDS(id) ((id) / 10000 * 10000 + ((id) % 10000 > 200 ? 1 : 0))      /* the same for all views of a program */
+#define PLAIN(id) int plain_##id = *id % 10000; id = &plain_##id;
 static int  count_value; static char name_value[21] = "M\xC3\xBCller 100%";
 static int  in_handler;
 /* Watches: 1 = COUNT, 2 = NAME, 3 = EXTRA. The storage of EXTRA is used again after ADD has ended. */
@@ -134,14 +143,20 @@ static int  add_calls, watched_call;
 static int  stopped_thread = 1, current_thread = 1, thread2_pc = 7, thread2_runs, thread2_steps, qual_line;
 static int  is_paused;                     /* the last stop was a pause */
 static int  passes;
-/* FAKE_MAIN: another name for the main procedure */
+/*
+ * FAKE_MAIN: another name for the main procedure. FAKE_CONTROL: the module has MAIN(...), and this is the first line of its
+ * source. Then it has the procedure _QRNI_GLOBAL, and the other procedure has the name of the module.
+ */
+#define CONTROL_ROWS (getenv("FAKE_CONTROL") ? 1 : 0)
 /* FAKE_SQL, together with FAKE_C: the C program of an SQL procedure. Its declarations are at the end of the listing. */
 static const char *SQL_LISTING[] = {
   "       typedef struct {", "       long COUNT;", "       short SQLP_I1;", "       struct { short int LEN; char DAT[20]; }", "       V_NAME;", "       short SQLP_I2;",
   "       /***$$$", "       EXEC SQL BEGIN DECLARE SECTION }", "       $$$***/", "       decimal(9,2) DUP;", "       short SQLP_I3;", "         } SQLP_L2_T;",
   "       typedef struct {", "       long DUP;", "       short SQLP_I4;", "       short AT_END;", "         } INNER1_T;",
-  "       SQLP_L2_T SQLP_L2;", "       SQLP_L2_T * SQLP_L2_x;", "       INNER1_T INNER1;", "       INNER1_T * INNER1_x;" };
-#define SQL_LINES (getenv("FAKE_SQL") ? (int) (sizeof(SQL_LISTING) / sizeof(SQL_LISTING[0])) : 0)
+  "       SQLP_L2_T SQLP_L2;", "       SQLP_L2_T * SQLP_L2_x;", "       INNER1_T INNER1;", "       INNER1_T * INNER1_x;",
+  "       /***$$$", "       EXEC SQL DECLARE :SQLP_L2.V_NAME VARIABLE CCSID 1208", "       $$$***/" };
+/* FAKE_SQL_CCSID: V_NAME has this text in UTF-8 and the CCSID 1208 */
+#define SQL_LINES (getenv("FAKE_SQL") ? (int) (sizeof(SQL_LISTING) / sizeof(SQL_LISTING[0])) - (getenv("FAKE_SQL_CCSID") ? 0 : 3) : 0)
 static const char *main_name(void) { return getenv("FAKE_OVERLOAD") ? "Order::add(char)" : getenv("FAKE_MAIN") ? getenv("FAKE_MAIN") : "ORDERS"; }
 /* FAKE_OVERLOAD, with FAKE_CPP: the main procedure and ADD have the same name, but other parameters */
 static const char *main_stack_name(void) { return getenv("FAKE_OVERLOAD") ? "add__5OrderFc" : main_name(); }
@@ -159,7 +174,7 @@ static int entry_statement(void) { return !getenv("FAKE_ENTRY") ? 0 : !strcmp(ge
 static int calls_both(void) { return getenv("FAKE_TAXES") && !strcmp(getenv("FAKE_TAXES"), "BOTH"); }
 static int in_taxes(int s) { return getenv("FAKE_TAXES") && s > MAIN_STATEMENTS && (!calls_both() || add_calls % 2); }
 static int lists_taxes;                    /* it is in the debug configuration */
-static int is_program(const char *pgm) { return !memcmp(pgm, "ORDERS    TESTLIB   ", 20) || (getenv("FAKE_TAXES") && !memcmp(pgm, "TAXES     TESTLIB   ", 20)); }
+static int is_program(const char *pgm) { return !memcmp(pgm, "ORDERS    TESTLIB   ", 20) || (!memcmp(pgm, "PGM", 3) && !memcmp(pgm + 10, "TESTLIB   ", 10)) || (getenv("FAKE_TAXES") && !memcmp(pgm, "TAXES     TESTLIB   ", 20)); }
 /* Can the job come to this statement in the program of the view? */
 static int is_reached(int id, int s) { return !getenv("FAKE_TAXES") || (calls_both() && s > MAIN_STATEMENTS) || in_taxes(s) == (id > 200); }
 #define OWN_ID(id) ((id) > 200 ? (id) - 100 : (id))
@@ -168,8 +183,8 @@ static int start_breakpoint, is_starting;
 static int is_start_statement(int id, int s) { return is_opm() && id > 200 && s == 1; }
 
 /* FAKE_CPP: the procedure ADD is a function of a class in C++. The call stack has another name for it. */
-static const char *add_name(void) { return getenv("FAKE_CPP") ? "Order::add(int)" : "ADD"; }
-static const char *add_stack_name(void) { return getenv("FAKE_CPP") ? "add__5OrderFi" : "ADD"; }
+static const char *add_name(void) { return getenv("FAKE_CONTROL") ? "ORDERS" : getenv("FAKE_CPP") ? "Order::add(int)" : "ADD"; }
+static const char *add_stack_name(void) { return getenv("FAKE_CONTROL") ? "ORDERS" : getenv("FAKE_CPP") ? "add__5OrderFi" : "ADD"; }
 
 static void fail(void *e, const char *id) { ec_t *ec = e; ec->available = 16; memcpy(ec->msgid, id, 7); }
 static void put_int_at(void *b, int off, int v) { memcpy((char *) b + off, &v, 4); }
@@ -244,6 +259,9 @@ static int one_condition(void) {
   /* A null pointer is 0, and a character is a number */
   if (is_c && (is_word("nothing == 0") || is_word("letter == 193"))) return 1;
   if (is_c && is_word("nothing != 0")) return 0;
+  /* As on a real system: for < and >, the address of a text is compared, and a decimal without its decimals. See evaluate_decimal */
+  if (is_c && is_word("name > ")) { condition_text += strcspn(condition_text, "&|"); return 1; }
+  if (is_c && getenv("FAKE_DECIMAL") && sscanf(condition_text, " price > %d%n", &number, &n) == 1) { condition_text += n; return -12 > number; }
   if (is_c && is_word("p->")) ;
   if (sscanf(condition_text, " %19[A-Z_a-z0-9.] %2[=<>!] %d%n", name, op, &number, &n) != 3) { condition_valid = 0; return 0; }
   condition_text += n;
@@ -266,15 +284,15 @@ static int condition_met(const char *text, int *is_valid) {
   return *is_valid && result;
 }
 
-/* Two jobs come to the service entry point, the second one half a second later */
-static void call_service_entry(void) {
+/* Two jobs come to each service entry point, the second one half a second later */
+static void call_service_entry(int i) {
   char pgm[20], type[10], module[10], stop[20], job[31]; char *argv[6];
-  pad(pgm, "ORDERS", 10); pad(pgm + 10, "TESTLIB", 10); pad(type, "*PGM", 10); pad(module, is_opm() ? "" : "ORDERS", 10);
-  memset(stop, 0, 20); put_int_at(stop, 8, 16); put_int_at(stop, 12, 1); put_int_at(stop, 16, sep_statement);
-  pad(job, sep_user, 10); pad(job + 10, ++sep_calls == 1 ? "CALL1" : "CALL2", 10); pad(job + 20, "123456", 10);
+  memcpy(pgm, seps[i].pgm, 20); memcpy(type, seps[i].type, 10); pad(module, is_opm() ? "" : seps[i].ids % 10 ? "TAXES" : "ORDERS", 10);
+  memset(stop, 0, 20); put_int_at(stop, 8, 16); put_int_at(stop, 12, 1); put_int_at(stop, 16, seps[i].line);
+  pad(job, seps[i].user, 10); pad(job + 10, ++seps[i].calls == 1 ? "CALL1" : "CALL2", 10); pad(job + 20, "123456", 10);
   argv[0] = "IDBG"; argv[1] = pgm; argv[2] = type; argv[3] = module; argv[4] = stop; argv[5] = job;
   in_handler = 1; idbg_main(6, argv); in_handler = 0;
-  fprintf(stderr, "CL: job %d runs on\n", sep_calls);
+  fprintf(stderr, "CL: job %d runs on\n", seps[i].calls);
 }
 
 /*
@@ -301,7 +319,9 @@ void *fake_malloc(size_t size) { void *memory = malloc(size); stop_in("malloc");
 static void tick(void) {
   int valid = 1, before_count = count_value; char before_name[21];
   strcpy(before_name, name_value);
-  if (sep_handler && sep_statement && !getenv("FAKE_NO_CALLS") && !in_handler && sep_calls < 2 && sep_ticks++ % 150 == 0) { call_service_entry(); return; }
+  if (sep_handler && !getenv("FAKE_NO_CALLS") && !in_handler) {
+    int i; for (i = 0; i < sep_count; i++) if (seps[i].line && seps[i].calls < 2 && seps[i].ticks++ % 150 == 0) { call_service_entry(i); return; }
+  }
   if (!serviced || ended || in_handler || is_job_waiting()) return;
   if (released && !active) {
     active = 1;
@@ -336,7 +356,8 @@ static void tick(void) {
     case 1: if (!getenv("FAKE_LAST")) count_value = 1; if (HAS_PARTS(1) && !strcmp(getenv("FAKE_PARTS"), "SHORT") && passes++ % 2) statement = 2; break;
     case 2: strcpy(name_value, "A"); break;
     case 3: pc[++depth] = 7; add_calls++; is_starting = is_opm() && in_taxes(7); if (getenv("FAKE_INIT_ONLY") && watched[3]) watch_hit = 3; return;
-    case 4: if (watched[3] && !is_deaf && !getenv("FAKE_INIT_ONLY") && !getenv("FAKE_STORAGE")) watch_hit = 3; if (strcmp(name_value, "BOOM") == 0 && source_debug) { call_stop(0); strcpy(name_value, "A"); } break;
+    case 4: if (watched[1] && is_asleep && !strcmp(getenv("FAKE_SLEEP"), "REUSED")) watch_hit = 1;
+      if (watched[3] && !is_deaf && !getenv("FAKE_INIT_ONLY") && !getenv("FAKE_STORAGE")) watch_hit = 3; if (strcmp(name_value, "BOOM") == 0 && source_debug) { call_stop(0); strcpy(name_value, "A"); } break;
     case 7:
       if (getenv("FAKE_LAST")) {
         static int calls, last;
@@ -359,6 +380,8 @@ int fake_select(int n, fd_set *r, fd_set *w, fd_set *e, struct timeval *t) {
   /* Worst case of a real system: a handler runs after select() has reported input, and reads it */
   int late = getenv("FAKE_LATE_HANDLER") != NULL;
   if (!late) { int i, count = getenv("FAKE_FAST") || (getenv("FAKE_LAST") && !strcmp(getenv("FAKE_LAST"), "MANY")) ? 200 : 1; for (i = 0; i < count; i++) tick(); }
+  /* Tells the test that the program waits for input again after a stop */
+  if (late && !in_handler) { static int known; if (known != stops) { known = stops; if (write(1, "E\tWAITING\n", 10) < 0) return -1; } }
   t->tv_sec = 0; t->tv_usec = 3000;
   ready = select(n, r, w, e, t);
   if (late && ready > 0 && !in_handler) { int i, before = stops; for (i = 0; i < 50 && stops == before; i++) tick(); }
@@ -440,7 +463,7 @@ void QCAPCMD(char *cmd, int *len, void *cb, int *cblen, char *fmt, char *changed
       if (getenv("FAKE_ERROR")) { strcpy(name_value, "BOOM"); pc[1] = 3; } }      /* the program fails after the first stop */
     active = loops; }
   else if (!strncmp(c, "STRDBG", 6)) {
-    if (!strstr(c, "TESTLIB/ORDERS") && !strstr(c, "SRVPGM(TESTLIB/")) { strcpy(diagnostic, "CPF1912NOPE      TESTLIB   "); fail(e, "CPF1999"); return; }
+    if (!strstr(c, "TESTLIB/ORDERS") && !strstr(c, "PGM(*NONE)") && !strstr(c, "TESTLIB/PGM") && !strstr(c, "SRVPGM(TESTLIB/")) { strcpy(diagnostic, "CPF1912NOPE      TESTLIB   "); fail(e, "CPF1999"); return; }
     if (!strstr(c, "SRCDBGPGM(IDEBUGGER/IDBG)")) { fail(e, "CPF9811"); return; }
     /* FAKE_REFUSED: no authority to the programs of the library OTHERLIB, or a message without a name */
     { const char *other = strstr(c, "OTHERLIB/"); int is_named = getenv("FAKE_REFUSED") == NULL || strcmp(getenv("FAKE_REFUSED"), "unnamed") != 0;
@@ -471,6 +494,8 @@ void QUSRJOBI(void *b, int *size, char *fmt, char *job, char *internal, void *e)
     return;
   }
   if (!memcmp(fmt, "JOBI0400", 8)) { put_int_at(b, 300, 65535); put_int_at(b, 372, job[0] == '*' ? own_ccsid : getenv("FAKE_JOB_LATIN1") ? 819 : 1208); return; }
+  /* FAKE_MSGW: the job waits for the answer to a message, from this check on */
+  if (!memcmp(fmt, "JOBI0200", 8)) { static int checks; pad((char *) b + 107, getenv("FAKE_MSGW") && ++checks >= atoi(getenv("FAKE_MSGW")) ? "MSGW" : "RUN", 4); return; }
   pad((char *) b + 50, ended ? "*OUTQ" : active ? "*ACTIVE" : "*JOBQ", 10);
 }
 
@@ -550,6 +575,7 @@ static const char *compiler_id(void) { return is_opm_cl() ? OPM_CL_COMPILER : is
 static void view_entry(char *b, int i, const char *module, const char *type, const char *desc, int no) {
   char *p = b + 12 + i * 124;
   if (is_opm()) { module = "          "; desc = type; }
+  if (!memcmp(module, "PGM", 3)) module = "ORDERS    ";
   memcpy(p, module, 10); pad(p + 10, type, 10); memcpy(p + 20, compiler_id(), 20); pad(p + 40, "*MAIN", 10);
   pad(p + 50, "1261224120000", 13); pad(p + 63, desc, 50); memset(p + 113, 0, 3); put_int_at(p, 116, no); put_int_at(p, 120, 3);
 }
@@ -589,17 +615,20 @@ void QteRetrieveModuleViews(void *b, int *size, char *fmt, char *pgm, char *type
   if (VIEWS > 3) view_entry(b, 3, pgm, "*TEXT", "MAIN/PART", 4);
 }
 /* View IDs: 101 statement, 102 text, 103 listing (one line more at the top), 104 text without the procedure ADD */
+static char registered_pgm[20], registered_type[10];
 static int registered, is_statement_first;   /* the statement view was the first one that was registered */
 void QteRegisterDebugView(int *id, int *lines, char *lib, char *ts, char *pgm, char *type, char *module, int *no, void *e) {
   (void) ts; (void) type; (void) module; NEED_DEBUG(e)
   if (!is_program(pgm)) { fail(e, "CPF9549"); return; }
   stop_in(__func__);
-  *id = *no == -1 ? 101 : 100 + *no; *lines = *id == 101 ? STATEMENTS : *id == 102 ? LINES : *id == 104 ? PART_LINES : LINES + 1 + SQL_LINES; pad(lib, "TESTLIB", 10);
+  *id = *no == -1 ? 101 : 100 + *no; *lines = *id == 101 ? STATEMENTS + CONTROL_ROWS : *id == 102 ? LINES : *id == 104 ? PART_LINES : LINES + 1 + SQL_LINES; pad(lib, "TESTLIB", 10);
   if (!registered++) is_statement_first = *no == -1;
   if (!memcmp(pgm, "TAXES", 5)) *id += 100;
+  if (!memcmp(pgm, "PGM", 3)) *id += atoi(pgm + 3) * 10000;
+  memcpy(registered_pgm, pgm, 20); memcpy(registered_type, type, 10);
 }
 static int to_statement(int id, int line) { int s; id = OWN_ID(id); if (id == 101) return line >= 1 && line <= STATEMENTS ? line : 0; if (has_header() && id == 104 && line == 1) return 1; if (is_source_only() && id == 104) return 0; if (has_header() && getenv("FAKE_C") && id == 104 && line == 3) return 7; if (is_header_listing() && id == 103 && line == 2) return 7; if (id == 103) line--; for (s = 1; s <= STATEMENTS; s++) if (LINE_OF(s) == line) return s; return 0; }
-void QteMapViewPosition(void *b, int *size, int *from, int *line, int *col, int *to, void *e) {
+void QteMapViewPosition(void *b, int *size, int *from, int *line, int *col, int *to, void *e) { PLAIN(from) PLAIN(to)
   if (is_statement_first) exit(3);            /* as a real system */
   int s = to_statement(*from, *line), own = OWN_ID(*to); (void) size; (void) col; to = &own; NEED_DEBUG(e)
   if (has_header() && (s > MAIN_STATEMENTS || (s && is_source_only())) && (*to == 104 || (*to == 103 && is_header_listing()))) { put_int_at(b, 8, 1); put_int_at(b, 12, *to == 104 ? 1 : 2); put_int_at(b, 16, 1); return; }
@@ -608,11 +637,18 @@ void QteMapViewPosition(void *b, int *size, int *from, int *line, int *col, int 
   put_int_at(b, 8, s ? 1 : 0);
   if (s) { put_int_at(b, 12, *to == 101 ? s : *to == 102 || *to == 104 ? LINE_OF(s) : LINE_OF(s) + 1); put_int_at(b, 16, 1); }
 }
-void QteRetrieveViewText(void *b, int *size, int *id, int *start, int *count, int *width, void *e) {
+void QteRetrieveViewText(void *b, int *size, int *id, int *start, int *count, int *width, void *e) { PLAIN(id)
   int own = OWN_ID(*id), taxes = *id > 200, i, n = 0, off = own == 103 ? 0 : 12, max = own == 102 ? LINES : own == 104 ? PART_LINES : LINES + 1 + SQL_LINES; id = &own; NEED_DEBUG(e)
   /* FAKE_TEXT_ERROR: the first call fails */
   { static int calls; if (getenv("FAKE_TEXT_ERROR") && !calls++) { fail(e, "CPF8E2D"); return; } }
   if (getenv("FAKE_PRECOMPILED") && own != 103) { fail(e, "CPF9598"); return; }
+  /* FAKE_NO_SOURCE: the source of this program was deleted, a stream file or with FAKE_NO_MEMBER a member */
+  if (getenv("FAKE_NO_SOURCE") && own != 103 && !strcmp(getenv("FAKE_NO_SOURCE"), taxes ? "TAXES" : "ORDERS")) { fail(e, getenv("FAKE_NO_MEMBER") ? "CPF9565" : "CPF9598"); return; }
+  /* FAKE_GAP: these lines of the source view, first-last, are of a file that was deleted. The data of the message has their number */
+  { int first = 0, last = 0; if (getenv("FAKE_GAP") && own == 102 && sscanf(getenv("FAKE_GAP"), "%d-%d", &first, &last) == 2 && *start <= last) {
+      if (*start >= first) { ec_t *ec = e; fail(e, "CPF9598"); ec->available = 80; put_int_at(ec->data, 60, last - *start + 1); return; }
+      if (first - *start < (*count > 5 ? 5 : *count)) { *count = first - *start; fail(e, "CPF9598"); }
+    } }
   if (*count > 5) *count = 5;                 /* return less than requested */
   for (i = *start; i <= max && n < *count && 16 + (n + 1) * *width <= *size; i++, n++) {
     char row[80], *p = (char *) b + 16 + n * *width; const char *t = *id != 103 ? SOURCE_LINE(i - 1) : i == 1 ? "Listing" : i > LINES + 1 ? SQL_LISTING[i - LINES - 2] : SOURCE_LINE(i - 2);
@@ -628,7 +664,7 @@ void QteRetrieveViewText(void *b, int *size, int *id, int *start, int *count, in
   put_int_at(b, 8, n); put_int_at(b, 12, *width);
   if (getenv("FAKE_SOURCE_CHANGED")) fail(e, "CPF9597");      /* a warning: the text is returned anyway */
 }
-void QteRetrieveViewFile(void *t, int *tsize, void *f, int *fsize, char *fmt, int *id, void *e) {
+void QteRetrieveViewFile(void *t, int *tsize, void *f, int *fsize, char *fmt, int *id, void *e) { PLAIN(id)
   static const int plain[4][3] = { { 0, 1, 3 }, { 1, 1, 2 }, { 0, 4, 11 } }, header[4][3] = { { 0, 1, 3 }, { 1, 1, 2 }, { 0, 4, 7 }, { 1, 3, 4 } }, root[4][3] = { { 0, 1, 3 }, { -1, 0, 2 }, { 0, 4, 7 } }, sql[4][3] = { { 0, 1, 16 } };
   const int (*seg)[3] = getenv("FAKE_SQL_SOURCE") ? sql : !has_header() ? plain : *id == 104 ? root : header; int count = seg == sql ? 1 : seg == header ? 4 : 3;
   /* FAKE_QSYS: another path of the copybook, for example of a member */
@@ -650,7 +686,7 @@ void QteRetrieveViewFile(void *t, int *tsize, void *f, int *fsize, char *fmt, in
 static void set_breakpoint(int s, const char *condition) {
   int i; for (i = 1; i <= STATEMENTS; i++) if (i == s || (HAS_PARTS(i) && HAS_PARTS(s))) { bp[i] = 1; snprintf(bp_condition[i], sizeof(bp_condition[i]), "%s", condition); }
 }
-void QteAddBreakpoint(int *id, int *line, int *col, int *stmt, void *e) {
+void QteAddBreakpoint(int *id, int *line, int *col, int *stmt, void *e) { PLAIN(id)
   int l, s = 0; NEED_DEBUG(e)
   if (*col != 1) { fail(e, "CPF9549"); return; }
   /* FAKE_BREAK_ERROR: this call fails, for example the second one */
@@ -663,31 +699,34 @@ void QteAddBreakpoint(int *id, int *line, int *col, int *stmt, void *e) {
   /* FAKE_BUSY: as on a real system, the job can come to the breakpoint before this has returned */
   if (getenv("FAKE_BUSY") && !in_handler) { int before = stops; for (l = 0; l < 12 && stops == before; l++) tick(); }
 }
-void QteRemoveBreakpoint(int *id, int *line, int *col, int *stmt, void *e) { int s; (void) col; NEED_DEBUG(e)
+void QteRemoveBreakpoint(int *id, int *line, int *col, int *stmt, void *e) { PLAIN(id) int s; (void) col; NEED_DEBUG(e)
   /* FAKE_REMOVE_ERROR: the first one fails */
   { static int calls; if (getenv("FAKE_REMOVE_ERROR") && !calls++) { fail(e, "CPF9549"); return; } }
   s = to_statement(*id, *line); if (!s) { fail(e, "CPF7102"); return; } *stmt = s; if (is_start_statement(*id, s)) start_breakpoint = 0;
   if (is_reached(*id, s)) { int i; for (i = 1; i <= STATEMENTS; i++) if (i == s || (HAS_PARTS(i) && HAS_PARTS(s))) bp[i] = 0; } }
-void QteRemoveAllBreakpoints(int *id, char *type, void *e) { (void) id; if (memcmp(type, "*PGM      ", 10) && memcmp(type, "*SRVPGM   ", 10)) { fail(e, "CPF9549"); return; } memset(bp, 0, sizeof(bp)); start_breakpoint = 0; }
+void QteRemoveDebugView(int *id, void *e) { NEED_DEBUG(e) fprintf(stderr, "REMOVED VIEW: %d\n", *id); }
+void QteRemoveAllBreakpoints(int *id, char *type, void *e) { int i; for (i = 0; i < sep_count; i++) if (seps[i].ids == IDS(*id)) seps[i].line = 0;
+  if (memcmp(type, "*PGM      ", 10) && memcmp(type, "*SRVPGM   ", 10)) { fail(e, "CPF9549"); return; } memset(bp, 0, sizeof(bp)); start_breakpoint = 0; }
 void QteStep(int *id, int *count, char *type, void *e) { (void) id; NEED_DEBUG(e) if (*count != 1 || (memcmp(type, "*OVER     ", 10) && memcmp(type, "*INTO     ", 10))) { fail(e, "CPF9549"); return; }
   if (current_thread == 2) { thread2_steps = 1; return; }
   step_pending = memcmp(type, "*INTO", 5) ? 1 : 2; step_depth = depth; }
 
 /* One line per statement: number, type and procedure. The formats of the offsets as documented. */
-void QteRetrieveStatementView(char *b, int *size, int *id, int *start, int *count, void *e) {
-  int s, need = 32 + STATEMENTS * 12 + 2 * 48; char *names = b + 32 + STATEMENTS * 12; NEED_DEBUG(e)
+void QteRetrieveStatementView(char *b, int *size, int *id, int *start, int *count, void *e) { PLAIN(id)
+  int rows = STATEMENTS + CONTROL_ROWS, s, need = 32 + rows * 12 + 3 * 48; char *names = b + 32 + rows * 12; NEED_DEBUG(e)
   stop_in(__func__);
   if (OWN_ID(*id) != 101 || *start != 1 || *count != 0) { fail(e, "CPF9549"); return; }
   put_int_at(b, 4, need); if (*size < need) return;
-  put_int_at(b, 0, need); put_int_at(b, 8, 32); put_int_at(b, 12, STATEMENTS); put_int_at(b, 16, 12);
-  for (s = 1; s <= STATEMENTS; s++) {
+  put_int_at(b, 0, need); put_int_at(b, 8, 32); put_int_at(b, 12, rows); put_int_at(b, 16, 12);
+  for (s = 1; s <= rows; s++) {
     char *p = b + 32 + (s - 1) * 12;
-    put_int_at(p, 0, is_opm() ? INSTRUCTION_OF(s) : NUMBER_OF(s)); put_int_at(p, 4, s == entry_statement() ? 2 : is_opm() && *id > 200 && s <= MAIN_STATEMENTS ? 6 : is_call(s) ? 10 : s == MAIN_STATEMENTS || (s == STATEMENTS && entry_statement() != s - 1) ? 3 : 5);
-    put_int_at(p, 8, 32 + STATEMENTS * 12 + (s > MAIN_STATEMENTS ? 48 : 0));
+    put_int_at(p, 0, is_opm() ? INSTRUCTION_OF(s) : NUMBER_OF(s)); put_int_at(p, 4, s == entry_statement() || s > STATEMENTS ? 2 : is_opm() && *id > 200 && s <= MAIN_STATEMENTS ? 6 : is_call(s) ? 10 : s == MAIN_STATEMENTS || (s == STATEMENTS && entry_statement() != s - 1) ? 3 : 5);
+    put_int_at(p, 8, 32 + rows * 12 + (s > STATEMENTS ? 96 : s > MAIN_STATEMENTS ? 48 : 0));
   }
-  for (s = 0; s < 2; s++) {
-    put_int_at(names + s * 48, 8, (int) (names - b) + s * 48 + 16); put_int_at(names + s * 48, 12, is_opm() ? 0 : (int) strlen(s ? add_name() : main_name()));
-    memcpy(names + s * 48 + 16, s ? add_name() : main_name(), strlen(s ? add_name() : main_name()));
+  for (s = 0; s < 3; s++) {
+    const char *name = s == 2 ? "_QRNI_GLOBAL" : s ? add_name() : main_name();
+    put_int_at(names + s * 48, 8, (int) (names - b) + s * 48 + 16); put_int_at(names + s * 48, 12, is_opm() ? 0 : (int) strlen(name));
+    memcpy(names + s * 48 + 16, name, strlen(name));
   }
 }
 static char *stack_entry(char *b, char *p, const char *pgm, const char *lib, const char *module, const char *proc, int number) {
@@ -924,7 +963,7 @@ static int attributes(char *b, const char *name) {
     { "(*item).code", 14, 80, 1, { 9, 0 }, 1 }, { "(*item).next", 10, 128, 0, { 0, 0 }, 0 }, { "*(*item).next", 13, 200, 0, { 0, 0 }, 0 },
     { "grid", 14, 192, 2, { 1, 2 }, 7 }, { "words", 14, 256, 1, { 1, 0 }, 10 }, { "words[0]", 10, 128, 0, { 0, 0 }, 0 }, { "words[1]", 10, 128, 0, { 0, 0 }, 0 },
     { "*words[0]", 1, 8, 0, { 0, 0 }, 0 }, { "*words[1]", 1, 8, 0, { 0, 0 }, 0 }, { "parts", 14, 400, 1, { 1, 0 }, 0 }, { "name", 14, 1600, 1, { 199, 0 }, 1 }, { "ds.b", 10, 128, 0, { 0, 0 }, 0 },
-    { "SQLP_L2.V_NAME.DAT", 14, 160, 1, { 19, 0 }, 1 }, { "SQLP_L2_x", 10, 128, 0, { 0, 0 }, 0 }, { "INNER1_x", 10, 128, 0, { 0, 0 }, 0 }, { "SQLP_L2.COUNT", 7, 32, 0, { 0, 0 }, 0 } };
+    { "SQLP_L2.V_NAME.DAT", 14, 160, 1, { 19, 0 }, 1 }, { "SQLP_L2_x", 10, 128, 0, { 0, 0 }, 0 }, { "INNER1_x", 10, 128, 0, { 0, 0 }, 0 }, { "SQLP_L2.COUNT", 7, 32, 0, { 0, 0 }, 0 }, { "price", 17, 40, 0, { 0, 0 }, 0 } };
   int i, d, n = 0;
   if (!getenv("FAKE_C")) {
     { store_t *v = find_store(name); if (v) return add_record(b, 0, 12, v->prefix ? 42 : 30, v->bytes * 8); }
@@ -946,6 +985,7 @@ static int attributes(char *b, const char *name) {
 }
 /* The texts in C: the debugger can only write numbers into them, the first byte is the highest one */
 static char sql_name[21] = "bolt";
+static int sql_length = 4;
 static int write_c(char *b, int n, int *str, const char *c, void *e) {
   char type[12], name[40], *to; int offset, end = 0, size, i, count; unsigned long long value;
   if (sscanf(c, "*(%11[a-z ] *)(%39[A-Z_a-z0-9.]+%d) = %n", type, name, &offset, &end) != 3 || !end) return 0;
@@ -959,13 +999,18 @@ static int write_c(char *b, int n, int *str, const char *c, void *e) {
 }
 /*
  * FAKE_DECIMAL: a decimal(9,2) in C and in SQL. As on a real system, all digits are shown, and it can't be
- * assigned, but its bytes can be read and written.
+ * assigned, but its bytes can be read and written. A comparison with a whole number ignores its decimals.
  */
 static unsigned char decimal_bytes[] = { 0x00, 0x00, 0x01, 0x23, 0x4D };
 static int evaluate_decimal(char *b, int n, int *str, const char *c, void *e) {
   char text[40], digits[11], *name = getenv("FAKE_SQL") ? "SQLP_L2.PRICE" : "price"; int i, byte, length = (int) strlen(name);
   for (i = 0; i < 5; i++) sprintf(digits + i * 2, "%02X", decimal_bytes[i]);
   if (!strcmp(c, name)) { sprintf(text, "%s%.7s.%.2s", digits[9] == 'D' ? "-" : "", digits, digits + 7); return add_class(b, n, str, name, text, 17); }
+  if (!strncmp(c, name, length) && (!strncmp(c + length, " < ", 3) || !strncmp(c + length, " > ", 3))) {
+    if (strchr(c + length, '.')) { fail(e, "CPF7E2B"); return 0; }
+    sprintf(text, "%.7s", digits); i = atoi(text) * (digits[9] == 'D' ? -1 : 1); byte = atoi(c + length + 3);
+    return add_value(b, n, str, c, (c[length + 1] == '<' ? i < byte : i > byte) ? "1" : "0");
+  }
   if (!strncmp(c, name, length) && !strncmp(c + length, " = ", 3)) { fail(e, strcmp(c + length + 3, name) ? "CPF7E2B" : "CPF8E03"); return 0; }
   sprintf(text, "*(char *)&%s :x 5", name); if (!strcmp(c, text)) return add_class(b, n, str, c, digits, 16);
   sprintf(text, "*((char *)&%s+%%d) = 0x%%x", name);
@@ -979,16 +1024,17 @@ static int evaluate_c(char *b, int n, int *str, const char *c, int line, void *e
   if (getenv("FAKE_DECIMAL") && ((i = evaluate_decimal(b, n, str, c, e)) != 0 || ((ec_t *) e)->available)) return i;
   if (!strncmp(c, "*(char *)", 9) || !strncmp(c, "*(long long *)", 14)) return write_c(b, n, str, c, e);
   if (getenv("FAKE_SQL")) {
-    static struct { const char *name; int value; } SQL[] = { { "SQLP_L2.COUNT", 0 }, { "SQLP_L2.SQLP_I1", 0 }, { "SQLP_L2.V_NAME.LEN", 4 }, { "SQLP_L2.V_NAME.DAT", -9 },
+    static struct { const char *name; int value; } SQL[] = { { "SQLP_L2.COUNT", 0 }, { "SQLP_L2.SQLP_I1", 0 }, { "SQLP_L2.V_NAME.LEN", 0 }, { "SQLP_L2.V_NAME.DAT", -9 },
       { "SQLP_L2.SQLP_I2", 0 }, { "SQLP_L2.DUP", 7 }, { "SQLP_L2.SQLP_I3", 0 }, { "SQLP_L2_x", -9 }, { "SQLP_L2.PRICE", -8 }, { "SQLP_L2.SQLP_I5", 0 }, { "INNER1.DUP", 8 }, { "INNER1.SQLP_I4", -1 }, { "INNER1.AT_END", 0 }, { "INNER1_x", -9 }, { "argc", 1 }, { "SQLCODE", 100 } };
-    int all = !strcmp(c, "%LOCALVARS"), assigned; SQL[0].value = count_value; { static int is_set; if (getenv("FAKE_SQL_NULL") && !is_set) SQL[1].value = -1; is_set = 1; }
+    int all = !strcmp(c, "%LOCALVARS"), assigned; SQL[0].value = count_value; SQL[2].value = sql_length;
+    if (getenv("FAKE_SQL_CCSID")) { static int is_set; if (!is_set++) { strcpy(sql_name, getenv("FAKE_SQL_CCSID")); SQL[2].value = sql_length = (int) strlen(sql_name); } } { static int is_set; if (getenv("FAKE_SQL_NULL") && !is_set) SQL[1].value = -1; is_set = 1; }
     if (sscanf(c, "*SQLP_L2.V_NAME.DAT :s %d", &i) == 1) { sprintf(v, "%.*s", i, sql_name); return add_class(b, n, str, c, v, 16); }
     for (i = k = 0; i < (int) (sizeof(SQL) / sizeof(SQL[0])); i++) {
       int len = (int) strlen(SQL[i].name);
       if (!getenv("FAKE_DECIMAL") && (!strcmp(SQL[i].name, "SQLP_L2.PRICE") || !strcmp(SQL[i].name, "SQLP_L2.SQLP_I5"))) continue;
       if (!all && strncmp(c, SQL[i].name, len)) continue;
       if (SQL[i].value == -8) { k++; n = evaluate_decimal(b, n, str, SQL[i].name, e); continue; }
-      if (!all && sscanf(c + len, " = %d", &assigned) == 1) { SQL[i].value = assigned; if (!i) count_value = assigned; } else if (!all && c[len]) continue;
+      if (!all && sscanf(c + len, " = %d", &assigned) == 1) { SQL[i].value = assigned; if (!i) count_value = assigned; if (i == 2) sql_length = assigned; } else if (!all && c[len]) continue;
       sprintf(v, "%d", SQL[i].value); k++;
       n = SQL[i].value == -9 ? add_class(b, n, str, SQL[i].name, ADDRESS, 10) : add_value(b, n, str, all ? SQL[i].name : c, v);
     }
@@ -1009,6 +1055,8 @@ static int evaluate_c(char *b, int n, int *str, const char *c, int line, void *e
   /* A comparison has the value 1 or 0 */
   if (!strcmp(c, "nothing")) return add_class(b, n, str, c, "SPP:*NULL", 10);
   if (!strcmp(c, "letter")) return add_class(b, n, str, c, "A", 30);
+  /* As on a real system: this compares the address */
+  if (!strncmp(c, "name > ", 7) || !strncmp(c, "name < ", 7)) return add_value(b, n, str, c, c[5] == '>' ? "1" : "0");
   if (strstr(c, " == ") || strstr(c, " != ") || strstr(c, " & ") || strstr(c, " >= ")) { k = condition_met(c, &i); if (!i) { fail(e, "CPF7E12"); return 0; } return add_value(b, n, str, c, k ? "1" : "0"); }
   if (!strcmp(c, "count") || !strcmp(c, "p->count")) { sprintf(v, "%d", count_value); return add_value(b, n, str, "count", v); }
   if (!strcmp(c, "ds")) { n = add_value(b, n, str, "ds.a", "1"); return add_class(b, n, str, "ds.b", ADDRESS, 10); }
@@ -1058,7 +1106,7 @@ static int command_position(char *b, int id, int type, int line, void *e) {
   return s;
 }
 void QteSubmitDebugCommand(void *rb, int *size, int *id, char *cmd, int *len, char *compiler, void *e) {
-  static char c[70000]; char v[64], n2[64]; char *b = rb; int line = 0, skip = 0, n = 0, str = 12 + 12 * 12 * 12, from, to, i, s; NEED_DEBUG(e)
+  static char c[70000]; char v[64], n2[64]; char *b = rb; int line = 0, skip = 0, n = 0, str = 12 + 12 * 12 * 12, from, to, i, s; int ids = IDS(*id); PLAIN(id) NEED_DEBUG(e)
   if (memcmp(compiler, compiler_id(), 20)) { fail(e, "CPF9549"); return; }
   snprintf(c, sizeof(c), "%.*s", *len, cmd);
   if (is_opm_cl()) { char *to = c, *p = c; for (; *p; p++) if (*p != '&') *to++ = *p; *to = 0; }
@@ -1071,11 +1119,17 @@ void QteSubmitDebugCommand(void *rb, int *size, int *id, char *cmd, int *len, ch
     if (is_opm()) { fail(e, "CPF7E15"); return; }
     if (!strcmp(v, "NOBODY")) { fail(e, "CPF0609"); return; }
     if (!strcmp(v, "TAKEN")) { fail(e, "CPF7102"); return; }           /* another session waits for this user */
-    if ((s = command_position(b, *id, 2, line, e)) != 0) { sep_statement = s; strcpy(sep_user, v); fprintf(stderr, "CL: %s\n", c); }
+    if ((s = command_position(b, *id, 2, line, e)) != 0) {
+      for (i = 0; i < sep_count && seps[i].ids != ids; i++) ;
+      if (i == sep_count) sep_count++;
+      seps[i].ids = ids; seps[i].line = s; seps[i].calls = seps[i].ticks = 0; strcpy(seps[i].user, v);
+      memcpy(seps[i].pgm, registered_pgm, 20); memcpy(seps[i].type, registered_type, 10); fprintf(stderr, "CL: %s\n", c);
+    }
     return;
   }
   if (sscanf(c, "BREAK %d WHEN %n", &line, &skip) == 1 && skip) {
     condition_met(c + skip, &i);
+    if (getenv("FAKE_DECIMAL") && strstr(c, "price > ") && strchr(c, '.')) { fail(e, "CPF7E2B"); return; }
     /* OPM: only one comparison */
     if (is_opm() && (strstr(c, " AND ") || strstr(c, " OR "))) { fail(e, "CPF7E15"); return; }
     /* It is accepted with a text in single quotes, but it can't be checked, see tick */

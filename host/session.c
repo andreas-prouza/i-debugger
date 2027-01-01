@@ -133,6 +133,40 @@ static void job_status(char *status)
     from_api(status, buffer + 50, 10);
 }
 
+/* Does the debugged job wait for the answer to a message? */
+static int is_waiting(void)
+{
+  char         buffer[130];
+  char         qualified[26];
+  int          size = (int) sizeof(buffer);
+  error_code_t ec;
+
+  if (api_job(qualified) != 0)
+    return 0;
+  init_error(&ec);
+  memset(buffer, 0, sizeof(buffer));
+  QUSRJOBI(buffer, &size, "JOBI0200", qualified, "                ", &ec);
+  return ec.available == 0 && memcmp(buffer + 107, "MSGW", 4) == 0;
+}
+
+/*
+ * Tell the client once that the job waits for an answer. Only after two seconds: programs of the system can answer a
+ * message by themselves. At a stop, the job waits for the client and not for an answer.
+ */
+static void check_waiting(void)
+{
+  line_t line;
+
+  if (g_state != ST_RUNNING || !g_ready || g_ended)
+    return;
+  if (!is_waiting()) {
+    g_waits = 0;
+  } else if (g_waits < WAITS_TOLD && ++g_waits == WAITS_TOLD) {
+    event(&line, "WAITS");
+    send_line(&line);
+  }
+}
+
 /* Called about once a second: has the job started, has it ended? */
 static void check_job(void)
 {
@@ -161,4 +195,5 @@ static void check_job(void)
       send_ready();
     }
   }
+  check_waiting();
 }

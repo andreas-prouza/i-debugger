@@ -15,7 +15,7 @@ static int valid_view(int id, const char *field, int *index)
   } else {
     *index = atoi(field);
   }
-  if (*index >= 0 && *index < g_view_count)
+  if (*index >= 0 && *index < g_view_count && g_views[*index].pgm[0] != '\0')
     return 1;
   send_error(id, "", "Unknown view");
   return 0;
@@ -260,6 +260,8 @@ static void cmd_views(int id)
 
   load_views();
   for (i = 0; i < g_view_count; i++) {
+    if (g_views[i].pgm[0] == '\0')          /* see forget_program_views */
+      continue;
     begin(&line, "D", id);
     put_int(&line, i);
     put(&line, g_views[i].pgm);
@@ -314,6 +316,28 @@ static int source_changed(const error_code_t *ec)
   return memcmp(ec->msgid, "CPF9566", 7) == 0 || memcmp(ec->msgid, "CPF9597", 7) == 0;
 }
 
+/* A stream file, a member or a file of the source can't be read, for example because it was deleted */
+static int is_source_gone(const error_code_t *ec)
+{
+  return memcmp(ec->msgid, "CPF9598", 7) == 0 || memcmp(ec->msgid, "CPF9565", 7) == 0 || memcmp(ec->msgid, "CPF9588", 7) == 0;
+}
+
+/*
+ * A view can have lines of several files, and only some of them can be read. Then IBM i returns the lines up to the
+ * first one that is missing, together with the error. Only if there are none, the last 4 bytes of the data of the
+ * message have the number of lines that are missing from there on (seen on 7.5). Returns 0 if it isn't known.
+ */
+static int missing_lines(int index, int start, const error_code_t *ec)
+{
+  int at = ec->available - 16 - 4;
+  int count;
+
+  if (!is_source_gone(ec) || at < 0 || at > (int) sizeof(ec->data) - 4)
+    return 0;
+  count = get_int(ec->data + at);
+  return count > 0 && count <= g_views[index].lines - start + 1 ? count : 0;
+}
+
 static int count_missing(const char *buffer, int size)
 {
   int len = get_int(buffer + 8) * get_int(buffer + 12);
@@ -342,7 +366,7 @@ static int read_lines(int index, int start, char *buffer, int size, int ccsid, e
                           (void *) &count, (void *) &width, (void *) ec);
     } while (try_again(ec));
     if (g_own_ccsid == ccsid)       /* otherwise, a stop has changed it in the meantime */
-      return ec->available > 0 && !source_changed(ec);
+      return ec->available > 0 && !source_changed(ec) && !(is_source_gone(ec) && get_int(buffer + 8) > 0);
   }
   return 1;
 }
@@ -387,6 +411,19 @@ static int read_text(int index, int start, char *buffer, int size, error_code_t 
   return best;
 }
 
+/* Lines that can't be read: the client needs them for the numbers of the others */
+static void send_missing(int id, int count)
+{
+  line_t line;
+
+  while (count-- > 0) {
+    begin(&line, "D", id);
+    put(&line, "");
+    put(&line, "1");
+    send_line(&line);
+  }
+}
+
 /* SOURCE view: all lines of a view */
 static void cmd_source(int id, char f[][MAX_FIELD])
 {
@@ -397,9 +434,12 @@ static void cmd_source(int id, char f[][MAX_FIELD])
   int          skip;
   int          changed = 0;
   int          from_ccsid = 0;
+  int          missing = 0;         /* not sent yet: if there are no others, the answer is the error */
+  int          is_readable = 0;
   iconv_t      from;
   char         text[400];
   error_code_t ec;
+  error_code_t gone;                /* the error of the first line that is missing */
   error_code_t ignored;
   line_t       line;
 
@@ -422,13 +462,22 @@ static void cmd_source(int id, char f[][MAX_FIELD])
     int i;
     int ccsid = read_text(index, start, buffer, size, &ec);
 
+    if (ccsid == 0 && (i = missing_lines(index, start, &ec)) > 0) {
+      if (!is_readable && missing == 0)
+        gone = ec;
+      missing += i;
+      start += i;
+      continue;
+    }
     if (ccsid == 0) {
       set_own_ccsid(g_job_ccsid, &ignored);
       send_api_error(id, &ec);
       free(buffer);
+      if (from_ccsid != 0)
+        iconv_close(from);
       return;
     }
-    changed |= ec.available > 0;
+    changed |= source_changed(&ec);
     if (ccsid != from_ccsid) {
       if (from_ccsid != 0)
         iconv_close(from);
@@ -439,6 +488,9 @@ static void cmd_source(int id, char f[][MAX_FIELD])
     returned_width = get_int(buffer + 12);
     if (returned < 1 || returned_width < 1)
       break;
+    send_missing(id, missing);
+    missing = 0;
+    is_readable = 1;
     for (i = 0; i < returned && 16 + (i + 1) * returned_width <= size; i++) {
       const char *row = buffer + 16 + i * returned_width;
       int         len = returned_width;
@@ -457,6 +509,11 @@ static void cmd_source(int id, char f[][MAX_FIELD])
   if (from_ccsid != 0)
     iconv_close(from);
   set_own_ccsid(g_job_ccsid, &ignored);
+  if (missing > 0 && !is_readable) {
+    send_api_error(id, &gone);
+    return;
+  }
+  send_missing(id, missing);
   if (changed) {
     if (is_sql_routine(index))      /* the source member has the name of the routine, not the specific one (seen on 7.5) */
       sprintf(text, "The source member of the SQL routine %s/%s was changed after it was created, so its source and lines can be wrong. "

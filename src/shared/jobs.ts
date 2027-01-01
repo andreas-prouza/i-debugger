@@ -1,6 +1,6 @@
 /** The list of jobs to attach to */
 
-import { job_name, qualified_name } from "./names";
+import { job_name, object_name, qualified_name } from "./names";
 
 export interface ActiveJob {
   /** NUMBER/USER/NAME */
@@ -67,6 +67,103 @@ export function waiting_message_sql(job: string): string {
 export function waiting_message(rows: Record<string, unknown>[]): string | undefined {
   const [id, message] = [rows[0]?.MESSAGE_ID, rows[0]?.MESSAGE_TEXT].map(value => String(value ?? "").trim());
   return [id, message].filter(part => part).join(": ") || undefined;
+}
+
+/** A message that waits for an answer */
+export interface Inquiry {
+  /** LIBRARY/QUEUE */
+  queue: string;
+  /** 8 hexadecimal digits */
+  key: string;
+  id: string;
+  text: string;
+  /** The explanation, with the formatting of IBM i (&N, &P, &B) */
+  help: string;
+  /** LIBRARY/FILE, empty if it is an immediate message */
+  message_file: string;
+}
+
+/** A possible answer */
+export interface Reply {
+  value: string;
+  /** Empty if the message doesn't explain it */
+  meaning: string;
+  is_default: boolean;
+}
+
+/** An answer can be so long */
+export const MAX_REPLY = 132;
+
+/**
+ * The messages of a job that have no answer yet, the last one first. All message queues take three times as long as the
+ * two where the message is in most cases: the one of the operator, and the one of the user.
+ */
+export function inquiry_sql(job: string, is_everywhere: boolean): string {
+  const name = job_name(job);
+  return "SELECT Q.MESSAGE_QUEUE_LIBRARY, Q.MESSAGE_QUEUE_NAME, HEX(Q.MESSAGE_KEY) AS MESSAGE_KEY, Q.MESSAGE_ID, Q.MESSAGE_TEXT,"
+    + " Q.MESSAGE_SECOND_LEVEL_TEXT, Q.MESSAGE_FILE_LIBRARY, Q.MESSAGE_FILE_NAME FROM QSYS2.MESSAGE_QUEUE_INFO Q"
+    + ` WHERE Q.MESSAGE_TYPE = 'INQUIRY' AND Q.FROM_JOB = '${name}'`
+    + (is_everywhere ? "" : ` AND Q.MESSAGE_QUEUE_NAME IN ('QSYSOPR', '${name.split("/")[1]}')`)
+    + " AND NOT EXISTS (SELECT 1 FROM QSYS2.MESSAGE_QUEUE_INFO R WHERE R.MESSAGE_QUEUE_LIBRARY = Q.MESSAGE_QUEUE_LIBRARY"
+    + " AND R.MESSAGE_QUEUE_NAME = Q.MESSAGE_QUEUE_NAME AND R.MESSAGE_TYPE = 'REPLY' AND R.ASSOCIATED_MESSAGE_KEY = Q.MESSAGE_KEY)"
+    + " ORDER BY Q.MESSAGE_TIMESTAMP DESC FETCH FIRST ROW ONLY";
+}
+
+export function to_inquiry(rows: Record<string, unknown>[]): Inquiry | undefined {
+  if (rows.length === 0)
+    return undefined;
+  const text = (name: string) => String(rows[0][name] ?? "").trim();
+  const key = text("MESSAGE_KEY").toUpperCase();
+  if (!/^[0-9A-F]{8}$/.test(key))
+    throw new Error(`The message has no valid key: ${JSON.stringify(key)}`);
+  const file = `${text("MESSAGE_FILE_LIBRARY")}/${text("MESSAGE_FILE_NAME")}`;
+  return {
+    queue: qualified_name(`${text("MESSAGE_QUEUE_LIBRARY")}/${text("MESSAGE_QUEUE_NAME")}`, "The message queue"),
+    key,
+    id: text("MESSAGE_ID"),
+    text: text("MESSAGE_TEXT"),
+    help: text("MESSAGE_SECOND_LEVEL_TEXT"),
+    message_file: text("MESSAGE_ID") && !file.startsWith("/") && !file.endsWith("/") ? qualified_name(file, "The message file") : "",
+  };
+}
+
+/** The valid answers of a message description */
+export function valid_replies_sql({ message_file, id }: Inquiry): string {
+  const [library, file] = message_file.split("/");
+  return "SELECT DEFAULT_REPLY, VALID_REPLY_VALUES FROM QSYS2.MESSAGE_FILE_DATA"
+    + ` WHERE MESSAGE_FILE_LIBRARY = '${library}' AND MESSAGE_FILE = '${file}' AND MESSAGE_ID = '${object_name(id, "The message ID")}'`;
+}
+
+/** Each valid answer has 32 characters, with a separator after it */
+const REPLY_WIDTH = 33;
+
+/** The answers of the message description, or those that the message explains: "&B C -- Cancel." */
+export function possible_replies(rows: Record<string, unknown>[], help: string): Reply[] {
+  const meanings = new Map<string, string>();
+  for (const [, value, meaning] of help.matchAll(/&B\s*(\S{1,32})\s+--\s+(.*?)\s*(?=&[NPB]\s|$)/gs))
+    meanings.set(value, meaning.replace(/\s+/g, " "));
+  const valid = String(rows[0]?.VALID_REPLY_VALUES ?? "");
+  const values: string[] = [];
+  for (let start = 0; start < valid.length; start += REPLY_WIDTH)
+    values.push(valid.slice(start, start + REPLY_WIDTH - 1).trim());
+  const found = values.filter(value => value);
+  const preset = String(rows[0]?.DEFAULT_REPLY ?? "").trim();
+  return [...new Set(found.length > 0 ? found : meanings.keys())].map(value =>
+    ({ value, meaning: meanings.get(value) ?? "", is_default: value === preset }));
+}
+
+/** Error text for an answer that the user types, or undefined */
+export function reply_problem(reply: string): string | undefined {
+  // eslint-disable-next-line no-control-regex
+  return reply.trim() === "" ? "Enter an answer" : reply.length > MAX_REPLY ? `Not more than ${MAX_REPLY} characters` : /[\x00-\x1f\x7f]/.test(reply) ? "Not in several lines" : undefined;
+}
+
+/** RMV(*NO): the message and the answer stay in the message queue, as with WRKMSG */
+export function reply_command({ queue, key }: Inquiry, reply: string): string {
+  const problem = reply_problem(reply);
+  if (problem)
+    throw new Error(problem);
+  return `SNDRPY MSGKEY(X'${key}') MSGQ(${queue}) RPY('${reply.replace(/'/g, "''")}') RMV(*NO)`;
 }
 
 /**

@@ -71,8 +71,8 @@ static int append_view(const view_t *view)
   return i;
 }
 
-/* Read the list of modules and views of a program (format VEWL0100) */
-static void load_program_views(int index)
+/* Read the list of modules and views of a program (format VEWL0100). Returns 0 if it worked */
+static int read_program_views(int index, error_code_t *ec)
 {
   program_t    copy = g_programs[index];        /* a handler can add programs and move the list */
   program_t   *program = &copy;
@@ -84,43 +84,36 @@ static void load_program_views(int index)
   int          size = 8;
   int          count;
   int          i;
-  error_code_t ec;
 
   to_api(qualified, program->pgm, 10);
   to_api(qualified + 10, program->lib, 10);
   to_api(type, program->type, 10);
 
-  init_error(&ec);
+  init_error(ec);
   do {
     QteRetrieveModuleViews((void *) small, (void *) &size, (void *) "VEWL0100", (void *) qualified,
-                           (void *) type, (void *) "*ALL      ", (void *) returned_lib, (void *) &ec);
-  } while (try_again(&ec));
-  if (ec.available > 0) {
-    if (program->optional)
-      g_programs[index].loaded = 1;   /* don't try it at every stop */
-    else
-      log_api_error("Views of the program can't be read", &ec);
-    return;
-  }
+                           (void *) type, (void *) "*ALL      ", (void *) returned_lib, (void *) ec);
+  } while (try_again(ec));
+  if (ec->available > 0)
+    return 1;
 
   size = get_int(small + 4);
   buffer = (char *) calloc(1, (size_t) size);
   if (buffer == NULL)
-    return;
-  init_error(&ec);
+    return 1;
+  init_error(ec);
   do {
     QteRetrieveModuleViews((void *) buffer, (void *) &size, (void *) "VEWL0100", (void *) qualified,
-                           (void *) type, (void *) "*ALL      ", (void *) returned_lib, (void *) &ec);
-  } while (try_again(&ec));
-  if (ec.available > 0) {
-    log_api_error("Views of the program can't be read", &ec);
+                           (void *) type, (void *) "*ALL      ", (void *) returned_lib, (void *) ec);
+  } while (try_again(ec));
+  if (ec->available > 0) {
     free(buffer);
-    return;
+    return 1;
   }
 
   if (g_programs[index].loaded) {   /* by a handler in the meantime */
     free(buffer);
-    return;
+    return 0;
   }
   count = get_int(buffer + 8);
   for (i = 0; i < count && 12 + (i + 1) * 124 <= size; i++) {
@@ -140,6 +133,19 @@ static void load_program_views(int index)
   }
   g_programs[index].loaded = 1;
   free(buffer);
+  return 0;
+}
+
+static void load_program_views(int index)
+{
+  error_code_t ec;
+
+  if (read_program_views(index, &ec) == 0)
+    return;
+  if (g_programs[index].optional)
+    g_programs[index].loaded = 1;     /* don't try it at every stop */
+  else if (ec.available > 0)
+    log_api_error("Views of the program can't be read", &ec);
 }
 
 static void load_views(void)
@@ -148,6 +154,46 @@ static void load_views(void)
   for (i = 0; i < g_program_count; i++)
     if (!g_programs[i].loaded)
       load_program_views(i);
+}
+
+static int is_view_of(const view_t *view, const program_t *program)
+{
+  return strcmp(view->pgm, program->pgm) == 0 && strcmp(view->lib, program->lib) == 0 && strcmp(view->type, program->type) == 0;
+}
+
+/*
+ * Remove the breakpoints and views of a program, for example because it was compiled again: IBM i never stops in the new
+ * one otherwise (seen on 7.5). The next load_views reads them again. An entry of the list stays, without a name.
+ */
+static void forget_program_views(int index)
+{
+  program_t    program = g_programs[index];
+  int          is_cleared = 0;
+  int          i;
+  int          view_id;
+  error_code_t ec;
+
+  for (i = 0; i < g_view_count; i++) {
+    if (!is_view_of(&g_views[i], &program))
+      continue;
+    view_id = g_views[i].id;
+    if (view_id != 0 && !is_cleared) {       /* one call per program is enough */
+      init_error(&ec);
+      do {
+        QteRemoveAllBreakpoints((void *) &view_id, (void *) "*PGM      ", (void *) &ec);
+      } while (try_again(&ec));
+      is_cleared = 1;
+    }
+    if (view_id != 0) {
+      init_error(&ec);
+      do {
+        QteRemoveDebugView((void *) &view_id, (void *) &ec);
+      } while (try_again(&ec));
+    }
+    g_views[i].id = 0;
+    g_views[i].pgm[0] = g_views[i].view_type[0] = '\0';
+  }
+  g_programs[index].loaded = 0;
 }
 
 static int same_module(const view_t *a, const view_t *b)

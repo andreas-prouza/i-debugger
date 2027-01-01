@@ -1,12 +1,13 @@
 import { HostChannel, HostClient, HostError } from "./HostClient";
 import { check_sql_quotes, Condition, debugger_condition, host_hit_condition, is_assignment, is_c, is_own_check, null_operands, parse_condition, parse_hit_condition } from "../shared/condition";
-import { blocks_at, check_sql_names, listing_variables, mark_nearest, resolve_sql_names, sql_condition, SqlVariable, sql_variables } from "../shared/sqlRoutine";
+import { blocks_at, check_sql_names, listing_ccsids, listing_variables, mark_nearest, resolve_sql_names, sql_condition, SqlVariable, sql_variables } from "../shared/sqlRoutine";
 import { is_embedded_sql, is_only_keyword, is_sql_path, RoutineLines, SqlFile, SqlRoutine, view_routine } from "../shared/sqlSource";
 import { WAITS_FOR } from "../shared/jobs";
 import { ccsid_number, job_name, object_name, qualified_name, qualified_names } from "../shared/names";
 import { parse_stop, StopInfo, StopReason } from "../shared/protocol";
 import { best_local_file, file_to_view, find_debug_view, is_full_match, is_only_in, is_precompiler_source, is_same_file, is_same_source, match_score, member_or_path, next_reference, Segment, source_name, source_reference, view_to_file } from "../shared/sourceMap";
 import { start_watches, StartWatch, string_list } from "../shared/profiles";
+import { EntryHosts, EntryPoint, find_entry } from "./EntryHosts";
 import { completions, is_hover_name, log_text, PartialValueError, shown_value } from "../shared/variables";
 import { EntryProcedure, Frame, frame_position, SessionContext } from "./sessionTypes";
 import { cached, forget_pending, NULL_NEEDS_SQL, Variables } from "./Variables";
@@ -63,6 +64,8 @@ export interface SessionEnvironment {
   find_sql_files(): Promise<string[]>;
   /** Text of a file in VS Code, as it is in the editor if it is open */
   read_file(path: string): Promise<string>;
+  /** The host programs that wait for service entry points. All sessions can share them */
+  entry_hosts?: EntryHosts;
   /** Another number for every session that can be active at the same time, see source_reference */
   session_number?: number;
   /**
@@ -100,6 +103,11 @@ interface Breakpoint {
   condition: string;
   /** The same for the extension. Undefined: it can't check it */
   check?: Condition;
+  /**
+   * In C, IBM i compares some types in a wrong way without an error, and nobody knows the types before the program stops
+   * there. So the extension checks the condition until the first stop, and then IBM i gets this one if it can check it.
+   */
+  untested?: string;
   hit?: (hits: number) => boolean;
   /** The same for the host program */
   host_hit?: string;
@@ -110,8 +118,12 @@ interface Breakpoint {
   log?: string;
   /** Not of the user: the watches of the debug configuration are set here */
   is_start?: boolean;
-  /** The same if it is at the first statement of this procedure, because the language has none for the call itself: C */
-  loop_procedure?: string;
+  /** The same: those of this procedure, when it is called. Empty: the main procedure */
+  procedure?: string;
+  /** It is at the first statement of the procedure, because the language has none for the call itself: C */
+  is_loop?: boolean;
+  /** The host program sets these watches by itself, so it doesn't tell these stops */
+  is_quiet?: boolean;
   /** How often the program has stopped there */
   passes?: number;
   /** The same in OPM CL: the watches can only be set at the first statement with code, so a breakpoint is set there */
@@ -124,6 +136,13 @@ interface Breakpoint {
   is_entry?: boolean;
   /** What the user has entered. If VS Code sends it again, the hits are kept */
   key: string;
+}
+
+/** What the listing of an SQL routine tells */
+interface SqlListing {
+  variables: SqlVariable[] | undefined;
+  /** See listing_ccsids */
+  ccsids: Map<string, number>;
 }
 
 interface BreakpointOptions {
@@ -250,6 +269,11 @@ function entry_key({ module, name }: EntryProcedure): string {
   return `${module}|${name}`;
 }
 
+/** Event for the extension, not part of DAP: the job waits for the answer to a message */
+export const JOB_WAITS = "i-debugger.waits";
+/** The source of a view can't be read: a stream file, a member (both seen on 7.5), and an OPM program. Also if it is only a copybook */
+const SOURCE_GONE = ["CPF9598", "CPF9565", "CPF9588"];
+
 export class DebugSession {
   private seq = 1;
   private host: HostClient | undefined;
@@ -304,9 +328,13 @@ export class DebugSession {
   private readonly thread_ids: string[] = [];
   private threads: { id: number, name: string }[] = [];
   private readonly variables: Variables;
-  private readonly sql_modules = new Map<string, Promise<SqlVariable[] | undefined>>();
-  /** The lines of their debug views */
-  private readonly sql_sources = new Map<number, Promise<string[]>>();
+  private readonly sql_modules = new Map<string, Promise<SqlListing | undefined>>();
+  /** The lines of the debug views that were needed so far */
+  private readonly texts = new Map<number, Promise<string[]>>();
+  /** Views whose source IBM i can't read any more, see needed_listing */
+  private readonly unreadable = new Set<number>();
+  /** The same for some lines of a view: those of a copybook, for example */
+  private readonly missing = new Map<number, Set<number>>();
   /** Files with other statements than their routine: the message comes once */
   private readonly changed_files = new Set<string>();
   private readonly watches: Watches;
@@ -341,7 +369,8 @@ export class DebugSession {
   private is_new_stop = true;
 
   /** The second host program that catches a job at a service entry point */
-  private catcher: HostClient | undefined;
+  private catcher: EntryPoint | undefined;
+  private readonly entry_hosts: EntryHosts;
   private entry: ServiceEntry | undefined;
   /** Takes the first stop of a caught job, undefined = the job is gone */
   private entry_stopped: ((stop: StopInfo | undefined) => void) | undefined;
@@ -365,7 +394,9 @@ export class DebugSession {
       is_source: view => this.views.some(({ index, type }) => index === view && type === "*TEXT"),
       entry_procedure: frame => this.entry_procedure(frame),
       sql_blocks: (view, line) => this.sql_blocks(view, line),
+      sql_ccsids: async view => (await this.sql_listing(view))?.ccsids ?? new Map(),
     };
+    this.entry_hosts = env.entry_hosts ?? new EntryHosts(() => this.env.open_host(), text => this.env.log(`(service entry point) ${text}`));
     this.variables = new Variables(context);
     this.watches = new Watches(context, this.variables);
     this.expect_ready();
@@ -410,7 +441,7 @@ export class DebugSession {
   dispose(): void {
     this.closing = true;
     clearTimeout(this.lost_timer);
-    this.catcher?.close();
+    void this.catcher?.close();
     this.host?.close();
   }
 
@@ -483,6 +514,9 @@ export class DebugSession {
       // ... and of "Change CCSID"
       case "changeCcsid":
         return this.change_ccsid(args.ccsid);
+      // ... and of "Answer Message"
+      case "job":
+        return { job: this.job };
       case "continue":
         this.is_step_out = false;
         this.sql_step = undefined;
@@ -700,43 +734,29 @@ export class DebugSession {
       condition_text: text(options.condition),
     };
     this.attach_arguments = await this.attach_fields(program, args, service_program);
+    if (this.closing)
+      throw new Error("The debug session has ended");
 
     this.expect_caught_job();
-    const catcher = this.catcher = new HostClient(await this.open_channel(), (name, fields) => {
-      if (name === "SEP")
-        this.set_caught(job_name(fields[0]));
-      else if (name === "LOG")
-        this.host_event(name, fields);
-    }, line => this.env.log(`(service entry point) ${line}`));
-    void catcher.closed.then(() => {
-      if (this.catcher === catcher) {
+    const catcher: EntryPoint = this.catcher = this.entry_hosts.add(entry, {
+      caught: job => this.set_caught(job_name(job)),
+      message: fields => this.host_event("LOG", fields),
+      ended: () => {
+        if (this.catcher !== catcher)
+          return;
         this.output("The host program that waits for the service entry point has ended.\n");
         this.catcher = undefined;
         void this.close_host(false).then(() => this.terminate());
-      }
+      },
     });
-    await catcher.request("HELLO", [], START_TIMEOUT);
-    await catcher.request("SEPSTART", [entry.type, entry.program]);
-    const [view, line, procedure] = (await this.find_entry(catcher, entry.procedure)).fields;
-    entry.procedure = procedure;
-    await catcher.request("SEP", [view, line, entry.user]).catch(error => {
+    await catcher.start().catch(error => {
       // IBM i allows only one session at a time for a procedure and a user (seen on 7.5)
-      throw error instanceof HostError && error.message_id === "CPF7102" ? new Error(`IBM i can't wait for a call of ${procedure} by ${entry.user}. `
+      throw error instanceof HostError && error.message_id === "CPF7102" ? new Error(`IBM i can't wait for a call of ${catcher.procedure} by ${entry.user}. `
         + `Most likely, another debug session or an entry of the view "Service Entry Points" already waits for it: end that one first, or wait for another user profile. ${error.message}`) : error;
     });
+    const procedure = entry.procedure = catcher.procedure;
     this.entry = entry;
     this.output(`Waiting until a job of ${entry.user} calls ${entry.program} (${procedure})\n`);
-  }
-
-  /** The names of most languages are in upper case, but not those of C */
-  private async find_entry(catcher: HostClient, procedure: string) {
-    try {
-      return await catcher.request("ENTRY", [procedure]);
-    } catch (error) {
-      if (!(error instanceof HostError) || procedure === procedure.toUpperCase())
-        throw error;
-      return catcher.request("ENTRY", [procedure.toUpperCase()]);
-    }
   }
 
   /** View and line of all procedures of this name, and where a call starts. Several modules can have one */
@@ -778,7 +798,7 @@ export class DebugSession {
    * that, IBM i stops it again at the same line, now in the second one. VS Code gets the session
    * only then, so it can set its breakpoints while the job waits.
    */
-  private async debug_caught_job(entry: ServiceEntry, catcher: HostClient): Promise<void> {
+  private async debug_caught_job(entry: ServiceEntry, catcher: EntryPoint): Promise<void> {
     const next_stop = () => new Promise<StopInfo | undefined>(resolve => { this.entry_stopped = resolve; });
     try {
       for (;;) {
@@ -791,12 +811,12 @@ export class DebugSession {
         const first_stop = next_stop();
         await this.open_host();
         await this.attach_to_job(false, this.attach_arguments);
-        await catcher.request("GO");
+        await catcher.go();
         let stop = await first_stop;
         if (stop && entry.condition)
           stop = await this.wait_for_parameters(stop, next_stop);
         if (!stop)
-          await catcher.request("SEPNEXT");
+          await catcher.next();
         if (stop && entry.condition && !await this.is_met(entry.condition, stop)) {
           this.output(`Job ${this.job} doesn't meet the condition. Waiting for the next call\n`);
           stop = await this.watch_job(stop, entry.condition, entry.condition_text, entry.procedure, catcher, next_stop);
@@ -841,7 +861,7 @@ export class DebugSession {
    * IBM i doesn't catch a job a second time. So a breakpoint with the condition watches its next
    * calls, until another job is caught. Returns the stop if the condition is met.
    */
-  private async watch_job(first: StopInfo, condition: Condition, text: string, procedure: string, catcher: HostClient,
+  private async watch_job(first: StopInfo, condition: Condition, text: string, procedure: string, catcher: EntryPoint,
       next_stop: () => Promise<StopInfo | undefined>): Promise<StopInfo | undefined> {
     const { view, line } = await this.entry_position(first, procedure);
     const view_text = await this.breakpoint_condition(view, line, text).then(({ condition }) => condition, () => text);
@@ -856,7 +876,7 @@ export class DebugSession {
       this.output(`Only the first call of job ${this.job} was checked, because there can be no breakpoint. ${error instanceof Error ? error.message : error}\n`);
       return false;
     });
-    await catcher.request("SEPNEXT");
+    await catcher.next();
     for (;;) {
       const stopped = next_stop();
       await this.request("GO");
@@ -875,7 +895,7 @@ export class DebugSession {
 
   /** The line of a stop can belong to another procedure if no view has the lines of its copybook. Then it is the statement */
   private async entry_position(stop: StopInfo, procedure: string): Promise<{ view: number, line: number }> {
-    const fields = await this.find_entry(this.host!, procedure).then(answer => answer.fields, () => []);
+    const fields = await find_entry(this.host!, procedure).then(answer => answer.fields, () => []);
     if (fields[3] === "*STATEMENT")
       await this.load_added_views([fields]);
     // In SQL, it has gone on to the line where the parameters have values
@@ -928,25 +948,59 @@ export class DebugSession {
   }
 
   private sql_source(view: number): Promise<string[]> {
-    return cached(this.sql_sources, view, () => this.view_text(view)).catch(error => {
+    return this.cached_text(view).catch(error => {
       this.env.log(`Source of view ${view}: ${error}`);
       return [];
     });
   }
 
+  private cached_text(view: number): Promise<string[]> {
+    return cached(this.texts, view, () => this.view_text(view, true));
+  }
+
   /** The lines of a view. In SQL, a comment with several lines is in one line of the view, with its line ends (seen on 7.5) */
-  private async view_text(view: number): Promise<string[]> {
-    return (await this.request("SOURCE", [view])).data.map(([text = ""]) => text.replace(/[\r\n]+/g, " "));
+  private async view_text(view: number, with_notice = false): Promise<string[]> {
+    const { data } = await this.request("SOURCE", [view]);
+    const missing = data.flatMap(([, is_missing], index) => is_missing ? [index + 1] : []);
+    if (with_notice && missing.length > 0) {
+      const files = new Set(await this.missing_files(view, missing));
+      if (!this.missing.has(view))
+        this.output(`${missing.length} lines of the source of module ${this.views_by_index.get(view)?.module} can't be read${files.size > 0 ? `: ${[...files].join(", ")}` : ""}.${this.listing_for(view) === undefined ? "" : " For positions in them, the listing is shown."}\n`);
+      this.missing.set(view, new Set(missing));
+    }
+    return data.map(([text = ""]) => text.replace(/[\r\n]+/g, " "));
+  }
+
+  /** The files of these lines */
+  private async missing_files(view: number, lines: number[]): Promise<string[]> {
+    const segments = await this.view_segments(view);
+    return lines.map(line => view_to_file(segments, line).file).filter(Boolean);
+  }
+
+  private is_readable(view: number, line: number): boolean {
+    return !this.unreadable.has(view) && !this.missing.get(view)?.has(line);
+  }
+
+  /** The message of this job has its answer. If the job waits for another one, that is told again */
+  message_answered(job: string): void {
+    if (this.host && this.job.toUpperCase() === job.toUpperCase())
+      void this.request("WAITS").catch(error => this.env.log(`WAITS: ${error}`));
   }
 
   /** The variables of an SQL routine, also before it runs. Undefined for all other modules. */
-  private sql_declarations(view: number): Promise<SqlVariable[] | undefined> {
+  private async sql_declarations(view: number): Promise<SqlVariable[] | undefined> {
+    return (await this.sql_listing(view))?.variables;
+  }
+
+  private sql_listing(view: number): Promise<SqlListing | undefined> {
     const views = this.module_views(view);
     const listing = views.find(({ type }) => type === "*LISTING");
     if (!listing || !is_c(this.language(view)) || !views.some(({ description }) => /\bSQL\b/i.test(description)))
       return Promise.resolve(undefined);
-    return cached(this.sql_modules, this.module_key(view), async () =>
-      sql_variables(listing_variables((await this.view_text(listing.index)).join("\n")))).catch(error => {
+    return cached(this.sql_modules, this.module_key(view), async () => {
+      const text = (await this.view_text(listing.index)).join("\n");
+      return { variables: sql_variables(listing_variables(text)), ccsids: listing_ccsids(text) };
+    }).catch(error => {
       this.env.log(`Listing of ${listing.module}: ${error}`);
       return undefined;
     });
@@ -971,7 +1025,7 @@ export class DebugSession {
     const host = this.detached = this.host;
     this.host = undefined;
     if (host)
-      await this.quit(host, false);
+      await host.quit(false);
     this.ended = this.attached = false;
     this.set_views([]);
     this.is_bound_known = this.is_called_known = false;
@@ -980,7 +1034,9 @@ export class DebugSession {
     this.segments.clear();
     this.variables.reset();
     this.sql_modules.clear();
-    this.sql_sources.clear();
+    this.texts.clear();
+    this.unreadable.clear();
+    this.missing.clear();
     this.thread_ids.length = 0;
     this.expect_ready();
   }
@@ -990,7 +1046,7 @@ export class DebugSession {
     if (!catcher)
       return;
     this.catcher = undefined;
-    await this.quit(catcher, false);
+    await catcher.close();
   }
 
   private async attach_to_job(held: boolean, fields: string[]): Promise<void> {
@@ -1029,7 +1085,7 @@ export class DebugSession {
             await this.add_start_breakpoint(start, call, procedure);
           continue;
         }
-        const { fields } = await this.find_entry(host, procedure);
+        const { fields } = await find_entry(host, procedure);
         await this.load_added_views([fields]);
         const [view, , name] = fields;
         const call = call_position(fields);
@@ -1045,7 +1101,7 @@ export class DebugSession {
   private async add_start_breakpoint(list: Breakpoint[], { view, line, is_loop, first }: CallPosition, procedure: string): Promise<void> {
     // From the second call on, a watch that is set at the start of an OPM CL program notices nothing (seen on 7.5 and 7.6)
     const is_opm_cl = this.views_by_index.get(first.view)?.is_opm === true && /^cl/i.test(this.language(first.view));
-    await this.add_breakpoint(list, [], view, line, {}, { is_start: true, loop_procedure: is_loop ? procedure : undefined, first: is_opm_cl && !is_loop ? first : undefined });
+    await this.add_breakpoint(list, [], view, line, {}, { is_start: true, procedure, is_loop, first: is_opm_cl && !is_loop ? first : undefined });
   }
 
   /** The program has stopped where the watches of the debug configuration are set. Returns false if they can only be set at its first statement */
@@ -1071,20 +1127,28 @@ export class DebugSession {
    * 7.5). So it stops when it is called: the host program sets the watches again there and lets it go on.
    */
   private async renew_watches(): Promise<void> {
-    // In a loop, a stop takes much longer here than in the host program, which counts those of a renewal
+    // A stop takes much longer here than in the host program
     const start = this.breakpoint_list(START_BREAKPOINTS);
     for (const breakpoint of [...start]) {
-      const { loop_procedure, passes = 0 } = breakpoint;
-      if (loop_procedure === undefined)
+      const { procedure, is_loop, passes = 0, is_quiet = false } = breakpoint;
+      if (procedure === undefined || breakpoint.first)
         continue;
-      const missing = passes >= PASS_LIMIT ? this.watches.missing(loop_procedure) : [];
-      if (missing.length === 0 && !this.watches.are_renewed(loop_procedure))
+      const { is_covered, is_kept, missing } = this.watches.coverage(procedure, this.module_key(breakpoint.view));
+      const can_be_quiet = is_covered && (missing.length === 0 || is_loop === true && passes >= PASS_LIMIT);
+      if (can_be_quiet === is_quiet)
         continue;
-      await this.remove_breakpoint(start, breakpoint);
-      this.renewed = "";
-      if (missing.length > 0)
-        this.output(`${missing.join(", ")}: can't be watched, and the program comes to the first statement of the ${loop_procedure ? `function ${loop_procedure}` : "main function"} very often. `
+      if (can_be_quiet && missing.length > 0)
+        this.output(`${missing.join(", ")}: can't be watched, and the program comes to the first statement of the ${procedure ? `function ${procedure}` : "main function"} very often. `
           + "To keep it fast, this is only tried again at the next stop.\n");
+      if (can_be_quiet && is_loop && !is_kept) {
+        // That of a renewal replaces it, and the host program counts its stops
+        await this.remove_breakpoint(start, breakpoint);
+        this.renewed = "";
+        continue;
+      }
+      breakpoint.is_quiet = can_be_quiet;
+      breakpoint.host_hit = can_be_quiet ? host_hit_condition(NEVER) : undefined;
+      await this.set_statement_breakpoint(breakpoint);
     }
     const wanted = new Map(this.watches.entries.map(entry => [entry_key(entry), entry]));
     const key = [...wanted.keys()].join();
@@ -1182,7 +1246,9 @@ export class DebugSession {
     // If the procedure has called itself, the first call goes on later, with its variables
     const is_new_call = stop.flags[StopReason.breakpoint] === "1" && calls.length === 1 && this.at_stop(stop).some(({ is_start }) => is_start);
     const is_called = (other: Frame) => frames.some(({ view, procedure }) => procedure === other.procedure && this.module_key(view) === this.module_key(other.view));
-    await this.watches.set_start(frame, main, is_new_call, is_called);
+    // Not in OPM CL: there, the watches are set at another statement
+    const call = stop.flags[StopReason.breakpoint] === "1" ? this.at_stop(stop).find(({ procedure, first }) => procedure !== undefined && !first) : undefined;
+    await this.watches.set_start(frame, main, is_new_call, is_called, call);
   }
 
   /**
@@ -1231,16 +1297,7 @@ export class DebugSession {
       return;
     }
     this.host = undefined;
-    await Promise.all([this.quit(host, end_job && this.attached && !this.ended), this.close_catcher()]);
-  }
-
-  private async quit(host: HostClient, end_job: boolean): Promise<void> {
-    const limit = new Promise<void>(resolve => setTimeout(resolve, 5_000).unref());
-    await Promise.race([
-      host.request("QUIT", [end_job ? "1" : "0"]).then(() => host.closed).catch(() => undefined),
-      limit,
-    ]);
-    host.close();
+    await Promise.all([host.quit(end_job && this.attached && !this.ended), this.close_catcher()]);
   }
 
   private host_closed(): void {
@@ -1266,7 +1323,7 @@ export class DebugSession {
       case "STOP":
         this.stops++;
         clearTimeout(this.lost_timer);
-        forget_pending(this.segments, this.sql_modules, this.sql_sources, this.searches);
+        forget_pending(this.segments, this.sql_modules, this.texts, this.searches);
         this.variables.forget_pending();
         if (this.entry_stopped)
           this.entry_stopped(parse_stop(fields));
@@ -1280,6 +1337,10 @@ export class DebugSession {
         this.ended = true;
         this.set_failed(new Error(`Job ${this.job} has ended`));
         this.output(`Job ${this.job} has ended.\n`);
+        break;
+      case "WAITS":
+        this.output(`Job ${this.job} waits for the answer to a message. Use the command "Answer Message".\n`);
+        this.event(JOB_WAITS, { job: this.job });
         break;
       case "LOG":
         this.output(`${fields.filter(field => field).join(": ")}\n`);
@@ -1377,6 +1438,10 @@ export class DebugSession {
       else
         await this.write_log(log, stop);
     }
+    if (breakpoints === current)
+      for (const breakpoint of current)
+        if (breakpoint.untested)
+          await this.test_condition(breakpoint, stop);
     return is_stop;
   }
 
@@ -1577,16 +1642,57 @@ export class DebugSession {
 
   /** Where a call stack entry is shown: in the view the user has chosen, if that one has the position */
   private async shown_position(frame: Frame): Promise<ChosenView & { line: number }> {
-    const { view, as_text } = this.chosen_views.get(this.module_key(frame.view)) ?? this.default_debug_view(frame.view);
-    if (view !== frame.view) {
-      const line = await this.request("MAP", [...frame_position(frame), view]).then(answer => Number(answer.fields[0]), error => {
-        this.env.log(`Position in view ${view}: ${error}`);
-        return 0;
-      });
-      if (line > 0 && !await this.is_wrong_line(frame, view, line))
-        return { view, as_text, line };
-    }
-    return { view: frame.view, as_text: as_text && view === frame.view, line: frame.line };
+    const chosen = this.chosen_views.get(this.module_key(frame.view));
+    const { view, as_text } = chosen ?? this.default_debug_view(frame.view);
+    const line = await this.line_in_view(frame, view);
+    const shown = line > 0 ? { view, as_text, line } : { view: frame.view, as_text: false, line: frame.line };
+    const listing = chosen ? undefined : await this.needed_listing(frame, shown);
+    const listing_line = listing === undefined ? 0 : await this.line_in_view(frame, listing);
+    return listing !== undefined && listing_line > 0 ? { view: listing, as_text: false, line: listing_line } : shown;
+  }
+
+  /** 0 = the view doesn't have the position */
+  private async line_in_view(frame: Frame, view: number): Promise<number> {
+    if (view === frame.view)
+      return frame.line;
+    const line = await this.request("MAP", [...frame_position(frame), view]).then(answer => Number(answer.fields[0]), error => {
+      this.env.log(`Position in view ${view}: ${error}`);
+      return 0;
+    });
+    return line > 0 && !await this.is_wrong_line(frame, view, line) ? line : 0;
+  }
+
+  /**
+   * The listing of the module, if there is no local file and IBM i can't read the source any more. Only the text of the
+   * first entry of a call stack is read for this, VS Code needs it anyway. For the others, see source.
+   */
+  private async needed_listing(frame: Frame, { view, line }: { view: number, line: number }): Promise<number | undefined> {
+    const listing = this.listing_for(view);
+    if (listing === undefined)
+      return undefined;
+    const { file } = view_to_file(await this.view_segments(view), line);
+    if (file && !this.client_source(view, file))
+      await this.find_local_file(view, file);
+    if (this.client_source(view, file))
+      return undefined;
+    if (!this.unreadable.has(view) && this.stop && (await this.load_frames(this.stop, frame.thread)).find(entry => entry.view >= 0) === frame)
+      await this.cached_text(view).catch(error => this.is_source_gone(view, error));
+    return this.is_readable(view, line) ? undefined : listing;
+  }
+
+  /** For a view with a source */
+  private listing_for(view: number): number | undefined {
+    return this.views_by_index.get(view)?.type === "*TEXT" ? this.module_views(view).find(({ type }) => type === "*LISTING")?.index : undefined;
+  }
+
+  /** Is this the error for a source that was deleted, or that the user has no authority to? */
+  private is_source_gone(view: number, error: unknown): boolean {
+    if (!(error instanceof HostError) || !SOURCE_GONE.includes(error.message_id))
+      return false;
+    if (!this.unreadable.has(view) && this.listing_for(view) !== undefined)
+      this.output(`The source of module ${this.views_by_index.get(view)?.module} can't be read, so its listing is shown. ${error.message}\n`);
+    this.unreadable.add(view);
+    return true;
   }
 
   /** For a statement in a copybook, a source view without the copybooks also has a line, but a wrong one */
@@ -1657,7 +1763,9 @@ export class DebugSession {
     const { fields } = await this.request("CCSID", [wanted]);
     const ccsid = Number(fields[0]);
     this.changed_ccsid = wanted;
+    this.texts.clear();
     this.variables.reset();
+    await this.watches.ccsid_changed();
     this.output(`The texts of the job have the CCSID ${ccsid} now${wanted ? "" : ", that of the job"}.\n`);
     if (this.can_invalidate && this.stop)
       this.event("invalidated", { areas: ["variables"] });
@@ -2062,7 +2170,7 @@ export class DebugSession {
 
   /** Set a breakpoint and add it to a list. Old: the breakpoints before, for their hit counts */
   private async add_breakpoint(list: Breakpoint[], old: Breakpoint[], view: number, line: number, options: BreakpointOptions,
-      own: Pick<Breakpoint, "is_start" | "is_entry" | "is_renewal" | "loop_procedure" | "first" | "is_once"> = {}): Promise<Breakpoint> {
+      own: Pick<Breakpoint, "is_start" | "is_entry" | "is_renewal" | "procedure" | "is_loop" | "first" | "is_once"> = {}): Promise<Breakpoint> {
     const [text, hit_text] = [options.condition?.trim() ?? "", options.hitCondition?.trim() ?? ""];
     const hit = hit_text ? parse_hit_condition(hit_text) : undefined;
     const { condition, check } = text ? await this.breakpoint_condition(view, line, text) : { condition: "", check: undefined };
@@ -2073,7 +2181,7 @@ export class DebugSession {
     let position: { line: number, statement: number, hits?: number };
     this.adding = breakpoint;
     try {
-      position = await this.request_breakpoint(breakpoint, true).catch(async error => {
+      position = await this.request_new_breakpoint(breakpoint).catch(async error => {
         // IBM i can't compare everything that is a number in SQL
         if (!check || !condition || !(error instanceof HostError)
             || !is_own_check(error.message_id, check, this.language(view)) && !await this.sql_declarations(view))
@@ -2129,10 +2237,51 @@ export class DebugSession {
       this.take_hits(view, statement, hits);
   }
 
+  /** The same for a new one. In C, IBM i only tells if the condition is valid, see Breakpoint.untested */
+  private async request_new_breakpoint(breakpoint: Breakpoint): Promise<{ line: number, statement: number, hits?: number }> {
+    const { view, line, check, condition } = breakpoint;
+    if (!check || !condition || !is_c(this.language(view)) || await this.sql_declarations(view))
+      return this.request_breakpoint(breakpoint, true);
+    // The program can stop there before the answer comes
+    breakpoint.untested = condition;
+    breakpoint.condition = "";
+    try {
+      const { fields } = await this.request("BREAK", [view, line, condition]);
+      const position = await this.request_breakpoint(breakpoint, true);
+      return { ...position, hits: fields[2] ? Number(fields[2]) : position.hits };
+    } catch (error) {
+      breakpoint.condition = condition;
+      breakpoint.untested = undefined;
+      throw error;
+    }
+  }
+
+  /** The program is at this breakpoint for the first time, so its types are known, see Breakpoint.untested */
+  private async test_condition(breakpoint: Breakpoint, stop: StopInfo): Promise<void> {
+    const { check, untested = "" } = breakpoint;
+    breakpoint.untested = undefined;
+    const is_wrong = !check || await this.stop_frame(stop).then(frame => this.variables.is_compared_wrong(check, frame)).catch(() => true);
+    if (is_wrong)
+      return;
+    const is_idle = this.queued === 0;
+    const done = this.in_queue(async () => {
+      if (!this.at_statement(breakpoint.view, breakpoint.statement).includes(breakpoint))
+        return;
+      breakpoint.condition = untested;
+      await this.set_statement_breakpoint(breakpoint);
+    }).catch(error => {
+      breakpoint.condition = "";
+      this.env.log(`Condition in line ${breakpoint.line}: ${error}`);
+    });
+    // As in load_new_views
+    if (is_idle)
+      await done;
+  }
+
   /** The host program can only count if IBM i checks the condition. Hits: those of a breakpoint that was replaced */
   private async request_breakpoint(breakpoint: Breakpoint, is_alone: boolean): Promise<{ line: number, statement: number, hits?: number }> {
-    const { view, line, text, condition, host_hit, hits, is_start } = breakpoint;
-    const count = is_alone && !is_start && (!text || condition) ? host_hit : undefined;
+    const { view, line, text, condition, host_hit, hits } = breakpoint;
+    const count = is_alone && (!text || condition) ? host_hit : undefined;
     const was_counted = breakpoint.is_counted;
     // The program can stop there before the answer comes
     breakpoint.is_counted = was_counted || count !== undefined;
@@ -2237,17 +2386,20 @@ export class DebugSession {
     if (!this.stop)
       return false;
     const frame = (await this.load_frames(this.stop, thread || this.stop.thread).catch(() => [])).find(({ view }) => view >= 0);
-    if (frame === undefined || !this.module_views(frame.view).some(({ description }) => /\bSQL\b/i.test(description))
-        || (await this.shown_position(frame)).view !== frame.view)
+    if (frame === undefined || !this.module_views(frame.view).some(({ description }) => /\bSQL\b/i.test(description)))
       return false;
-    return this.routine_views().includes(frame.view) || is_embedded_sql(await this.shown_text(frame));
+    const { view } = await this.shown_position(frame);
+    if (view !== frame.view && this.is_readable(frame.view, frame.line))
+      return false;
+    return this.routine_views().includes(view) || is_embedded_sql(await this.shown_text(frame));
   }
 
   /** The current line. A local file is there already, but a long source takes some time to come from IBM i */
   private async shown_text(frame: Frame): Promise<string> {
     const { source, line } = await this.describe_frame(frame);
     const file = source?.path ? await this.env.read_file(source.path).catch(() => undefined) : undefined;
-    return (file === undefined ? (await this.sql_source(frame.view))[frame.line - 1] : file.split(/\r?\n/)[line - 1]) ?? "";
+    const shown = await this.shown_position(frame);
+    return (file === undefined ? (await this.sql_source(shown.view))[shown.line - 1] : file.split(/\r?\n/)[line - 1]) ?? "";
   }
 
   /** At the end of a step in SQL: is it a line like THEN? */
@@ -2351,7 +2503,31 @@ export class DebugSession {
     const view = this.views.find(entry => is_same_source(entry.reference, reference));
     if (!view)
       throw new Error("This source is from another debug session");
-    return { content: (await this.view_text(view.index)).join("\n") };
+    try {
+      const is_new = !this.missing.has(view.index);
+      const lines = [...await this.cached_text(view.index)];
+      const missing = [...this.missing.get(view.index) ?? []];
+      // The first line of every gap tells which file is missing
+      const files = await this.missing_files(view.index, missing);
+      missing.forEach((line, index) => {
+        if (index === 0 || missing[index - 1] !== line - 1 || files[index] !== files[index - 1])
+          lines[line - 1] = `(This part of the source can't be read${files[index] ? `: ${files[index]}` : ""})`;
+      });
+      if (is_new && missing.length > 0)
+        this.show_listing(view.index);
+      return { content: lines.join("\n") };
+    } catch (error) {
+      if (!this.unreadable.has(view.index) && !this.chosen_views.has(this.module_key(view.index)) && this.is_source_gone(view.index, error))
+        this.show_listing(view.index);
+      throw error;
+    }
+  }
+
+  /** An entry further down in the call stack can't be shown in the source: VS Code reads the call stack again, now with the listing */
+  private show_listing(view: number): void {
+    const is_needed = this.frames.some(frame => this.module_key(frame.view) === this.module_key(view));
+    if (is_needed && !this.chosen_views.has(this.module_key(view)) && this.listing_for(view) !== undefined && this.can_invalidate && this.stop)
+      this.event("invalidated", { areas: ["stacks"] });
   }
 
   private async evaluate(args: Record<string, unknown>): Promise<unknown> {

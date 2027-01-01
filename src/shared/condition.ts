@@ -153,6 +153,52 @@ function hit_condition(text: string): { operator: string, number: number } {
   return { operator: OPERATORS[operator] ?? operator ?? "=", number };
 }
 
+/** The other operator if both sides are exchanged */
+const MIRRORED: Record<string, string> = { "=": "=", "<>": "<>", "<": ">", ">": "<", "<=": ">=", ">=": "<=" };
+
+/** A comparison with a number, a text or another variable that the host program can check, for example EQ COUNT N 5. Format: of the variable */
+export function host_comparison({ left, operator, right }: Comparison, format = ""): string[] | undefined {
+  const [a, b] = [literal_value(left), literal_value(right)];
+  if (!MIRRORED[operator] || a !== undefined && b !== undefined)
+    return undefined;
+  if (a !== undefined)
+    return host_comparison({ left: right, operator: MIRRORED[operator], right: left }, format);
+  // A format of the debugger like  NAME :X  changes the value
+  if (left.includes(":") || b === undefined && right.includes(":"))
+    return undefined;
+  return [HOST_OPERATORS[operator], format ? `${left} ${format}` : left, b === undefined ? "V" : is_text(right) ? "T" : "N", b ?? right];
+}
+
+export interface HostChecks {
+  /** The operators AND and OR come after both sides */
+  checks: string[];
+  /** If they are met, the whole condition is met, too */
+  is_complete: boolean;
+}
+
+/**
+ * What a condition needs at least, for the host program: if this isn't met, the condition isn't met either. Undefined:
+ * there is nothing that the host program can check.
+ */
+export async function host_checks(condition: Condition, check: (comparison: Comparison) => Promise<string[] | undefined>): Promise<HostChecks | undefined> {
+  if (!("join" in condition)) {
+    const checks = await check(condition);
+    return checks && { checks, is_complete: true };
+  }
+  const parts: HostChecks[] = [];
+  for (const part of condition.parts) {
+    const checks = await host_checks(part, check);
+    if (checks)
+      parts.push(checks);
+    else if (condition.join === "OR")
+      return undefined;
+  }
+  return parts.length === 0 ? undefined : {
+    checks: parts.map(({ checks }) => checks).reduce((all, part) => [...all, ...part, condition.join]),
+    is_complete: parts.length === condition.parts.length && parts.every(({ is_complete }) => is_complete),
+  };
+}
+
 /** The names and expressions that a condition compares, without literals */
 export function condition_operands(condition: Condition): string[] {
   return "join" in condition ? condition.parts.flatMap(condition_operands)
@@ -207,11 +253,11 @@ export async function check_condition(condition: Condition, value: (operand: str
 async function text_order(left: string, right: string, bytes: (text: string) => Promise<string | undefined>): Promise<number> {
   const [a, b] = [[...left.trimEnd()], [...right.trimEnd()]];
   let at = 0;
-  while (at < a.length && a[at] === b[at])
-    at++;
-  if (at === a.length && at === b.length)
-    return 0;
   // The shorter one is filled up with blanks
+  while (at < Math.max(a.length, b.length) && (a[at] ?? " ") === (b[at] ?? " "))
+    at++;
+  if (at >= Math.max(a.length, b.length))
+    return 0;
   const [x, y] = [a, b].map(text => (text[at - 1] ?? "") + (text[at] ?? " "));
   const [first = x, second = y] = await Promise.all([bytes(x), bytes(y)]);
   return first < second ? -1 : first > second ? 1 : 0;
@@ -281,8 +327,18 @@ export function check_sql_quotes(condition: string): void {
  */
 export function is_own_check(message_id: string, condition: Condition, language: string): boolean {
   if (is_c(language))
-    return ["CPF8E03", "CPF7E2A"].includes(message_id) && has_text(condition);
+    return ["CPF8E03", "CPF7E2A"].includes(message_id) && has_text(condition) || message_id === "CPF7E2B";
   return message_id === "CPF7E15" && "join" in condition && ["clp", "cbl", "rpg"].includes(language);
+}
+
+/** Has the condition a comparison for which this is true? */
+export async function has_comparison(condition: Condition, is_wanted: (comparison: Comparison) => Promise<boolean>): Promise<boolean> {
+  if (!("join" in condition))
+    return is_wanted(condition);
+  for (const part of condition.parts)
+    if (await has_comparison(part, is_wanted))
+      return true;
+  return false;
 }
 
 function has_text(condition: Condition): boolean {

@@ -36,7 +36,7 @@
 #include <qtedmpv.h>
 
 /* The extension installs the host program again if the version is not the one it needs */
-#define HOST_VERSION   "0.5.3"
+#define HOST_VERSION   "0.5.4"
 #define PROGRAM_NAME   "IDBG"
 
 /* The parts are included, so that they stay one module: they share static variables */
@@ -48,6 +48,7 @@
 #include "commands.c"
 #include "variables.c"
 #include "run.c"
+#include "conditions.c"
 #include "entries.c"
 #include "bound.c"
 
@@ -168,6 +169,10 @@ static void process_line(const char *utf8, int len)
     cmd_unwatch(id, f);
   else if (strcmp(f[1], "WCOUNT") == 0)
     cmd_count_watch(id, f);
+  else if (strcmp(f[1], "WCOND") == 0)
+    cmd_watch_condition(id, f);
+  else if (strcmp(f[1], "WKEEP") == 0)
+    cmd_keep_watch(id, f);
   else if (strcmp(f[1], "VARS") == 0)
     cmd_variables(id, f);
   else if (strcmp(f[1], "SEPSTART") == 0)
@@ -176,8 +181,12 @@ static void process_line(const char *utf8, int len)
     cmd_entry(id, f);
   else if (strcmp(f[1], "SEP") == 0)
     cmd_service_entry(id, f);
-  else if (strcmp(f[1], "SEPNEXT") == 0) {      /* catch one more job */
-    g_caught = 0;
+  else if (strcmp(f[1], "SEPNEXT") == 0)
+    cmd_next_service_entry(id, f);
+  else if (strcmp(f[1], "SEPEND") == 0)
+    cmd_end_service_entry(id, f);
+  else if (strcmp(f[1], "WAITS") == 0) {        /* tell it again: the client has answered the message */
+    g_waits = 0;
     send_ok(id);
   }
   else if (strcmp(f[1], "PAUSE") == 0)
@@ -460,6 +469,8 @@ static int handle_stop(char *argv[])
   int    is_replaced;               /* the condition of the breakpoint was replaced for a step out or an old watch */
   int    is_unchecked;              /* the same, only for an old watch */
   int    is_other_part = 0;         /* of the statement where it has stopped before */
+  int    is_other_thread = 0;       /* the client sets the watches for this call, see keep_watches */
+  check_t       met = NOT_SURE;    /* the condition of the watch */
   watch_t      *watch = NULL;
   error_code_t ec;
   line_t line;
@@ -560,11 +571,13 @@ static int handle_stop(char *argv[])
     /* The variable doesn't exist any more: its procedure has ended, or its storage is gone */
     if (watch != NULL)
       clear_watch(watch, &ec);
-    event(&line, "UNWATCH");
-    put_int(&line, watch != NULL ? watch->client : 0);
-    if (watch != NULL && watch->counter.kind != HIT_NONE)
-      put_int(&line, watch->counter.hits);
-    send_line(&line);
+    if (watch == NULL || !watch->is_kept) {
+      event(&line, "UNWATCH");
+      put_int(&line, watch != NULL ? watch->client : 0);
+      if (watch != NULL && watch->counter.kind != HIT_NONE)
+        put_int(&line, watch->counter.hits);
+      send_line(&line);
+    }
     reason[4] = reason[5] = '0';
     watch = NULL;
     if (memchr(reason, '1', 7) == NULL)
@@ -587,6 +600,13 @@ static int handle_stop(char *argv[])
   if (g_line_step.is_open && memchr(reason, '1', 7) == NULL && g_pause == PAUSE_NONE)
     return 0;
 
+  if (watch != NULL && reason[4] == '1' && is_program_gone(watch)) {
+    reason[4] = '0';
+    watch = NULL;
+    if (memchr(reason, '1', 7) == NULL && g_pause == PAUSE_NONE)
+      return 0;                     /* a step goes on by itself */
+  }
+
   /* A new call of the procedure sets the first value of a local variable before its first line. There can also be a */
   /* breakpoint for the call, or a step ends there: that is still a stop.                                           */
   if (watch != NULL && reason[4] == '1' && view >= 0 && reason[0] != '1' && is_procedure_entry(view, statement_line)
@@ -597,8 +617,20 @@ static int handle_stop(char *argv[])
       return 0;                     /* a step goes on by itself. In a loop, there can be no other stop for a pause */
   }
 
+  if (reason[1] == '1' && reason[0] != '1')
+    is_other_thread = keep_watches(view, statement_line);
+
+  if (watch != NULL && reason[4] == '1')
+    met = check_watch(watch);
+  if (met == NOT_MET) {
+    reason[4] = '0';
+    watch = NULL;
+    if (memchr(reason, '1', 7) == NULL && g_pause == PAUSE_NONE)
+      return 0;                     /* a step goes on by itself */
+  }
+
   /* The hit count of a watch, as for a breakpoint below */
-  if (watch != NULL && reason[4] == '1' && watch->counter.kind != HIT_NONE) {
+  if (watch != NULL && reason[4] == '1' && watch->counter.kind != HIT_NONE && (!watch->counts_met || met == MET)) {
     watch_hits = ++watch->counter.hits;
     if (!is_count_met(&watch->counter)) {
       reason[4] = '0';
@@ -678,7 +710,7 @@ static int handle_stop(char *argv[])
     g_counters[i].hits++;
     if (is_count_met(&g_counters[i])) {
       hits = g_counters[i].hits;
-    } else {
+    } else if (!is_other_thread) {
       reason[1] = '0';
       if (memchr(reason, '1', 7) == NULL && g_pause == PAUSE_NONE)
         return 0;                   /* a step goes on by itself */
@@ -748,17 +780,29 @@ static int service_entry_handler(char *argv[])
   char   user[11];
   char   number[7];
   char   job[29];
+  char   pgm[11];
+  char   lib[11];
+  char   type[11];
+  char   name[22];
+  int    program;
   line_t line;
 
-  if (g_quit || g_caught)
+  from_api(pgm, argv[1], 10);
+  from_api(lib, argv[1] + 10, 10);
+  from_api(type, argv[2], 10);
+  sprintf(name, "%s/%s", lib, pgm);
+  program = find_program(type, name);
+  if (g_quit || program < 0 || !g_programs[program].is_entry || g_programs[program].is_caught)
     return 0;
-  g_caught = 1;
+  g_programs[program].is_caught = 1;
   from_api(user, argv[5], 10);
   from_api(part, argv[5] + 10, 10);
   from_api(number, argv[5] + 20, 6);
   sprintf(job, "%s/%s/%s", number, user, part);
   event(&line, "SEP");
   put(&line, job);
+  put(&line, type);
+  put(&line, name);
   send_line(&line);
   command_loop(ST_READY);
   return 0;

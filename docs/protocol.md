@@ -16,7 +16,7 @@ The extension starts `env -i QIBM_MULTI_THREADED=N system -ebs "CALL PGM(IDEBUGG
 | `ATTACH` | job, held (0/1), update production files (0/1), programs, service programs, CCSID (empty: that of the job, see [CCSID of the job](#ccsid-of-the-job)). Lists are comma separated. If `STRDBG` refuses a program of an active job, `IDBG` leaves it out, see [Refused programs](#refused-programs) | |
 | `VIEWS` | | one data line per view: index, program, library, type, module, view type (`*TEXT`, `*LISTING` or `*STATEMENT`), description, language as a file extension (`rpgle`, `clle`, ..., empty = unknown) |
 | `FILES` | view | one data line per segment: file index, file, first line, number of lines |
-| `SOURCE` | view | one data line per source line |
+| `SOURCE` | view | one data line per source line. A second field `1`: this line can't be read, for example because its copybook was deleted. If that is true for all lines, the answer is the error of IBM i |
 | `MAP` | view, line (or `line:scope`), other view of the same module | line of the other view, 0 = it doesn't show this position |
 | `BREAK` | view, line, condition (optional, for example `COUNT = 5`), hit count (optional: `EQ`, `NE`, `LT`, `LE`, `GT`, `GE` or `MOD` and a number, for example `GE 10`), number of hits so far | line the breakpoint really is on, its line in the statement view. If it replaces one with a hit count: the number of hits of that one |
 | `CLEAR` | view, line | line, line in the statement view, number of hits if it had a hit count |
@@ -26,14 +26,16 @@ The extension starts `env -i QIBM_MULTI_THREADED=N system -ebs "CALL PGM(IDEBUGG
 | `FIELDS` | view | one data line per name of a field in the files that the program uses |
 | `MEMBER` | library (empty = library list of the debugged job), file, member | one data line per line of the source member |
 | `CCSID` | CCSID for the texts of the debugged job from now on, 0 = that of the job | the CCSID that is used now |
-| `EVAL` | expression, view and line (optional: the scope, for example a caller), thread (optional), `ALL` (optional: read more than 65535 characters; `ALL 70000`: only so many bytes of a text with a fixed length) | data lines: name, value, state, see [Long values](#long-values) |
+| `EVAL` | expression, view and line (optional: the scope, for example a caller), thread (optional), `ALL` (optional: read more than 65535 characters; `ALL 70000`: only so many bytes of a text with a fixed length), CCSID of a text that is read with format `:s` (optional: the debugger doesn't know it) | data lines: name, value, state, see [Long values](#long-values) |
 | `PART` | first part of an expression that is too long for one field. The next `EVAL` puts all parts in front of its own expression | |
 | `SIZE` | variable, view, line, thread | `FIXED`, `VARYING` or empty (no text), bytes with those of the length, CCSID, see [Assign a text](#assign-a-text) |
-| `CHECK` | text, `1` = with the bytes | number of bytes in the CCSID of the job, and with `1` the first 32 of them in hexadecimal. An error if the job doesn't have all characters |
-| `TEXT` | variable, view, line, thread, offset and end with a blank between them, text | number of bytes. Writes the bytes of a text into a variable the debugger has no assignment for: a `char` array in C, or a text with `CCSID(*HEX)` |
+| `CHECK` | text, `1` = with the bytes, CCSID (optional) | number of bytes in the CCSID of the job, and with `1` the first 32 of them in hexadecimal. An error if the job doesn't have all characters. With a CCSID, it counts for this one, and the text is in hexadecimal, as for `TEXT` |
+| `TEXT` | variable, view, line, thread, offset and end with a blank between them, text | number of bytes. Writes the bytes of a text into a variable the debugger has no assignment for: a `char` array in C, or a text with `CCSID(*HEX)`. With a CCSID behind the end, the text is converted to it. It is then sent as the hexadecimal digits of its UTF-8 bytes, because the job may not have all characters |
 | `WATCH` | variable, view and line (the scope), thread (empty for a global variable), local variable (0/1) | number of the watch, watched bytes, size of the variable |
 | `UNWATCH` | number of the watch. After an error, `IDBG` ignores this watch | number of hits if it had a hit count |
-| `WCOUNT` | number of the watch, hit count as for `BREAK` (empty = none), number of hits so far | number of hits of the last hit count |
+| `WCOUNT` | number of the watch, hit count as for `BREAK` (empty = none), number of hits so far, `1` = only count the changes that certainly meet `WCOND` | number of hits of the last hit count |
+| `WCOND` | number of the watch, view, line, checks (empty = none) | `IDBG` doesn't send the stops that certainly don't meet the checks, see [Watches](#watches) |
+| `WKEEP` | number of the watch of a local variable, view, line of the statement view of its module where its procedure is called | `IDBG` sets the watch again there in every call. The client needs a breakpoint at this line, usually with the hit count `LT 0` |
 | `THREADS` | | one data line per thread: thread, initial thread (0/1), state (0 = runs, 1 = stopped, 2 = waits for the stopped one) |
 | `STACK` | thread (optional) | one data line per call stack entry, the current position first: program, library, module, procedure, statement number, view (-1 = no debug data), line, scope: its line in the statement view (0 = not known) |
 | `VARS` | view, procedure, line and thread (needed for C and C++) | one data line per variable: `LOCAL` or `GLOBAL`, `SCALAR`, `ARRAY`, `STRUCTS` (array of a data structure) or `POINTER` (C and C++), type number of IBM i (for an array of its elements, for a pointer of its target, 0 = unknown), bounds (`1:500,1:3`), name |
@@ -42,15 +44,19 @@ The extension starts `env -i QIBM_MULTI_THREADED=N system -ebs "CALL PGM(IDEBUGG
 | `GO` | | |
 | `SKIP` | | go on after a watch or a breakpoint as if it had not stopped the program: a step or step out goes on |
 | `PAUSE` | | |
+| `WAITS` | | the message of the job was answered: if it waits for another one, there is a new event `E WAITS` |
 | `QUIT` | end the job (0/1) | |
-| `SEPSTART` | `*PGM` or `*SRVPGM`, program | |
+| `SEPSTART` | `*PGM` or `*SRVPGM`, program | `ENTRY` and `SEP` after it are for this program. Can be repeated: for another program, or for the same one after a compilation |
 | `ENTRY` | procedure (empty = main procedure) | view and line of its first statement, procedure, view type. With a name, also one data line with these fields per module that has a procedure of this name; the answer is the first one. An error with the names if the main procedure is not clear. `*`: all procedures that can be the main one, one data line for each. If the statement view has a line for the call of the procedure, two more fields: this view and its line, see [Watches](#watches) |
 | `SEP` | view, line, user | |
-| `SEPNEXT` | | catch one more job |
+| `SEPNEXT` | `*PGM` or `*SRVPGM`, program (empty for all) | catch one more job |
+| `SEPEND` | `*PGM` or `*SRVPGM`, program | don't wait for this program any more |
 
 A view is given by its index. `*TEXT` is the first source view.
 
 A source view without the copybooks has a wrong position for their statements (seen on 7.5): the line of `/include` in RPG, any line of the main source in C and C++. So for a stop and for the call stack, `IDBG` takes another source view of the module if that one shows the statement in a file that the first one doesn't have. It must also have the file of the first one, because SQL programs have views of their generated source, too. If there is no such view and the line belongs to another procedure, `IDBG` takes the listing, which has the line of `#include`.
+
+A view can have lines of several files. If IBM i can't read one of them, `QteRetrieveViewText` returns the lines before it together with the error (CPF9598, CPF9565). The next call starts at the gap and returns no lines, and the last 4 bytes of the message data are the number of lines that are missing (seen on 7.5). `SOURCE` goes on after them.
 
 Without `DBGVIEW(*SOURCE)`, the SQL precompiler leaves a view of its temporary source in `QTEMP/QSQLTEMP...`. It is deleted after the compilation, and `SOURCE` returns CPF9598 (seen on 7.5). So `IDBG` takes the listing for its lines, and this view only if there is no listing.
 
@@ -90,7 +96,7 @@ A line of an SQL routine has 10 to 30 statements of the generated C program. Wit
 
 An SQL statement in RPG, COBOL or C has 2 to 6 statements of the precompiler, all at its first line, in fixed format at its last one (seen on 7.5). The extension uses `LINE` there, too, if the text of the line has `EXEC SQL` or `END-EXEC` and the source view is shown.
 
-IBM i doesn't tell which procedure is the main one, only its module (`QCLRPGMI`). `ENTRY` only looks in this module of the first program of `ATTACH`. It takes the one with the name of the module, then `main`, then the only one. Everything else is an error, also if the module has no debug data. If IBM i doesn't tell the module, or the program has no debug data at all, it looks in all modules, and in all programs.
+IBM i doesn't tell which procedure is the main one, only its module (`QCLRPGMI`). `ENTRY` only looks in this module of the first program of `ATTACH`. A module in RPG with `MAIN(...)` has the procedure `_QRNI_GLOBAL`, a module with the cycle doesn't (seen on 7.5). Then `ENTRY` looks for the name in the control statements of the source or the listing, in the first 500 lines. Otherwise, or if it finds no name there, it takes the one with the name of the module, then `main`, then the only one. Everything else is an error, also if the module has no debug data. If IBM i doesn't tell the module, or the program has no debug data at all, it looks in all modules, and in all programs.
 
 For `stopOnEntry`, the extension sets a breakpoint at the first statement of the main procedure before the first `GO`. If that one isn't known, it asks for `ENTRY *` and sets one in every procedure of the module, or of the program if the module has no debug data: the first call is the start of the program. At this stop, it removes all of them.
 
@@ -149,7 +155,8 @@ If another debug session with the same program starts or ends, every API can fai
 | `E STOP` | stop reasons (10 flags as passed by IBM i), program, library, type, module, statement line, view (-1 = none), line, message ID, message text, thread, number of the watch (0 = none), number of hits if `IDBG` has checked the hit count of the breakpoint, 1 = the client has to check the condition of the breakpoint, see [Watches](#watches), number of hits if `IDBG` has checked the hit count of the watch |
 | `E UNWATCH` | number of a watch that IBM i or `IDBG` has removed, because the variable doesn't exist any more, number of hits if it had a hit count |
 | `E ENDED` | The debugged job has ended |
-| `E SEP` | job that came to the service entry point. It waits for `GO` |
+| `E WAITS` | The program runs, but the job waits for the answer to a message (`MSGW`). Comes once, after two checks with one second between them |
+| `E SEP` | job that came to the service entry point, `*PGM` or `*SRVPGM`, program. The job waits for `GO` |
 | `E LOG` | message ID, text |
 | `E CLOSED` | `ENDDBG` and `ENDSRVJOB` are done |
 
@@ -196,12 +203,17 @@ GO                    --->  handler returns  -------------------------->
 QUIT                  --->  ENDDBG
 ```
 
+If the first `IDBG` still waits for other programs, the extension sends `SEPEND` instead of `QUIT`.
+
 What the system does (seen on 7.5, not documented):
 
 - The attached job stops at the service entry point again, also without a breakpoint. The stop reasons are `0110000000`.
 - `SBREAK ... WHEN condition` is accepted, but a job that comes there waits forever and the handler isn't called. So the extension checks the condition after `STOP`.
 - A job that is serviced isn't caught again. For its next calls, the extension sets a breakpoint with the condition. After `ENDDBG` and `ENDSRVJOB`, a new service entry point catches it again.
 - If the program is compiled again, the service entry point never catches a job any more, and nothing tells that. The view *Service Entry Points* looks at the creation time of the program and sets it again.
+- One debug session can wait for several programs: `STRDBG PGM(*NONE)`, and `SBREAK` for a view of each program. `ADDPGM` isn't needed, and it is refused. The handler gets the name of the program, but not which entry it was, so `IDBG` has only one entry of each program. `EntryHosts.ts` starts another `IDBG` for a second one.
+- While the handler has a job, other jobs wait at their entry points. Their handler calls come after that one has returned, never inside of it.
+- `QteRemoveAllBreakpoints` also removes the service entry point. After a compilation, it can only be set again if the old views are removed with `QteRemoveDebugView` before.
 - SSH allows 10 channels per connection, so there can't be more host programs, and Code for IBM i needs some of them, too.
 - The job in the parameters of the handler is user, name, number. IBM documents name, user, number.
 
@@ -212,12 +224,12 @@ What the system does (seen on 7.5, partly documented):
 - `WATCH` must be alone in a command, so the scope is set with a separate `QUAL` before it. `EVAL %LOCALVARS` needs that, too.
 - Not more than 128 bytes can be watched. Of a larger array in RPG, `WATCH` without a length only takes the first element. Arrays of C are refused; `WATCH *name : length` works.
 - The address is fixed. After the end of a procedure, its storage is used again, and the watch stops the program at any other place. `IDBG` then looks for the procedure in the call stack. If it is gone, `IDBG` removes the watch, sends `UNWATCH` and lets the program run on. A step that is active goes on.
-- There are no conditions. The extension checks them after `STOP` and sends `SKIP` if they are not met. A hit count without a condition is checked by `IDBG` (`WCOUNT`).
+- There are no conditions. The extension checks them after `STOP` and sends `SKIP` if they are not met, which takes about 0.3 seconds. So `IDBG` rules out most changes before (`WCOND`), in 1 to 4 milliseconds. A hit count is checked by `IDBG`, too (`WCOUNT`).
 - If another debug session with the same program starts or ends, IBM i can end the debugging of a job that has a watch. The handler isn't called any more, and the job log of the debugged job has CPF1965, see the [FAQ](FAQ.md). While a job with a watch runs, the extension looks for it, after 5 seconds and then less and less often.
 - C and C++: if the last statement of a function changes the variable, the stop comes after the return and has no statement (statement line 0). From then on, IBM i only notices a change if something else stops the program at the same moment. A step, a pause or a new `WATCH` don't help. What does is a breakpoint in the function that makes the next change, if it was set after the last stop of a watch. So after each stop of a watch in a C module, `IDBG` sets breakpoints at the first statement of its first 100 functions, or sets those again that were used. The client doesn't know them. If they stop the program 2000 times without a change, `IDBG` removes them until the next stop of a watch, with a `LOG`. RPG and COBOL don't need that.
 - A new call of the procedure often gets the same storage. Then the watch stays, but the first value that is set before the first line of the procedure is no stop. CL has no statement of the type 2: there, it is `PGM` in ILE CL and the first statement with code in OPM CL.
 - OPM CL has its variables in automatic storage, so they are local. Those of RPG III and OPM COBOL are global.
-- OPM RPG: after the program has ended with `LR`, its watch stays, but it notices nothing until the debugger stops in the program again.
+- OPM RPG: after the program has ended with `LR`, its watch stays, but it notices nothing until the debugger stops in the program again. IBM i uses the storage for something else, and that can stop the program once more, in its caller (seen on 7.5 and 7.6). `IDBG` doesn't report a stop of a global variable of an OPM program that isn't in the call stack.
 - After the end of an activation group, the watch of a global variable stays, too, but in the next call the variable is at another place. If it is based on a pointer that isn't set yet, `WATCH` fails (CPF8E17). Then `IDBG` tries it again at the first statement of every procedure of the module and at the line where the watch was set, up to 100 times. If it still fails at that line, there is a `LOG`. These breakpoints replace those of the client that have a condition, because they must stop. `STOP` then tells the client to check the condition, and `IDBG` doesn't count the hit. When the watch is set again, the condition is set again, too.
 
 For the last two, the extension sets a breakpoint with the hit count `< 0` at the call of the program, so `IDBG` lets it go on by itself. At this stop, `IDBG` marks the watches of the program and of all service programs as old. It sets each one again as soon as a procedure of its module runs, because `WATCH` fails with CPF8E25 if none of them is in the call stack. Until then, the first 100 procedures of the module have a breakpoint that the client doesn't know. A procedure with a local variable of the same name is left out: there, `WATCH` would take that one. If the expression itself uses a local variable, for example as an index, only the procedure of its scope will do. If the variable is still at the same place, `WATCH` fails with CPF8E2B, and the old watch stays. The new watch has another number on IBM i, but not for the client.
@@ -225,12 +237,22 @@ For the last two, the extension sets a breakpoint with the hit count `< 0` at th
 The breakpoint isn't at the first statement with code, because that can be the head of a loop: then the program would stop at every pass. The statement for the call comes before it, and only once per call (seen on 7.5 and 7.6). It has the type 2 in RPG and ILE COBOL. In CL and OPM, it is line 1 of the statement view, with the type 6. The variables exist there, but local ones get their first values after it.
 
 - C and C++ have no such statement, so the breakpoint is at the first one with code. It has the hit count `= 2000`; then the extension removes it, with a message.
-- For `breakOnChange`, the same breakpoint stops the program in the extension, which sets the watches. In C, the breakpoint above replaces it as soon as all of them are set and global. The same after 20 stops if some can't be set and none is local, with a message: each of these stops takes about 0.3 seconds, and a function can be called often. A local variable needs it in every call.
+- For `breakOnChange`, the same breakpoint stops the program in the extension, which sets the watches. That takes about 0.4 seconds, so it does that only in the first call. Then the breakpoint gets the hit count `< 0`, and `IDBG` does the rest at this stop: it sets old watches of global variables again as above, and those of local variables (`WKEEP`) in every call, which takes about 4 milliseconds (measured with RPG and C on 7.5). If the procedure has called itself, the variable of the first call stays watched. The extension gets the stop if another thread calls the procedure. In C, the breakpoint above replaces it if all watches are global. If some variables can't be watched, the extension tries it again in every call, in C only 20 times, with a message.
 - In C, the first line of `while`, `do` and `for` only stops the program once per call. A loop with `goto` can stop it at every pass.
 - OPM CL: from the second call on, a watch that is set at line 1 notices nothing (seen on 7.5 and 7.6). At this stop, the extension sets another breakpoint at the first statement with code, sets the watches there, and removes it again.
 
 For a global variable, the extension uses the main procedure as the scope if it is in the same module and has no local variable with this name.
 - The stop handler gets the position in another format than for a breakpoint, and the number of lines isn't set.
+
+`WCOND` has what the condition needs at least. `IDBG` ignores a change only if that is certainly not met. In all other cases, also after an error, it sends `STOP`, and the extension checks the whole condition. So a mistake can only cost time, as long as `IDBG` never rules out what the extension would accept. The checks are in one field with tabs between their parts, and `AND` and `OR` come after the two that they join, for example `EQ`, `COUNT`, `N`, `5`, `IF`, `p->size > 3`, `AND`:
+
+- `EQ`, `NE`, `LT`, `LE`, `GT` or `GE`, a variable, a type and a value: `N` with a number, `T` with a text, `V` with another variable. Numbers are compared digit by digit. With more than 15 digits, `IDBG` is not sure, because they can be equal in the extension. Texts are compared byte by byte in the CCSID of the job, and the shorter one is filled up with blanks. `IDBG` converts a text with another CCSID. It is not sure if the job doesn't have all of its characters, or if there are double-byte ones. A text that is no number is compared as a text, also with a number.
+- `SIZE`, a variable with a length, the highest one, and then a comparison as above: a `VARCHAR` in SQL. `IDBG` adds the length to the name (`*SQLP_L2.V_NAME.DAT :s 4`), because there is old data behind it. If the length is higher, nobody has set it yet, and `IDBG` is not sure.
+- `IF` and an expression in C: 0 = not met. The debugger refuses to compare an array of characters or a pointer with a text by `==`, but with `<` and `>` it compares the address (seen on 7.5). So the extension sends `*name :s length` with a comparison as above for a text. It does the same for a `decimal`: compared with a whole number, the debugger ignores its decimals, so `3.25 > 3` is not met. Everything else is refused with CPF7E2B (seen on 7.5).
+
+With `AND`, the extension leaves out the parts that `IDBG` can't check. With `OR`, it sends nothing if there is one of them. For SQL, it adds the check of the indicator, but not the one of the watched variable: SQL sets it after the value.
+
+With a hit count, `IDBG` counts the changes that certainly meet the checks. The extension only asks for that (`WCOUNT` with `1`) if it has left out nothing. If `IDBG` is not sure, it doesn't count and sends `STOP` without a number of hits. If the condition is met then, the extension takes the number of hits back with an empty `WCOUNT`, adds this one, and sends `WCOUNT` again.
 
 ## Long values
 

@@ -2,12 +2,15 @@ import { randomUUID } from "node:crypto";
 import * as vscode from "vscode";
 import { parse_condition } from "../shared/condition";
 import { object_name } from "../shared/names";
+import { Profile } from "../shared/profiles";
 import { entry_configuration, is_same_entry, SERVICE_ENTRY, ServiceEntryPoint } from "../shared/serviceEntry";
 import { BackgroundSession } from "./BackgroundSession";
 
 const KEY = "serviceEntries";
-/** Each one needs a channel of the SSH connection, and a second one while it catches a job. IBM i allows 10 (seen on 7.5), also for Code for IBM i */
-const MAX_ACTIVE = 5;
+/** They share host programs, see EntryHosts. Many more would be a mistake, for example all entries of an old project */
+const MAX_ACTIVE = 50;
+/** Milliseconds: if the connection is lost, all entries fail together */
+const PROBLEM_TIME = 50;
 /** Milliseconds between two looks at the programs, see check_programs */
 const CHECK_TIME = 15_000;
 
@@ -22,6 +25,8 @@ interface Run {
   session?: BackgroundSession;
   /** Creation time of the program */
   created?: string;
+  /** What it waits with */
+  configuration?: vscode.DebugConfiguration;
 }
 
 export interface ServiceEntryTools {
@@ -31,6 +36,7 @@ export interface ServiceEntryTools {
   ensure_host(): Promise<boolean>;
   /** The creation time of the program of each entry */
   created(entries: ServiceEntryPoint[]): Promise<(string | undefined)[]>;
+  profiles(): Map<string, Profile>;
   check_time?: number;
 }
 
@@ -48,6 +54,8 @@ export class ServiceEntries implements vscode.TreeDataProvider<ServiceEntryPoint
   private readonly stopping = new Map<string, Promise<void>>();
   private readonly timer: NodeJS.Timeout;
   private is_checking = false;
+  /** Programs by the text of their problem, until the message is shown */
+  private readonly failed = new Map<string, Set<string>>();
 
   constructor(private readonly context: vscode.ExtensionContext, private readonly tools: ServiceEntryTools) {
     this.timer = setInterval(() => void this.check_programs(), tools.check_time ?? CHECK_TIME);
@@ -67,13 +75,13 @@ export class ServiceEntries implements vscode.TreeDataProvider<ServiceEntryPoint
     return parent ? [] : this.entries;
   }
 
-  getTreeItem({ id, program, procedure, user, condition }: ServiceEntryPoint): vscode.TreeItem {
+  getTreeItem({ id, program, procedure, user, condition, profile }: ServiceEntryPoint): vscode.TreeItem {
     const problem = this.problems.get(id);
     const state = this.runs.get(id)?.state ?? (problem ? "failed" : "off");
     const item = new vscode.TreeItem(procedure ? `${procedure} in ${program}` : program);
     item.id = id;
-    item.description = [TEXTS[state], user, condition].filter(text => text).join("  ·  ");
-    item.tooltip = [item.label, `Jobs of ${user}`, condition && `Condition: ${condition}`, problem].filter(text => text).join("\n");
+    item.description = [TEXTS[state], user, condition, profile && `profile ${profile}`].filter(text => text).join("  ·  ");
+    item.tooltip = [item.label, `Jobs of ${user}`, condition && `Condition: ${condition}`, profile && `Settings of the debug profile ${profile}`, problem].filter(text => text).join("\n");
     item.iconPath = new vscode.ThemeIcon(ICONS[state]);
     item.checkboxState = this.runs.has(id) ? vscode.TreeItemCheckboxState.Checked : vscode.TreeItemCheckboxState.Unchecked;
     item.contextValue = "serviceEntry";
@@ -104,7 +112,7 @@ export class ServiceEntries implements vscode.TreeDataProvider<ServiceEntryPoint
     this.problems.delete(id);
     if (this.runs.size >= MAX_ACTIVE) {
       this.emitter.fire();
-      void vscode.window.showWarningMessage(`Only ${MAX_ACTIVE} service entry points can wait at the same time, because each one needs its own channel of the SSH connection. Switch off another one first.`);
+      void vscode.window.showWarningMessage(`Only ${MAX_ACTIVE} service entry points can wait at the same time. Switch off another one first.`);
       return;
     }
     const run: Run = { state: "starting", turn: 0 };
@@ -152,9 +160,10 @@ export class ServiceEntries implements vscode.TreeDataProvider<ServiceEntryPoint
     if (!is_current())
       return;
     run.created = created;
-    const waiting = run.waiting = this.tools.create_session();
     try {
-      await waiting.start(entry_configuration(this.tools.type, entry), () => void (is_current() && this.debug(entry, run, is_current)),
+      const configuration = run.configuration = this.configuration(entry);
+      const waiting = run.waiting = this.tools.create_session();
+      await waiting.start(configuration, () => void (is_current() && this.debug(entry, run, is_current)),
         text => { if (is_current()) this.fail(entry, run, text || "The host program has ended"); });
     } catch (error) {
       if (is_current())
@@ -168,12 +177,58 @@ export class ServiceEntries implements vscode.TreeDataProvider<ServiceEntryPoint
     }
   }
 
+  private configuration(entry: ServiceEntryPoint): vscode.DebugConfiguration {
+    const profile = entry.profile === undefined ? undefined : this.tools.profiles().get(entry.profile);
+    if (entry.profile !== undefined && !profile)
+      throw new Error(`There is no debug profile "${entry.profile}". Choose another one with Edit Service Entry Point`);
+    return entry_configuration(this.tools.type, entry, profile);
+  }
+
+  /** The debug profiles were changed: those that wait with other settings of their profile start again */
+  async profiles_changed(): Promise<void> {
+    await Promise.all(this.entries.map(async entry => {
+      const run = this.runs.get(entry.id);
+      if (entry.profile === undefined || !run?.configuration || run.state !== "waiting" && run.state !== "starting")
+        return;
+      let configuration: vscode.DebugConfiguration | undefined;
+      try {
+        configuration = this.configuration(entry);
+      } catch {
+        // The entry tells it when it starts again
+      }
+      if (JSON.stringify(configuration) !== JSON.stringify(run.configuration))
+        await this.restart(entry.id);
+    }));
+  }
+
+  /** Before the profile has its new name in the settings */
+  async profile_renamed(name: string, new_name: string): Promise<void> {
+    if (this.entries.some(({ profile }) => profile === name))
+      await this.store(this.entries.map(entry => entry.profile === name ? { ...entry, profile: new_name } : entry));
+  }
+
   private fail(entry: ServiceEntryPoint, run: Run, text: string): void {
     this.runs.delete(entry.id);
     this.problems.set(entry.id, text);
     this.emitter.fire();
     void this.stop_waiting(entry.id, run);
-    void vscode.window.showErrorMessage(`Service entry point ${entry.program}: ${text}`);
+    this.report(entry.program, text);
+  }
+
+  /** One message for all entries that fail for the same reason at the same time */
+  private report(program: string, text: string): void {
+    const programs = this.failed.get(text);
+    if (programs) {
+      programs.add(program);
+      return;
+    }
+    const added = new Set([program]);
+    this.failed.set(text, added);
+    setTimeout(() => {
+      this.failed.delete(text);
+      const names = [...added];
+      void vscode.window.showErrorMessage(`Service entry point${names.length > 1 ? "s" : ""} ${names.slice(0, 5).join(", ")}${names.length > 5 ? ` and ${names.length - 5} more` : ""}: ${text}`);
+    }, PROBLEM_TIME);
   }
 
   /** A job has called the program and waits. VS Code starts a session, which takes it over: see take */
@@ -182,7 +237,7 @@ export class ServiceEntries implements vscode.TreeDataProvider<ServiceEntryPoint
     this.emitter.fire();
     let problem = "";
     try {
-      await vscode.debug.startDebugging(undefined, { ...entry_configuration(this.tools.type, entry), [SERVICE_ENTRY]: entry.id });
+      await vscode.debug.startDebugging(undefined, { ...run.configuration!, [SERVICE_ENTRY]: entry.id });
     } catch (error) {
       problem = ` ${error instanceof Error ? error.message : String(error)}`;
     }
@@ -263,7 +318,7 @@ export class ServiceEntries implements vscode.TreeDataProvider<ServiceEntryPoint
     return picked?.found;
   }
 
-  /** User, procedure and condition. For another program, add another entry */
+  /** User, procedure, condition and the other settings. For another program, add another entry */
   async edit(selected: unknown): Promise<void> {
     const id = (await this.pick(selected, "Edit Service Entry Point"))?.id;
     for (;;) {
@@ -286,11 +341,18 @@ export class ServiceEntries implements vscode.TreeDataProvider<ServiceEntryPoint
             return text.trim() || undefined;
           } },
       ];
-      const picked = await vscode.window.showQuickPick(settings.map(setting => ({ label: setting.label, description: setting.value || `(${setting.fallback})`, setting })), {
+      const picked = await vscode.window.showQuickPick([...settings.map(setting => ({ label: setting.label, description: setting.value || `(${setting.fallback})`, setting })),
+        { label: "Other settings", description: entry.profile ? `of the debug profile ${entry.profile}` : "(none)", setting: undefined }], {
         title: `Edit Service Entry Point: ${entry.program}`, placeHolder: "Choose a setting to change it. Escape closes the list", ignoreFocusOut: true,
       });
       if (!picked)
         return;
+      if (!picked.setting) {
+        const profile = await this.pick_settings();
+        if (profile && profile.name !== entry.profile)
+          await this.replace(entry.id, "profile", profile.name);
+        continue;
+      }
       const { label, prompt, value, field, parse } = picked.setting;
       const check = (text: string) => {
         try {
@@ -303,9 +365,21 @@ export class ServiceEntries implements vscode.TreeDataProvider<ServiceEntryPoint
       const text = await vscode.window.showInputBox({ title: label, prompt, value, ignoreFocusOut: true, validateInput: check });
       if (text === undefined || text === value)
         continue;
-      await this.store(this.entries.map(other => other.id === id ? { ...other, [field]: parse(text) } : other));
-      await this.restart(entry.id);
+      await this.replace(entry.id, field, parse(text));
     }
+  }
+
+  private async replace(id: string, field: string, value: unknown): Promise<void> {
+    await this.store(this.entries.map(other => other.id === id ? { ...other, [field]: value } : other));
+    await this.restart(id);
+  }
+
+  /** The profile with the other settings. Undefined = cancelled */
+  private async pick_settings(): Promise<{ name?: string } | undefined> {
+    const names = [...this.tools.profiles().keys()].sort((a, b) => a.localeCompare(b));
+    const items: (vscode.QuickPickItem & { name?: string })[] = [{ label: "None" }, { label: "", kind: vscode.QuickPickItemKind.Separator }, ...names.map(name => ({ label: name, name }))];
+    return vscode.window.showQuickPick(items, { title: "Other settings", ignoreFocusOut: true,
+      placeHolder: "A debug profile for more programs, watched variables, breaks on value change, ... Its breakpoints are not set" });
   }
 
   /** The entry was changed. A job that is debugged at the moment stays in the debugger: the change counts for the next one */

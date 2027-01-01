@@ -4,17 +4,17 @@ import { readdirSync, readFileSync } from "node:fs";
 import * as path from "node:path";
 import { HOST_FILES, HOST_VERSION, host_checksum, host_check_command, host_state, host_state_sql, install_commands, is_not_authorized } from "../shared/hostProgram";
 import { change_setting, profile_settings, split_list } from "../shared/profileSettings";
-import { breakpoint_changes, free_name, merge_profiles, read_profiles, saved_configuration, start_watches, with_watches } from "../shared/profiles";
-import { check_condition, compare, condition_operands, debugger_condition, host_hit_condition, is_assignment, is_text, literal_value, parse_condition, parse_hit_condition, check_sql_quotes, is_own_check } from "../shared/condition";
+import { breakpoint_changes, free_name, merge_profiles, read_profiles, saved_configuration, start_watches, with_profile, with_watches } from "../shared/profiles";
+import { check_condition, compare, condition_operands, debugger_condition, host_checks, host_comparison, host_hit_condition, is_assignment, is_text, literal_value, parse_condition, parse_hit_condition, check_sql_quotes, is_own_check } from "../shared/condition";
 import { global_names } from "../shared/cSource";
-import { blocks_at, check_sql_names, find_sql_variable, listing_variables, mark_nearest, resolve_sql_names, sql_condition, sql_variables } from "../shared/sqlRoutine";
+import { blocks_at, check_sql_names, find_sql_variable, listing_ccsids, listing_variables, mark_nearest, resolve_sql_names, sql_checks, sql_condition, sql_variables } from "../shared/sqlRoutine";
 import { decimal_format, is_number, is_same_packed, packed, packed_bytes } from "../shared/decimal";
 import { element_of, nested_expression, HOVER_NAMES, hover_range, assignment_groups, base_name, debug_name, element_name, c_text_assignment, completions, is_address, is_hover_name, length_bytes, length_field, log_text, other_character, part_assignments, readable_start, single_literal, text_capacity, text_part, text_units, field_labels, full_path, value_level, value_path, text_assignment, parse_variable, quote, structure_path, tree_level, expression_parts, join_values, whole_value } from "../shared/variables";
 import { test } from "node:test";
 import { copy_members, file_names, opm_names, opm_variables } from "../shared/opmSource";
 import { table_counters } from "../shared/cobolSource";
 import { ccsid_number, find_job_name, host_command, job_name, qualified_name } from "../shared/names";
-import { call_stack_sql, lost_debugging_sql, other_programs, to_active_jobs, to_called_programs, waiting_message, waiting_message_sql } from "../shared/jobs";
+import { call_stack_sql, inquiry_sql, lost_debugging_sql, other_programs, possible_replies, reply_command, reply_problem, to_active_jobs, to_called_programs, to_inquiry, valid_replies_sql, waiting_message, waiting_message_sql } from "../shared/jobs";
 import { is_embedded_sql, is_sql_path, SqlFile } from "../shared/sqlSource";
 import { SQL_FILE, SQL_VIEWS } from "./sqlViews";
 import { decode_field, encode_command, encode_field, parse_line } from "../shared/protocol";
@@ -148,14 +148,73 @@ test("the other programs of a call stack: STRDBG accepts 20 of each type", () =>
   assert.deepEqual([servicePrograms.length, servicePrograms[19]], [20, "L/S19"]);
 });
 
+test("launch.json takes what is missing there from the debug profile", () => {
+  const profile = { configuration: { request: "launch", program: "L/ORDERS", command: "CALL PGM(L/ORDERS) PARM('1')", jobQueue: "L/Q", updateProductionFiles: true, ccsid: 1141 }, breakpoints: [], watch: ["A"],
+    breakOnChange: [{ variable: "B" }] };
+  const base = { type: "i-debugger", name: "n", request: "launch", profile: "p" };
+  const { request: _request, ...settings } = profile.configuration;
+  assert.deepEqual(with_profile(base, profile), { ...base, ...settings, watch: ["A"], breakOnChange: [{ variable: "B" }] });
+  // launch.json comes first. The same when it is done again, for example if the session is restarted
+  const own = { ...base, program: "l/orders", updateProductionFiles: false, watch: ["X"], breakOnChange: [] };
+  const merged = with_profile(own, profile);
+  assert.deepEqual(merged, { ...settings, ...own });
+  assert.deepEqual(with_profile(merged, profile), merged);
+  // The command calls another program, or VS Code asks for the program later
+  for (const program of ["L/OTHER", "${input:program}"])
+    assert.equal("command" in with_profile({ ...base, program }, profile), false);
+
+  // Another way to start
+  const attach = { ...base, request: "attach", job: "${command:pickJob}" };
+  assert.deepEqual(with_profile(attach, { ...profile, watch: [], breakOnChange: undefined }), { ...attach, program: "L/ORDERS", updateProductionFiles: true, ccsid: 1141 });
+  const waits = { configuration: { request: "attach", program: "L/P", serviceEntryPoint: { user: "ME" } }, breakpoints: [], watch: [] };
+  assert.equal("serviceEntryPoint" in with_profile(attach, waits), false);
+  assert.deepEqual(with_profile({ ...base, request: "attach" }, waits), { ...base, ...waits.configuration });
+  const active = { configuration: { request: "attach", program: "L/P", job: "${command:pickJob}", stopOnAttach: true }, breakpoints: [], watch: [] };
+  assert.deepEqual(with_profile({ ...base, request: "attach", serviceEntryPoint: true }, active), { ...base, request: "attach", serviceEntryPoint: true, program: "L/P" });
+});
+
 test("queries about a job only accept its name", () => {
-  for (const sql of [call_stack_sql, waiting_message_sql]) {
+  for (const sql of [call_stack_sql, waiting_message_sql, (job: string) => inquiry_sql(job, true), (job: string) => inquiry_sql(job, false)]) {
     assert.match(sql("123456/me/orders"), /'123456\/ME\/ORDERS'/);
     assert.throws(() => sql("123456/ME/A')) --"));
   }
   assert.equal(waiting_message([{ MESSAGE_ID: "RNQ0102", MESSAGE_TEXT: "Attempt to divide by zero " }]), "RNQ0102: Attempt to divide by zero");
   assert.equal(waiting_message([{ MESSAGE_ID: null, MESSAGE_TEXT: "Go on?" }]), "Go on?");
   assert.equal(waiting_message([]), undefined);
+});
+
+/** As QSYS2.MESSAGE_QUEUE_INFO returns it on 7.5 */
+const INQUIRY = { MESSAGE_QUEUE_LIBRARY: "QSYS", MESSAGE_QUEUE_NAME: "QSYSOPR", MESSAGE_KEY: "00009CB0", MESSAGE_ID: "RNQ0102", MESSAGE_TEXT: "Attempt to divide by zero (C G D F).",
+  MESSAGE_FILE_LIBRARY: "QSYS", MESSAGE_FILE_NAME: "QRNXMSG", MESSAGE_SECOND_LEVEL_TEXT: "&N Cause . . . . . :   RPG procedure A in program L/A at statement 6 tried to divide by zero. &N Possible choices"
+    + " for replying to message . . . . . . . . . . . . . . . :   &B D -- Obtain RPG formatted dump. &B S -- Obtain system dump. &B G -- Continue processing at *GETIN. &B C -- Cancel. &B F -- Obtain full formatted dump." };
+
+test("the message that a job waits for, and its answers", () => {
+  const inquiry = to_inquiry([INQUIRY])!;
+  assert.deepEqual([inquiry.queue, inquiry.key, inquiry.message_file], ["QSYS/QSYSOPR", "00009CB0", "QSYS/QRNXMSG"]);
+  assert.match(inquiry_sql("123456/me/orders", false), /MESSAGE_QUEUE_NAME IN \('QSYSOPR', 'ME'\)/);
+  assert.match(valid_replies_sql(inquiry), /MESSAGE_FILE_LIBRARY = 'QSYS' AND MESSAGE_FILE = 'QRNXMSG' AND MESSAGE_ID = 'RNQ0102'/);
+
+  // The list of the message description counts, each entry has 32 characters
+  const VALID_REPLY_VALUES = ["D", "S", "G", "C", "F"].map(value => value.padEnd(32)).join(" ");
+  const replies = possible_replies([{ DEFAULT_REPLY: "D", VALID_REPLY_VALUES }], inquiry.help);
+  assert.deepEqual(replies.map(({ value, meaning, is_default }) => [value, meaning, is_default]), [["D", "Obtain RPG formatted dump.", true], ["S", "Obtain system dump.", false],
+    ["G", "Continue processing at *GETIN.", false], ["C", "Cancel.", false], ["F", "Obtain full formatted dump.", false]]);
+  // It can't be read: those that the message explains
+  assert.deepEqual(possible_replies([], inquiry.help).map(({ value }) => value), ["D", "S", "G", "C", "F"]);
+  assert.deepEqual(possible_replies([{ DEFAULT_REPLY: null, VALID_REPLY_VALUES: null }], ""), []);
+
+  assert.equal(reply_command(inquiry, "C"), "SNDRPY MSGKEY(X'00009CB0') MSGQ(QSYS/QSYSOPR) RPY('C') RMV(*NO)");
+  assert.match(reply_command(inquiry, "it's') RMV(*YES"), / RPY\('it''s''\) RMV\(\*YES'\) RMV\(\*NO\)$/);
+  assert.equal(reply_problem("x".repeat(132)), undefined);
+  for (const reply of ["", "  ", "x".repeat(133), "a\nb"]) {
+    assert.ok(reply_problem(reply));
+    assert.throws(() => reply_command(inquiry, reply));
+  }
+
+  assert.equal(to_inquiry([]), undefined);
+  // An immediate message has no message file
+  assert.equal(to_inquiry([{ ...INQUIRY, MESSAGE_ID: null, MESSAGE_FILE_LIBRARY: null, MESSAGE_FILE_NAME: null }])!.message_file, "");
+  assert.throws(() => to_inquiry([{ ...INQUIRY, MESSAGE_KEY: "X') --" }]), /no valid key/);
 });
 
 test("the local file of a source is found", () => {
@@ -497,6 +556,82 @@ test("names of an SQL routine", () => {
   assert.equal(sql_variables(listing_variables("typedef struct { long a; } X_T; X_T X; X_T * X_x;")), undefined);
 });
 
+test("what the host program can check of a condition", async () => {
+  const checks = async (text: string) => (await host_checks(parse_condition(text), async comparison => host_comparison(comparison)))?.checks.join(" ");
+  assert.equal(await checks("A = 1"), "EQ A N 1");
+  assert.equal(await checks("5 < A"), "GT A N 5");
+  assert.equal(await checks("'x' <> A"), "NE A T x");
+  assert.equal(await checks("*ON = A"), "EQ A N 1");
+  assert.equal(await checks("A >= B"), "GE A V B");
+  for (const nothing of ["1 = 1", "A :X = 1", "A = B :X", "A IS NULL", "A = 1 OR B IS NULL", "A IS NULL AND B IS NULL"])
+    assert.equal(await checks(nothing), undefined, nothing);
+  // With AND, one part is enough
+  assert.equal(await checks("A IS NULL AND B = 1"), "EQ B N 1");
+  assert.equal(await checks("A > 'x' AND 'x' >= B"), "GT A T x LE B T x AND");
+  assert.deepEqual(host_comparison({ left: "'x'", operator: "<", right: "*A" }, ":s 5"), ["GT", "*A :s 5", "T", "x"]);
+  assert.equal(await checks("A = 1 AND B = 2 AND C = 3"), "EQ A N 1 EQ B N 2 AND EQ C N 3 AND");
+  assert.equal(await checks("A = 1 OR (B = 2 AND C IS NULL)"), "EQ A N 1 EQ B N 2 OR");
+
+  // All of it, so the host program also knows which changes meet it
+  const is_complete = async (text: string) => (await host_checks(parse_condition(text), async comparison => host_comparison(comparison)))?.is_complete;
+  for (const [text, all] of [["A = 1", true], ["A = 1 AND B = 2 OR C = 3", true], ["A = 1 AND C IS NULL", false], ["A = 1 OR (B = 2 AND C IS NULL)", false],
+    ["(A = 1 AND C IS NULL) AND B = 2", false]] as const)
+    assert.equal(await is_complete(text), all, text);
+
+  // It never rules out what the condition accepts
+  const values: Record<string, string>[] = [];
+  for (const A of ["1", "2"]) for (const B of ["1", "2"]) for (const C of ["a", "z"]) values.push({ A, B, C });
+  const comparisons = ["A = 1", "B <> A", "C > 'm'", "2 > B", "D IS NULL"];
+  for (const a of comparisons) for (const b of comparisons) for (const c of comparisons) for (const text of [`${a} AND ${b} OR ${c}`, `NOT (${a} OR ${b}) AND ${c}`, `${a} AND (${b} OR NOT (${c}))`]) {
+    const found = await host_checks(parse_condition(text), async comparison => host_comparison(comparison));
+    const wanted = found?.checks;
+    for (const value of values) {
+      const stack: boolean[] = [];
+      for (let i = 0; i < (wanted?.length ?? 0);) {
+        if (wanted![i] === "AND" || wanted![i] === "OR") {
+          const [right, left] = [stack.pop()!, stack.pop()!];
+          stack.push(wanted![i++] === "AND" ? left && right : left || right);
+          continue;
+        }
+        const [operator, left, kind, right] = wanted!.slice(i, i += 4);
+        stack.push(compare(value[left], { EQ: "=", NE: "<>", LT: "<", GT: ">", LE: "<=", GE: ">=" }[operator]!, kind === "V" ? value[right] : right, kind === "T"));
+      }
+      const is_met = await check_condition(parse_condition(text), async name => value[name]);
+      assert.ok(!is_met || !wanted || stack.length === 1 && stack[0], `${text} ${JSON.stringify(value)} ${wanted}`);
+      assert.ok(is_met || !found?.is_complete || !stack[0], `${text} ${JSON.stringify(value)} ${wanted}`);
+    }
+  }
+});
+
+test("SQL: the CCSIDs in a listing", () => {
+  const ccsids = listing_ccsids([
+    "       /***$$$", "       EXEC SQL DECLARE :SQLX.PU VARIABLE CCSID 1208", "       $$$***/", "       EXEC SQL DECLARE :*SQLX_x.PU VARIABLE CCSID 1208",
+    "       EXEC SQL DECLARE :SQLP_L2.VB VARIABLE FOR BIT DATA", "       EXEC SQL DECLARE :SQLP_L2.\u00c4_$1 VARIABLE CCSID 37"].join("\n"));
+  assert.deepEqual([...ccsids], [["SQLX.PU", 1208], ["SQLP_L2.\u00c4_$1", 37]]);
+});
+
+test("what the host program can check of a condition in SQL", () => {
+  const variable = (name: string, kind: "number" | "varchar" | "char" | "other", indicator?: string) => ({ label: name, name, block: "L2", path: `L2.${name}`, kind, size: 10, indicator, type: 7 });
+  const variables = [variable("A", "number", "L2.I1"), variable("B", "number"), variable("T", "varchar", "L2.I3"), variable("C", "char"), variable("O", "other"), { ...variable("LONG", "char"), size: 100_000 }];
+  const checks = (text: string, changed = "") => sql_checks(parse_condition(text) as any, variables, changed)?.join(" ");
+  assert.equal(checks("A = 5"), "GE L2.I1 N 0 EQ L2.A N 5 AND");
+  assert.equal(checks("b < a"), "GE L2.I1 N 0 LT L2.B V L2.A AND");
+  assert.equal(checks("B = 5"), "EQ L2.B N 5");
+  // The indicator is set after the value
+  assert.equal(checks("A = 5", "L2.A"), "EQ L2.A N 5");
+  assert.equal(checks("A IS NULL"), "LT L2.I1 N 0");
+  assert.equal(checks("T IS NOT NULL"), "GE L2.I3 N 0");
+  for (const nothing of ["A IS NULL", "A IS NOT NULL"])
+    assert.equal(checks(nothing, "L2.A"), undefined);
+  // Only the current length of a text, as in the extension
+  assert.equal(checks("T = 'x'"), "GE L2.I3 N 0 SIZE L2.T.LEN 10 EQ *L2.T.DAT :s T x AND");
+  assert.equal(checks("'x' < T", "L2.T"), "SIZE L2.T.LEN 10 GT *L2.T.DAT :s T x");
+  assert.equal(checks("c <> 'x'"), "NE *L2.C :s 10 T x");
+  assert.equal(checks("C = 5"), "EQ *L2.C :s 10 N 5");
+  for (const nothing of ["T = C", "T = B", "O = 'x'", "O = 1", "O = B", "LONG = 'x'", "B IS NULL", "B = 'x'", "'x' = B", "NIX = 1", "B + 1 = 2", "1 = 1"])
+    assert.equal(checks(nothing), undefined, nothing);
+});
+
 test("NOT and the operators of C in conditions", async () => {
   const values: Record<string, string | undefined> = { A: "1", B: "2", N: undefined };
   const check = (text: string) => check_condition(parse_condition(text), async name => values[name.trim()]);
@@ -663,10 +798,13 @@ test("a pointer in a condition", () => {
 
 test("NULL and texts in conditions of SQL routines", () => {
   const variables = sql_variables(listing_variables(`
-    typedef struct { long V_COUNT; short SQLP_I1; char V_CODE[3]; short SQLP_I2; } SQLP_L2_T;
+    typedef struct { long V_COUNT; short SQLP_I1; char V_CODE[3]; short SQLP_I2; decimal(9,2) V_PRICE; short SQLP_I3; } SQLP_L2_T;
     SQLP_L2_T SQLP_L2; SQLP_L2_T * SQLP_L2_x;`))!;
   const condition = (text: string) => sql_condition(parse_condition(text), variables);
   assert.equal(condition("v_count = 5"), "(SQLP_L2.SQLP_I1 >= 0 && SQLP_L2.V_COUNT == 5)");
+  // IBM i ignores the decimals
+  assert.equal(condition("V_PRICE > 3"), undefined);
+  assert.equal(condition("V_COUNT = 1 AND 3 < V_PRICE"), undefined);
   assert.equal(condition("NOT v_count = 5 OR V_COUNT > 9"),
     "((SQLP_L2.SQLP_I1 >= 0 && SQLP_L2.V_COUNT != 5) || (SQLP_L2.SQLP_I1 >= 0 && SQLP_L2.V_COUNT > 9))");
   assert.equal(condition("V_CODE IS NULL OR NOT V_COUNT IS NULL"), "((SQLP_L2.SQLP_I2 < 0) || (SQLP_L2.SQLP_I1 >= 0))");
@@ -772,6 +910,9 @@ test("texts are compared in the order of the CCSID of the job", async () => {
   assert.ok(await check("V < 'AB'", "A  "));
   assert.ok(await check("V <= 'AB'", "AB  "));
   assert.ok(!await check("V < 'AB'", "AB"));
+  // The blank inside of a text is not its end
+  assert.ok(await check("V > 'AB'", "AB C"));
+  assert.ok(await check("V < 'AB C'", "AB"));
   // At the start, the shift-out is less than a letter, but after another one, the shift-in is less
   assert.ok(await check("V < 'A'", "漢"));
   assert.ok(await check("V < '漢字'", "漢A"));
